@@ -133,9 +133,11 @@ struct Harness {
     _temp: TempFiles,
 }
 
-/// Fix Round 1 item 3：测试结束**确定性**清理——abort 两个后台任务
-/// （IPC accept 循环 + owning task、MCP server），否则它们活到 runtime
-/// 关闭为止（持有审计文件句柄 / 连接任务）。
+/// Fix Round 1 item 3：测试结束**确定性**清理——abort Harness 持有的两个
+/// JoinHandle（owning task + MCP server 任务），使它们不活到 runtime 关闭
+/// 为止（持有审计文件句柄 / 连接任务）。注意：`IpcServer::serve` 内部
+/// spawn 的 accept 循环与 per-connection 任务句柄被丢弃，Harness 无法
+/// abort——它们随 runtime 关闭终止（有界、无害；暴露句柄 = Phase 1 候选）。
 ///
 /// Drop 次序说明：`Drop::drop` 先于字段析构运行；字段按声明序析构
 /// （`_temp` 最后）。abort 是协作式的（任务在下一 await 点取消），故
