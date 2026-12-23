@@ -11,6 +11,11 @@ env:
 jobs:
   rust:
     name: Rust (${{ matrix.os }})
+    # macOS 腿非阻塞（2026-12-23 起）：runner 排队 15min02s→取消模式已连续 5 次
+    # （runs #8–#12，runner_id=0 从未接走；run #7 后未再拿到 runner），账户/池侧
+    # 根因需认证 API 排查。关键 shell 覆盖已由 ubuntu 腿承载（R12：zsh 装 ubuntu）。
+    # 保留矩阵条目 = runner 恢复后立即可见真实信号（warning 级）；恢复后移除此行。
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
