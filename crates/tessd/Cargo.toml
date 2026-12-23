@@ -7,4 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# Phase 0 将按 docs/plans/ 实施计划引入实际依赖（portable-pty、rmcp 等）。
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+session = { path = "../session" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+clap = { version = "4", features = ["derive"] }
+session = { path = "../session" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

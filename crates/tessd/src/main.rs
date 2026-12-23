@@ -1,12 +1,44 @@
 //! `tessd` — Tessera 常驻守护进程（设计文档 §3.1）。
 //!
-//! 职责（Phase 0 范围，见 docs/plans/）：
-//! - SessionBackend 托管（TmuxBackend / PtyBackend）
-//! - 会话事件总线：命令块 / 退出码 / 输出 / cwd 事件
-//! - MCP server 最小工具集 + Mediated Host Bridge + 审批 bridge（建议模式）
-//!
-//! 骨架阶段：入口为占位，尚未实现。
+//! Phase 0 骨架入口（实施计划见 docs/plans/）：
+//! - clap 子命令 `daemon`：占位启动，打印启动信息后退出——Phase 0 尚无
+//!   IPC 监听面（不做任何网络监听）；
+//! - tracing 初始化：由 `RUST_LOG` 控制，输出只写 **stderr**——stdout 保留
+//!   给未来的 MCP stdio 通道，守护进程不得向其写运营日志；
+//! - 配置：平台特定默认路径 + CLI flag 覆盖（见 `tessd::config`）。
 
-fn main() {
-    println!("tessd 0.0.0 (skeleton) — 见 docs/design/终端设计文档.md §3.1 与 docs/plans/");
+use clap::Parser;
+use tessd::config::{Cli, Command, Config};
+use tessd::host::{DEFAULT_CHANNEL_CAPACITY, EventBus, SessionHost};
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    init_tracing();
+
+    let config = Config::from_cli(&cli);
+    match cli.command {
+        Command::Daemon { .. } => run_daemon(&config),
+    }
+}
+
+/// 初始化 tracing：`RUST_LOG` 控制过滤级别；writer 固定为 stderr，
+/// 确保运营日志永不写入 stdout。
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// 守护进程占位：构建事件总线与空后端注册表，打印启动信息后退出。
+fn run_daemon(config: &Config) {
+    let host = SessionHost::new(EventBus::new(DEFAULT_CHANNEL_CAPACITY));
+    tracing::info!(
+        socket_path = %config.socket_path.display(),
+        audit_log_path = %config.audit_log_path.display(),
+        allow_injection = config.allow_injection,
+        backends = host.backends().len(),
+        "tessd daemon placeholder started (Phase 0: no IPC listener yet); exiting"
+    );
 }
