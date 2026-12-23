@@ -12,6 +12,8 @@
 
 **修订:** rev.2（2026-12-23）——立项审查补全：新增"测试策略"一节；Task 1 补配置/日志；Task 4 补会话所有权约定；Task 5 补 fuzz/property 测试；Task 6 补审计内容边界；Task 7 补最小权限（§9.5）、工具调用审计（P4）、IPC 安全边界；Task 10 补 crate 名定案与评测集用户依赖注记。
 
+**修订:** rev.3（2026-12-23）——用户要求：三层自动化测试覆盖（UI→接口→逻辑），UI 层（CLI 真实二进制集成测试）升为一等公民、不得遗漏；全局约束、测试策略、Task 8 相应更新（台账 R7）。
+
 ## Global Constraints
 
 - 许可 MIT；任何新依赖必须为 MIT/ISC/Apache/BSD，落库前复核许可证（设计文档 §6；Warp AGPL 代码零复制）。
@@ -23,6 +25,7 @@
 - 性能：MCP 工具调用往返 P95 < 300 ms（本地）；tessd 常驻内存 < 100 MB（1000 命令 scrollback 场景），Phase 0 实测记录（§8）。
 - 范围防线（§8）：进度紧张按序裁剪 PtyBackend 高级能力 → 非 tmux 抽象预留；TmuxBackend 保持完整。**数据通路 spike（Task 0）与 MCP 闭环（Task 9）不可裁剪**——失败即触发路线复审，而非延期。
 - 日志：`tessd` 用 `tracing` 结构化日志（RUST_LOG 控制）；daemon 不得向 stdout 写运行日志（stdout 保留给 MCP stdio 通道）。
+- 三层自动化测试覆盖（rev.3，台账 R7）：UI（CLI）→ 接口（IPC/MCP/后端契约）→ 逻辑（单元），三层不得缺层；**UI 层不得遗漏**——每个用户可见的 CLI 行为（子命令、退出码、stdout/stderr 约定、错误路径、flag 覆盖）必须有启动真实二进制的集成测试；新增/修改用户可见行为的任务，同一提交内须含对应 UI 层测试。
 
 ## Review Focus
 
@@ -39,7 +42,8 @@
 | 层 | 范围 | 工具/位置 | 对应任务 |
 |---|---|---|---|
 | 单元 | 纯逻辑：osc133 解析、块组装、审批桥队列、配置 | `cargo test`，各 crate `tests/` 与内联 `#[cfg(test)]` | T1/T5/T6 |
-| 集成 | 后端 × EventBus、MCP server × IPC（进程内或回环） | `cargo test` 集成测试 | T2/T4/T7 |
+| 集成（接口层） | 后端 × EventBus、MCP server × IPC（进程内或回环）、畸形输入/断连路径 | `cargo test` 集成测试 | T2/T4/T7 |
+| UI（CLI 集成） | `tess` CLI 真实二进制：全部子命令、退出码、输出约定、错误路径 | `assert_cmd` + `predicates`（MIT）或 `std::process::Command`，`crates/tess/tests/cli_bin.rs` | T8（强制） |
 | E2E | 真实 agent（Claude Code/Codex）× 全链路 | `scripts/e2e_demo.sh` + 人工记录 | T9 |
 | 评测 | 识别准确率语料、上下文质量 A/B、性能指标 | `tests/eval/` harness | T5/T10 |
 | Spike | 数据通路验证（探索性） | 手动实验 + 证据记录 | T0 |
@@ -49,6 +53,7 @@
 - Fuzz 策略：OSC 133 解析器面对**不可信字节流**（pane 内恶意程序、ssh 远程输出），必须过 property/fuzz 测试（Task 5 Step 4b：手写确定性生成器或 `arbitrary`（Apache-2.0/MIT）；**不采用 proptest——MPL-2.0 超出许可边界**，台账 R1）；`cargo-fuzz` target 可选（`fuzz/` 目录，feature 门控，默认不启用）。
 - 覆盖率：Phase 0 用 `cargo-llvm-cov` 建基线（只记录、不设门禁）；门禁设定属 Phase 1 考量。
 - CI 门禁：`fmt --check` + `clippy -D warnings` + `test` × ubuntu/macos/windows（`ci.yml` 已就位）。
+- 三层红线（R7）：UI→接口→逻辑不得缺层；UI 层测试必须启动真实 `tess` 二进制（不得以纯函数调用替代）；接口层必须含畸形输入与客户端断连路径（呼应 Review Focus 4）；CI 全量执行。
 
 ## File Structure
 
@@ -344,19 +349,20 @@ async fn rejection_writes_audit_and_injects_nothing() { /* Reject → 无注入 
 ### Task 8：`tess` CLI（审批与会话总览）
 
 **Files:**
-- Modify: `crates/tess/Cargo.toml`（+clap, +serde, +tokio）
+- Modify: `crates/tess/Cargo.toml`（+clap, +serde, +tokio；dev-deps: +assert_cmd, +predicates——均 MIT）
 - Modify: `crates/tess/src/main.rs`
-- Test: `crates/tess/tests/cli.rs`（对 IPC 层 mock/回环）
+- Test: `crates/tess/tests/cli.rs`（进程内，对 IPC 层 mock/回环）；`crates/tess/tests/cli_bin.rs`（真实二进制 UI 集成，R7 红线）
 
 **Interfaces:**
 - Consumes: `protocol::ipc::IpcClient`（从 protocol crate 复用；`crates/tess/Cargo.toml` +protocol 依赖）
 - Produces: `tess status`（守护进程存活 + 会话数）；`tess approve list`（pending 审批表：id/agent/pane/命令）；`tess approve <id> yes|no`；`tess sessions`（pane 列表）。
 
-- [ ] **Step 1: 写失败测试** — 起一个测试 IpcServer + 一个 pending 审批，CLI 函数 `approve(id, yes)` 返回成功且 bridge 收到 Resolve。
-- [ ] **Step 2: 运行确认失败** — FAIL。
-- [ ] **Step 3: 实现** — clap 子命令树；输出为纯文本表格（TUI 属后续阶段，§3.1 Control Surface 的 TUI 不在 Phase 0 退出标准内）。
-- [ ] **Step 4: 运行确认通过** — PASS。
-- [ ] **Step 5: Commit** — `git commit -m "feat(tess): approval and session CLI"`
+- [ ] **Step 1: 写失败测试（进程内层）** — 起一个测试 IpcServer + 一个 pending 审批，CLI 函数 `approve(id, yes)` 返回成功且 bridge 收到 Resolve。
+- [ ] **Step 2: 写失败测试（UI 真实二进制层，R7 红线）** — `tests/cli_bin.rs` 启动真实 `tess` 二进制（assert_cmd），覆盖：`--help`/`--version`；daemon 未启动时 `tess status` → 明确错误信息 + 非零退出码；对测试 IPC server 的 `tess approve list` / `tess sessions`（输出表格含 id/agent/pane/命令字段）；`tess approve <id> yes|no` 成功且 bridge 收到 Resolve；非法子命令/缺参数 → usage 错误 + 非零退出码；`--socket` flag 覆盖生效。
+- [ ] **Step 3: 运行确认失败** — FAIL。
+- [ ] **Step 4: 实现** — clap 子命令树；输出为纯文本表格（TUI 属后续阶段，§3.1 Control Surface 的 TUI 不在 Phase 0 退出标准内）。
+- [ ] **Step 5: 运行确认通过** — PASS（两层全绿）。
+- [ ] **Step 6: Commit** — `git commit -m "feat(tess): approval and session CLI"`
 
 ---
 
