@@ -8,10 +8,15 @@
 //! 生效边界（设计文档 §4.5，v0.3）：对自有 runtime 全量生效；
 //! 对外部 ACP agent 以拉取式为主（经 MCP 工具取用）。
 //!
-//! 骨架阶段：仅定义核心数据结构，实现见 docs/plans/ 的 Phase 0 任务。
+//! Phase 0 进展（Task 5）：OSC 133 增量解析器（[`osc133`]）与命令块组装器
+//! （[`blocks`]）已实现——消费 shell integration 标记流，产出 [`CommandBlock`]；
+//! 无标记流退化为 `structured=false` 块（§4.5(5)）。
+
+pub mod blocks;
+pub mod osc133;
 
 /// 结构化命令块（设计文档 §4.5(1)）：Context Engine 的基本单元。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CommandBlock {
     /// 来源 pane。
     pub pane: String,

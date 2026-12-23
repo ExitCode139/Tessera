@@ -1,0 +1,16 @@
+{
+  "id": "grep-no-match-rc1",
+  "description": "grep no match exits 1",
+  "stream": "\u001b]133;A\u0007/tmp $ grep foo empty.txt\r\n\u001b]133;B\u0007\u001b]133;C\u0007\u001b]133;D;1\u0007",
+  "expected": {
+    "block_count": 1,
+    "blocks": [
+      {
+        "command": "grep foo empty.txt",
+        "cwd": "/tmp",
+        "exit_code": 1,
+        "structured": true
+      }
+    ]
+  }
+}

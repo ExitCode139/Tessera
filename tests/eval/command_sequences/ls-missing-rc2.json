@@ -1,0 +1,16 @@
+{
+  "id": "ls-missing-rc2",
+  "description": "ls on missing file exits 2 with stderr-ish output",
+  "stream": "\u001b]133;A\u0007/tmp $ ls nonexistent\r\n\u001b]133;B\u0007ls: cannot access 'nonexistent': No such file or directory\n\u001b]133;C\u0007\u001b]133;D;2\u0007",
+  "expected": {
+    "block_count": 1,
+    "blocks": [
+      {
+        "command": "ls nonexistent",
+        "cwd": "/tmp",
+        "exit_code": 2,
+        "structured": true
+      }
+    ]
+  }
+}

@@ -7,4 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# Phase 0 将引入 session 依赖（命令块事件消费），见 docs/plans/。
+[dependencies]
+# 命令块事件消费：BlockAssembler 接收 session::SessionEvent（Task 5）。
+session = { path = "../session" }

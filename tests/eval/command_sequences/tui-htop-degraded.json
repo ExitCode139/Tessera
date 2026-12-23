@@ -1,0 +1,16 @@
+{
+  "id": "tui-htop-degraded",
+  "description": "htop heavy CSI redraw, no markers -> degraded block",
+  "stream": "\u001b[2J\u001b[H\u001b[1;1H\u001b[K\u001b[?25lhtop ui\u001b[?25h\u001b[10;1H",
+  "expected": {
+    "block_count": 1,
+    "blocks": [
+      {
+        "command": "",
+        "cwd": null,
+        "exit_code": null,
+        "structured": false
+      }
+    ]
+  }
+}

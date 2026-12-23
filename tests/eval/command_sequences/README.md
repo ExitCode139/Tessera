@@ -1,0 +1,69 @@
+# Command-sequence corpus（识别准确率语料）
+
+Task 5 交付物；**Task 10 的 metrics harness 复用本语料**计算识别准确率。
+
+每个 `*.json` 文件是一组真实 bash/zsh 命令序列：一段 PTY 字节流（`stream`）+
+期望识别出的命令块（`expected`）。Rust source of truth 在
+`crates/context/tests/corpus.rs`（字节字面量构造，正确性由构造保证）；本目录的
+JSON 由该文件的 `#[ignore]` 生成器派生：
+
+```sh
+cargo test -p context --test corpus -- --ignored
+```
+
+## 文件格式
+
+```jsonc
+{
+  "id": "simple-ls",                 // 唯一标识（= 文件名）
+  "description": "ls in a project dir",
+  "stream": "\u001b]133;A\u0007...", // PTY 原始字节流（JSON 字符串；控制字符
+                                     // 转义：ESC=\u001b BEL=\u0007 \r \n 等）
+  "expected": {
+    "block_count": 1,                // 期望块数
+    "blocks": [                      // 期望块序列（与 block_count 一致）
+      {
+        "command": "ls",             // 命令文本（多行命令含 \n）
+        "cwd": "/home/dev/proj",     // 工作目录；无法提取时 null
+        "exit_code": 0,              // 退出码；退化块为 null
+        "structured": true           // false = 退化块（无标记流）
+      }
+    ]
+  }
+}
+```
+
+## 字节流模型（与 Task 3 契约 + PTY 实际行为一致）
+
+每个命令块的字节顺序：**A → prompt 装饰 + 命令 echo → B → 输出 → C → D;rc**。
+
+- 标记 BEL（`\u0007`）终止：`ESC]133;A` / `ESC]133;B` / `ESC]133;C` /
+  `ESC]133;D;<code>`。
+- **命令 echo 落在 A→B prompt 段内**（用户键入 → tty 回显 → Enter），以 `\r\n`
+  结尾；prompt 装饰为 `<cwd> $ `（bash/zsh 集成 PS1）或 `<cwd> # `（root）。
+- B→C 为命令输出；C→D 间无内容。
+- 退化条目（`tui-*-degraded`）**无任何标记**：全屏 TUI 输出（vim/htop）+ CSI
+  序列（`\u001b[2J` 等），期望 `structured=false`（设计文档 §4.5(5)）。
+
+> 注：`crates/context/tests/blocks.rs` 的 `splits_marked_stream_into_one_block`
+> 等 brief 测试使用**合成模型**（命令文本在 B→C 段、prompt 段无 echo）。组装器
+> 以"prompt 段是否含换行"判别两种模型并分别处理；本语料采用**真实模型**
+> （echo 在 A→B），故准确率数字反映解析器对真实 PTY 流的处理能力。
+
+## 覆盖类别（24 条目）
+
+简单命令、非零退出码（1/2/137）、cwd 变更 / cd 后执行（多块）、多行命令、
+heredoc、快速连续命令（3 块）、管道、引号、zsh `~` 缩写 cwd、root `#` prompt、
+全屏 TUI 退化（vim/htop）。
+
+## 准确率指标
+
+`crates/context/tests/corpus.rs::corpus_identification_accuracy` 对每条流跑
+`Osc133Parser` + `BlockAssembler::feed_all`，比对实际块与期望块的
+`command` / `cwd` / `exit_code` / `structured` 四字段：
+
+- **ENTRY accuracy** = 全字段匹配且块数一致的条目数 / 总条目数。
+- **BLOCK accuracy** = 匹配块数 / 期望块总数。
+
+断言 ENTRY accuracy ≥ 90%（设计文档 Phase 0 退出标准）。当前：**100% / 100%**
+（24 条目 / 28 块）。Task 10 的 harness 直接消费本目录 JSON 复算该指标。

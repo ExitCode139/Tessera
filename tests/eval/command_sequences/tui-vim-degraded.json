@@ -1,0 +1,16 @@
+{
+  "id": "tui-vim-degraded",
+  "description": "vim full-screen output, no markers -> degraded block",
+  "stream": "vim file\u001b[2J\u001b[H\u001b[1;1Hthe quick brown fox",
+  "expected": {
+    "block_count": 1,
+    "blocks": [
+      {
+        "command": "",
+        "cwd": null,
+        "exit_code": null,
+        "structured": false
+      }
+    ]
+  }
+}

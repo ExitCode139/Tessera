@@ -140,6 +140,9 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 [[package]]
 name = "context"
 version = "0.0.0"
+dependencies = [
+ "session",
+]
 
 [[package]]
 name = "downcast-rs"

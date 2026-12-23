@@ -1,0 +1,16 @@
+{
+  "id": "heredoc-cat",
+  "description": "heredoc: multi-line echo, one block",
+  "stream": "\u001b]133;A\u0007/home/dev $ cat <<EOF\nhello\nEOF\r\n\u001b]133;B\u0007hello\n\u001b]133;C\u0007\u001b]133;D;0\u0007",
+  "expected": {
+    "block_count": 1,
+    "blocks": [
+      {
+        "command": "cat <<EOF\nhello\nEOF",
+        "cwd": "/home/dev",
+        "exit_code": 0,
+        "structured": true
+      }
+    ]
+  }
+}
