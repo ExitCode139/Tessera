@@ -6,4 +6,4 @@ members = ["crates/tessd", "crates/tess", "crates/session", "crates/context", "c
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"

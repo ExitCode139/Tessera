@@ -6,13 +6,15 @@
 
 **Architecture:** controller-first（设计文档 §3.1 方案 B）：`tessd` 为常驻守护进程，拥有全部会话状态；agent 经 stdio MCP 子进程（`tessd mcp`）连接，代理到守护进程的本地 IPC；一切输入注入经过审批 bridge（建议模式）并写入审计日志。SessionBackend 三实现共享最小契约，Phase 0 实现 Tmux + Pty 两个后端，PtyBackend 兼作风险 8 的兜底主路径候选。
 
-**Tech Stack:** Rust（edition 2024，MSRV 1.85）；tokio（运行时/IPC）；portable-pty（PTY/ConPTY）；rmcp（MCP Rust SDK）；serde/serde_json；clap（CLI）；tmux control mode 为手写行协议解析。全部依赖 MIT/Apache/BSD/ISC（许可边界，设计文档 §6）。
+**Tech Stack:** Rust（edition 2024，MSRV 1.88）；tokio（运行时/IPC）；portable-pty（PTY/ConPTY）；rmcp（MCP Rust SDK，钉版 `=3.17.0`）；serde/serde_json；clap（CLI）；tmux control mode 为手写行协议解析。全部依赖 MIT/Apache/BSD/ISC（许可边界，设计文档 §6）。
 
 **Spec:** `docs/design/终端设计文档.md` v0.4。本计划实现其 §8 Phase 0；§3（数据流与不变量）、§4.3–4.6（分层）、§9（隐私）、§10（风险 8/5/3）配合阅读。立项书：`docs/立项书.md`。
 
 **修订:** rev.2（2026-12-23）——立项审查补全：新增"测试策略"一节；Task 1 补配置/日志；Task 4 补会话所有权约定；Task 5 补 fuzz/property 测试；Task 6 补审计内容边界；Task 7 补最小权限（§9.5）、工具调用审计（P4）、IPC 安全边界；Task 10 补 crate 名定案与评测集用户依赖注记。
 
 **修订:** rev.3（2026-12-23）——用户要求：三层自动化测试覆盖（UI→接口→逻辑），UI 层（CLI 真实二进制集成测试）升为一等公民、不得遗漏；全局约束、测试策略、Task 8 相应更新（台账 R7）。
+
+**修订:** rev.4（2026-12-23）——R13 裁决：工作区 MSRV 1.85→1.88（rmcp 3.x MSRV 为 1.88；原 1.85 系控制器由 edition 2024 推导，非用户要求——用户拍板仅 D1 MIT / D2 Rust）；rmcp 精确钉版 `=3.17.0`（3.x MINOR 可含破坏性变更）。
 
 ## Global Constraints
 
