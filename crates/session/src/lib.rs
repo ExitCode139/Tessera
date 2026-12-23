@@ -8,7 +8,13 @@
 //! 风险 4 缓解（设计文档 §10）：契约收敛到最小集（pane 生命周期、命令块事件、
 //! 输入注入、布局查询），非共性能力放扩展接口。
 //!
-//! 骨架阶段：仅定义契约与事件类型，实现见 docs/plans/ 的 Phase 0 任务。
+//! Phase 0 进展：`PtyBackend` 已实现（Task 2）；Tmux/Zellij 见后续任务。
+
+pub mod bus;
+pub mod pty;
+
+use std::future::Future;
+use std::pin::Pin;
 
 /// 会话/窗格的唯一标识，由后端分配。
 pub type PaneId = String;
@@ -26,17 +32,28 @@ pub enum SessionEvent {
     },
     /// 原始输出块（未结构化字节，由 Context Engine 消费）。
     Output { pane: PaneId, bytes: Vec<u8> },
+    /// pane 销毁（如 shell 退出）。pane 生命周期事件属最小契约集
+    /// （设计文档 §3.3：事件流含创建/退出）。
+    PaneDestroyed { pane: PaneId },
 }
 
 /// 会话后端最小契约。
+///
+/// R9：方法使用手动 boxed future（`Pin<Box<dyn Future + Send>>`）而非裸
+/// `async fn`，以保持 trait 对象安全——`tessd::host::SessionHost` 持有
+/// `Box<dyn SessionBackend>`，裸 `async fn` 会破坏对象安全。
 pub trait SessionBackend {
     /// 列出当前可见的 pane。
-    fn list_panes(&self) -> Vec<PaneId>;
+    fn list_panes(&self) -> Pin<Box<dyn Future<Output = Vec<PaneId>> + Send + '_>>;
 
     /// 以用户键入语义注入文本。
     ///
     /// 不变量（设计文档 §3.3）：一切进入终端的输入必须经过审批 bridge
     /// 并写入审计日志——该强制在 protocol 层的 Mediated Host Bridge 实施，
     /// agent 永不直接持有 PTY 句柄。
-    fn send_input(&self, pane: &PaneId, text: &str) -> Result<(), String>;
+    fn send_input(
+        &self,
+        pane: &PaneId,
+        text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
 }

@@ -1,7 +1,10 @@
-//! `tessd::host::EventBus` 集成测试：顺序投递、晚订阅无历史回放。
+//! `session::bus::EventBus` 集成测试：顺序投递、晚订阅无历史回放。
+//!
+//! R8：EventBus 自 `tessd::host` 迁至 `session::bus`（事件传输与
+//! SessionEvent 同属 session 契约 crate，避免 session↔tessd 依赖环）。
 
 use session::SessionEvent;
-use tessd::host::EventBus;
+use session::bus::EventBus;
 
 #[tokio::test]
 async fn bus_delivers_events_in_order() {
