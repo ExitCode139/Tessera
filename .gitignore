@@ -8,3 +8,6 @@
 .vscode/
 *.swp
 .DS_Store
+
+# SDD 工作区（技能台账，git-ignored scratch）
+.superpowers/

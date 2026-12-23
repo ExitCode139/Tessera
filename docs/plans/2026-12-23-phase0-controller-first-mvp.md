@@ -46,7 +46,7 @@
 
 **规则：**
 - Spike 豁免：Task 0 为探索性，不要求 TDD，但结论必须可复现（`spike-results.md` 记录命令与证据）。
-- Fuzz 策略：OSC 133 解析器面对**不可信字节流**（pane 内恶意程序、ssh 远程输出），必须过 proptest property 测试（Task 5 Step 4b）；`cargo-fuzz` target 可选（`fuzz/` 目录，feature 门控，默认不启用）。
+- Fuzz 策略：OSC 133 解析器面对**不可信字节流**（pane 内恶意程序、ssh 远程输出），必须过 property/fuzz 测试（Task 5 Step 4b：手写确定性生成器或 `arbitrary`（Apache-2.0/MIT）；**不采用 proptest——MPL-2.0 超出许可边界**，台账 R1）；`cargo-fuzz` target 可选（`fuzz/` 目录，feature 门控，默认不启用）。
 - 覆盖率：Phase 0 用 `cargo-llvm-cov` 建基线（只记录、不设门禁）；门禁设定属 Phase 1 考量。
 - CI 门禁：`fmt --check` + `clippy -D warnings` + `test` × ubuntu/macos/windows（`ci.yml` 已就位）。
 
@@ -232,7 +232,7 @@ Windows 上以 `#[cfg(unix)]` 门控（ConPTY 运行时验证属 Phase 3，编�
 ### Task 5：OSC 133 解析器 + 命令块组装器【退出标准核心】
 
 **Files:**
-- Modify: `crates/context/Cargo.toml`（+session 依赖，+proptest dev-dependency）
+- Modify: `crates/context/Cargo.toml`（+session 依赖，+arbitrary dev-dependency 或零依赖手写生成器）
 - Create: `crates/context/src/osc133.rs`、`crates/context/src/blocks.rs`
 - Test: `crates/context/tests/osc133.rs`、`crates/context/tests/blocks.rs`
 - Create: `tests/eval/command_sequences/`（识别准确率语料，Task 10 复用）
@@ -277,7 +277,7 @@ fn multiline_command_is_one_block() {
 - [ ] **Step 2: 运行确认失败** — FAIL。
 - [ ] **Step 3: 实现** — `osc133.rs` 增量状态机（处理 BEL/ST 终止、跨 chunk 残留）；`blocks.rs` 组装 + 退化切片（时间戳分块，≥2s 无标记视为新块）。
 - [ ] **Step 4: 运行确认通过** — PASS。
-- [ ] **Step 4b: fuzz/property 测试（不可信字节流面）** — 加 `proptest`（dev-dependency）。性质：① 任意随机字节流（0–4KB）按随机分块喂入 → 解析器**不 panic**；② 组装器只追加不回退（单调）；③ 解析器状态内存有界（无无界增长）。可选：`cargo-fuzz` target（`fuzz/` 目录，`fuzz` feature 门控，默认不启用）。
+- [ ] **Step 4b: fuzz/property 测试（不可信字节流面）** — property 测试用 `arbitrary`（Apache-2.0/MIT，dev-dependency）或手写确定性字节流生成器（xorshift PRNG，零依赖）；不采用 proptest（MPL-2.0 超许可边界，台账 R1）。性质：① 任意随机字节流（0–4KB）按随机分块喂入 → 解析器**不 panic**；② 组装器只追加不回退（单调）；③ 解析器状态内存有界（无无界增长）。可选：`cargo-fuzz` target（`fuzz/` 目录，`fuzz` feature 门控，默认不启用）。
 - [ ] **Step 5: 建准确率语料** — `tests/eval/command_sequences/`：≥20 组真实 bash/zsh 命令序列（含多行、heredoc、退出码非零、cwd 变更、cd 后执行），期望块数与字段以 JSON 标注。
 - [ ] **Step 6: Commit** — `git commit -m "feat(context): OSC 133 parser and command block assembler"`
 
