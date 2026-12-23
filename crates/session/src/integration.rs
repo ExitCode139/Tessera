@@ -22,6 +22,11 @@
 //!
 //! 机制：bash 用 `PROMPT_COMMAND`（发 C/D/A）+ `PS0`（发 B）；
 //! zsh 用 `precmd_functions`（发 C/D/A）+ `preexec_functions`（发 B）。
+//!
+//! **已知限制（Phase 0，已记录）**：bash integration 需要 bash ≥ 4.4
+//! （`PS0` 自 4.4 引入）。macOS 系统 bash 3.2 会静默忽略 `PS0` 赋值，
+//! 退化为 A→prompt→output→C→D（无 B 标记）。macOS 是 Phase 0 指定平台；
+//! DEBUG-trap preexec 回退方案 = Phase 1 候选（本轮不实现）。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -143,6 +148,9 @@ pub fn bash_script() -> &'static str {
 # command blocks: A=prompt start, B=command start, C=output end, D=<exit_code>.
 # Per-block stream order: A <prompt text with cwd> B <output> C D;<code>.
 # Mechanism: PROMPT_COMMAND emits C/D/A; PS0 emits B. Task 5 consumes this format.
+# Requires bash >= 4.4 (PS0). macOS system bash 3.2 degrades to
+# A->prompt->output->C->D (no B marker). Recorded Phase-0 known limitation;
+# DEBUG-trap preexec fallback = Phase-1 candidate.
 
 # Guard against double-sourcing (re-injection after daemon restart).
 [ -n "${__tessera_loaded:-}" ] && return 0
@@ -169,7 +177,8 @@ PS1='\w \$ '
 /// - `precmd_functions` 钩子（prompt 前）：发 `C`、`D;<exit_code>`、`A`
 ///   （与 bash 的 PROMPT_COMMAND 等价）；
 /// - `preexec_functions` 钩子（Enter 后、命令执行前）：发 `B`；
-/// - `PS1` 嵌入 cwd（`\w`）；
+/// - `PS1` 嵌入 cwd（`%~`，home 下缩写为 `~`；zsh 用 `%`-转义，勿用 bash
+///   的 `\w`——反斜杠序列在 zsh 中原样渲染）；
 /// - `__tessera_loaded` 守卫防双重 source。
 pub fn zsh_script() -> &'static str {
     r#"# Tessera shell integration — zsh (design §4.5(1)).
@@ -199,7 +208,9 @@ __tessera_precmd() {
 
 preexec_functions+=(__tessera_preexec)
 precmd_functions+=(__tessera_precmd)
-PS1='\w \$ '
+# zsh 用 %~ 嵌入 cwd（home 下缩写为 ~）。勿用 bash 的 \w：zsh 不认反斜杠
+# 转义，会原样渲染。
+PS1='%~ $ '
 "#
 }
 

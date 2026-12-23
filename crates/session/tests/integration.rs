@@ -98,12 +98,15 @@ fn bash_script_pins_osc133_contract() {
     // cwd 嵌入 prompt（`\w` 每次 prompt 重新展开）。
     assert!(s.contains(r"PS1='\w \$ '"), "prompt must embed cwd via \\w");
 
-    // precmd 体内顺序：C（上一命令输出结束）→ D;rc（退出码）→ A（下一
+    // hook 函数体内顺序：C（上一命令输出结束）→ D;rc（退出码）→ A（下一
     // prompt 开始）。结合 PS0=B 即得每块运行时序 A → B → 输出 → C → D。
-    let c = s.find(r"133;C").expect("C marker");
-    let d = s.find(r"133;D").expect("D marker");
-    let a = s.find(r"133;A").expect("A marker");
-    assert!(c < d && d < a, "precmd body must emit C, then D, then A");
+    // 搜索范围限定在 hook 函数体内：头部注释若含 `133;C` 等字样不会
+    // 误中首次出现位置、静默翻转顺序断言。
+    let body = &s[s.find("__tessera_prompt_command() {").expect("hook fn def")..];
+    let c = body.find(r"133;C").expect("C marker in hook body");
+    let d = body.find(r"133;D").expect("D marker in hook body");
+    let a = body.find(r"133;A").expect("A marker in hook body");
+    assert!(c < d && d < a, "hook body must emit C, then D, then A");
 
     // 双重 source 守卫（守护进程重启后重复注入不重复挂钩子）。
     assert!(
@@ -146,13 +149,17 @@ fn zsh_script_pins_osc133_contract() {
         "missing exit-code marker ESC]133;D;<code>"
     );
 
-    // cwd 嵌入 prompt。
-    assert!(s.contains(r"PS1='\w \$ '"), "prompt must embed cwd");
+    // cwd 嵌入 prompt：zsh 用 `%`-转义（`%~` = cwd，home 下缩写为 `~`）。
+    // 注意：zsh 不认 bash 的反斜杠转义（`\w` 会原样渲染），故此处钉 `%~`
+    // 而非 `\w`（Finding 1；`\w` 仅保留在 bash 脚本/测试中）。
+    assert!(s.contains(r"PS1='%~ "), "zsh prompt must embed cwd via %~");
 
-    // precmd 体内顺序：C → D;rc → A。
-    let c = s.find(r"133;C").expect("C marker");
-    let d = s.find(r"133;D").expect("D marker");
-    let a = s.find(r"133;A").expect("A marker");
+    // hook 函数体内顺序：C → D;rc → A（同 bash 测试，限定在 precmd 体内，
+    // 避免头部注释误中）。
+    let body = &s[s.find("__tessera_precmd() {").expect("precmd fn def")..];
+    let c = body.find(r"133;C").expect("C marker in precmd body");
+    let d = body.find(r"133;D").expect("D marker in precmd body");
+    let a = body.find(r"133;A").expect("A marker in precmd body");
     assert!(c < d && d < a, "precmd body must emit C, then D, then A");
 
     // 双重 source 守卫。
@@ -292,6 +299,30 @@ async fn bash_block_markers_reach_the_bus() {
     use session::SessionEvent;
     use session::bus::EventBus;
 
+    // PS0 需 bash >= 4.4（见 integration 模块文档"已知限制"）：运行时检查
+    // 主.次版本，不足则 SKIP——macOS 系统 bash 3.2 静默忽略 PS0、永不发
+    // B 标记（ubuntu bash 5.x 走完整序列）。无法确定版本时保守跳过。
+    let vers = std::process::Command::new("/bin/bash")
+        .args([
+            "-c",
+            "printf '%s %s' ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}",
+        ])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let (major, minor) = match vers.split_once(' ') {
+        Some((a, b)) => (a.parse::<u32>().unwrap_or(0), b.parse::<u32>().unwrap_or(0)),
+        None => (0, 0),
+    };
+    if (major, minor) < (4, 4) {
+        eprintln!(
+            "skipping bash e2e: bash {major}.{minor} < 4.4 (PS0 requires bash >= 4.4; \
+             macOS system bash 3.2 degrades to A->prompt->output->C->D, no B marker)"
+        );
+        return;
+    }
+
     const NEEDLES: [&[u8]; 4] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;C", b"\x1b]133;D;1"];
 
     let bus = EventBus::new(64);
@@ -340,5 +371,104 @@ async fn bash_block_markers_reach_the_bus() {
     assert!(
         positions[0] < positions[1] && positions[1] < positions[2] && positions[2] < positions[3],
         "marker order A < B < C < D;1 violated: {positions:?}"
+    );
+}
+
+/// zsh 端到端（controller 批准的补充，关闭 reviewer 的"无 zsh 运行时测试"
+/// ⚠️）：spawn /bin/zsh → 注入 integration → 发送 `pwd` 与 `false`，断言
+/// 字节流按序含 A → B → 输出 → C → D;1，**且 A 与 B 之间的 prompt 文本是
+/// 展开后的 cwd**（`%~`：以 `~` 或 `/` 开头，且不含字面 `\w`）——Finding 1
+/// 修复的运行时证明。
+///
+/// `/bin/zsh` 缺失时干净 SKIP（ubuntu CI 可能未装 zsh；macOS 自带）。
+/// 其余防御模式与 bash e2e 相同（先订阅、超时+流 dump、跨事件分片重扫）。
+#[cfg(unix)]
+#[tokio::test]
+async fn zsh_block_markers_reach_the_bus() {
+    use std::time::Duration;
+
+    use session::SessionEvent;
+    use session::bus::EventBus;
+
+    if !std::path::Path::new("/bin/zsh").exists() {
+        eprintln!("skipping zsh e2e: /bin/zsh not present on this system");
+        return;
+    }
+
+    const NEEDLES: [&[u8]; 4] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;C", b"\x1b]133;D;1"];
+    // 带 BEL 终止符的完整标记：用于切出 A 与 B 之间的 prompt 文本。
+    // （Rust 无 `\a` 转义；BEL = `\x07`。）
+    const A_FULL: &[u8] = b"\x1b]133;A\x07";
+    const B_FULL: &[u8] = b"\x1b]133;B\x07";
+
+    let bus = EventBus::new(64);
+    // 先订阅再 spawn/注入：总线无历史回放，避免错过标记。
+    let mut rx = bus.subscribe();
+    let backend =
+        session::pty::PtyBackend::spawn("/bin/zsh", &[], bus.clone()).expect("spawn /bin/zsh");
+    let pane = backend.list_panes().await.remove(0);
+
+    inject_into(&backend, &pane, Shell::Zsh)
+        .await
+        .expect("inject integration");
+
+    // 注入与命令按序写入 PTY：zsh 顺序处理 source → pwd → false。
+    backend.send_input(&pane, "pwd\n").await.unwrap();
+    backend.send_input(&pane, "false\n").await.unwrap();
+
+    // 累积 Output 字节（标记可能跨事件分片），10 秒内确认四个标记齐备。
+    let mut received: Vec<u8> = Vec::new();
+    let mut positions: [Option<usize>; 4] = [None; 4];
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(SessionEvent::Output { bytes, .. }) = rx.recv().await {
+                received.extend_from_slice(&bytes);
+                for (i, needle) in NEEDLES.iter().enumerate() {
+                    if positions[i].is_none() && received.len() >= needle.len() {
+                        positions[i] = find_subslice(&received, needle);
+                    }
+                }
+                if positions.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+
+    assert!(
+        done,
+        "timed out waiting for OSC 133 markers; stream so far: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+
+    // 每块时序：A（prompt）< B（命令开始）< C（输出结束）< D;1（退出码）。
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2] && positions[2] < positions[3],
+        "marker order A < B < C < D;1 violated: {positions:?}"
+    );
+
+    // Finding 1 修复的运行时证明：A 与 B 之间的 prompt 文本是展开后的 cwd
+    // （`%~` 以 `~` 或 `/` 开头），且字面 bash 转义 `\w` 不出现。
+    // 完整标记必然已在流中（B/C/D;1 短 needle 在其之后且累积连续），
+    // let-else 仅作防御。
+    let a_end = find_subslice(&received, A_FULL).map(|p| p + A_FULL.len());
+    let b_start = find_subslice(&received, B_FULL);
+    let (Some(a_end), Some(b_start)) = (a_end, b_start) else {
+        panic!(
+            "A/B full markers must be present (short needles found); stream: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    };
+    let prompt = String::from_utf8_lossy(&received[a_end..b_start]);
+    let trimmed = prompt.trim();
+    assert!(
+        trimmed.starts_with('~') || trimmed.starts_with('/'),
+        "zsh prompt between A and B must show expanded cwd (%~), got: {trimmed:?}"
+    );
+    assert!(
+        !prompt.contains("\\w"),
+        "literal bash escape \\w must not leak into zsh prompt: {trimmed:?}"
     );
 }
