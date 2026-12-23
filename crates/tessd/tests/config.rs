@@ -62,12 +62,26 @@ fn allow_injection_defaults_to_false() {
 fn allow_injection_flag_overrides_to_true() {
     // 缺省：flag 不出现时为 false。
     let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
-    let Command::Daemon { allow_injection } = cli.command;
+    let Command::Daemon { allow_injection } = cli.command else {
+        panic!("expected daemon subcommand");
+    };
     assert!(!allow_injection);
 
     // 覆盖：`--allow-injection` 出现时为 true，且被 Config 采纳。
     let cli = Cli::try_parse_from(["tessd", "daemon", "--allow-injection"]).unwrap();
-    let Command::Daemon { allow_injection } = cli.command;
+    let Command::Daemon { allow_injection } = cli.command else {
+        panic!("expected daemon subcommand");
+    };
     assert!(allow_injection);
     assert!(Config::from_cli(&cli).allow_injection);
+}
+
+#[test]
+fn mcp_subcommand_parses_and_keeps_default_config() {
+    // MCP 代理（Task 7）无注入 flag：工具集以守护进程 `--allow-injection`
+    // 为准（IPC Hello 握手），代理自身配置保持默认（allow_injection = false）。
+    let cli = Cli::try_parse_from(["tessd", "mcp"]).unwrap();
+    assert!(matches!(cli.command, Command::Mcp));
+    let config = Config::from_cli(&cli);
+    assert!(!config.allow_injection);
 }

@@ -13,9 +13,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 注入执行者：审批 bridge 消费 session::SessionBackend（Task 6）。
 session = { path = "../session" }
+# IPC 行协议 server/client（Task 7）：unix socket / Windows 命名管道，
+# 无网络监听（§9.3）。
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync"] }
+# MCP SDK（Task 7）：精确钉版（R13：3.x MINOR 可含破坏性变更）。最小
+# features：server + stdio 传输（transport-io）；不引入 auth/reqwest/
+# transport-streamable-http-*/skills-fs 等重依赖。
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
 
 [dev-dependencies]
-# #[tokio::test]：bridge 测试为 async（resolve 需 await backend.send_input）。
+# #[tokio::test]：bridge / IPC / MCP 测试为 async。
 tokio = { version = "1", features = ["rt", "macros"] }
-
-# Phase 0 将引入 MCP SDK（rmcp），见 docs/plans/。
+# rmcp 测试客户端（Task 7）：进程内 MCP client 经 duplex 流驱动真实的
+# run_mcp_server_on。feature 并集只影响测试目标——常规构建保持最小 features。
+rmcp = { version = "=3.17.0", default-features = false, features = ["client"] }

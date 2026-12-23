@@ -1,0 +1,326 @@
+//! MCP server：最小工具集（rmcp，设计文档 §4.4、§9.5）。
+//!
+//! 工具面（Phase 0 静态注册，渐进披露——风险 3）：
+//! - `session.list`（只读）：列出可见 pane；
+//! - `terminal.read_scrollback`（只读）：读取 pane scrollback——Phase 0
+//!   scrollback 源属 backend/session 层且未接线（[`crate::ipc`] 返回结构化
+//!   错误），工具全路径（注册 → IPC → 审计）真实可用；
+//! - `terminal.send_input`（**仅 `--allow-injection` 时注册**，§9.5）：
+//!   经 [`crate::ipc`] → bridge 创建 pending 审批——**不直接注入**；resolve
+//!   走 tess CLI（IPC `resolve_approval`），MCP 工具面无 resolve 入口。
+//!
+//! 全部工具调用写审计（P4：只读调用由 IPC 层写 [`crate::audit::ToolCallEntry`]；
+//! 注入调用由 bridge 写 pending / 决策记录）。
+//!
+//! **schema 版本声明（§4.4）**：每个工具的 `inputSchema` 携带
+//! `"version": 1`（[`SCHEMA_VERSION`]）——JSON Schema 扩展关键字，校验器
+//! 忽略，客户端可据此做版本协商。
+//!
+//! **allow_injection 门控（§9.5）**：启动时经 IPC Hello 握手读取**守护进程**
+//! 的 flag（而非代理自身的 flag——brief：注册以 daemon 启动参数为准），
+//! `false` → 不注册 send_input（只读工具集）。IPC 层另有 defense in depth
+//! （[`crate::ipc`] 拒绝未授权注入）。
+//!
+//! **传输**：[`run_mcp_server`] 走 stdio（`tessd mcp` 子命令）；
+//! [`run_mcp_server_on`] 接受任意 AsyncRead/Write 对（测试经 duplex 流
+//! 驱动真实 server）。守护进程身份：`ServerHandler` 要求 Send + Sync——
+//! [`IpcClient`] 为 Clone + Send + Sync（内部 Mutex 串行化），满足。
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use rmcp::handler::server::router::{Router, tool::ToolRoute};
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, JsonObject, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
+};
+use rmcp::{RmcpError, ServerHandler, serve_server};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse};
+
+/// 工具 schema 版本（§4.4）：`inputSchema.version` 声明值。
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// MCP server 运行错误。
+#[derive(Debug)]
+pub enum RunMcpError {
+    /// IPC Hello 握手失败（守护进程不可达 / 协议版本不匹配）。
+    Ipc(IpcError),
+    /// rmcp server 生命周期错误（initialize / 传输 / 任务）。
+    /// Box：`RmcpError` 较大（clippy::large_enum_variant / result_large_err）。
+    Rmcp(Box<RmcpError>),
+}
+
+impl std::fmt::Display for RunMcpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ipc(e) => write!(f, "ipc handshake failed: {e}"),
+            Self::Rmcp(e) => write!(f, "mcp server error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RunMcpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ipc(e) => Some(e),
+            Self::Rmcp(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// server handler + 路由
+// ---------------------------------------------------------------------------
+
+/// MCP server handler：持有 IPC 客户端（全部工具调用经它到守护进程——
+/// agent 永不直接持有 PTY 句柄，§3.3）。
+struct TesseraMcpHandler {
+    ipc: IpcClient,
+}
+
+impl ServerHandler for TesseraMcpHandler {
+    fn get_info(&self) -> ServerConfig {
+        let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        // 身份：tessd-mcp（默认 from_build_env 会报 rmcp 自身——错误身份）。
+        // Implementation 为 #[non_exhaustive]：经构造器 + builder 设置。
+        config.server_info = Implementation::new("tessd-mcp", env!("CARGO_PKG_VERSION"))
+            .with_description("Tessera MCP proxy — terminal sessions via the tessd daemon IPC");
+        config
+    }
+}
+
+/// 工具级错误结果（isError = true；JSON-RPC 层面成功——MCP 惯例）。
+fn tool_error(message: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(message.into())])
+}
+
+/// 解析工具参数（缺失/类型不符 → 工具级错误）。
+fn parse_tool_args<T: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<T, String> {
+    let value = arguments.map_or(Value::Null, Value::Object);
+    serde_json::from_value(value).map_err(|e| format!("invalid arguments: {e}"))
+}
+
+/// `inputSchema` JSON 对象 → `Arc<JsonObject>`（schema 为静态常量，不可能
+/// 非对象）。
+fn schema_arc(obj: Value) -> Arc<JsonObject> {
+    let Value::Object(map) = obj else {
+        unreachable!("tool schemas are JSON objects")
+    };
+    Arc::new(map)
+}
+
+fn session_list_tool() -> Tool {
+    Tool::new_with_raw(
+        "session.list",
+        Some(Cow::Borrowed("List the currently visible terminal panes.")),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn read_scrollback_tool() -> Tool {
+    Tool::new_with_raw(
+        "terminal.read_scrollback",
+        Some(Cow::Borrowed(
+            "Read recent scrollback lines from a terminal pane.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "pane": { "type": "string", "description": "Target pane id." },
+                "range": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Return at most the last N lines (omit: all available).",
+                },
+            },
+            "required": ["pane"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn send_input_tool() -> Tool {
+    Tool::new_with_raw(
+        "terminal.send_input",
+        Some(Cow::Borrowed(
+            "Send text to a terminal pane as if typed by the user. Creates a pending approval — the input is NOT injected until the user approves it.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "pane": { "type": "string", "description": "Target pane id." },
+                "text": { "type": "string", "description": "Text to inject (user keystroke semantics)." },
+            },
+            "required": ["pane", "text"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct ReadScrollbackArgs {
+    pane: String,
+    #[serde(default)]
+    range: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SendInputArgs {
+    pane: String,
+    text: String,
+}
+
+fn session_list_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        session_list_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                match ctx.service.ipc.request(IpcRequest::ListSessions).await {
+                    Ok(IpcResponse::Panes { panes }) => {
+                        Ok(CallToolResult::structured(json!({ "panes": panes })).into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(format!("daemon IPC error: {e}")).into()),
+                }
+            })
+        },
+    )
+}
+
+fn read_scrollback_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        read_scrollback_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: ReadScrollbackArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::ReadScrollback {
+                        pane: args.pane,
+                        range: args.range,
+                    })
+                    .await
+                {
+                    // Phase 0：守护进程返回结构化错误（scrollback 源未接线）→
+                    // 工具级错误原样透传（诚实报告，不伪造内容）。
+                    Ok(IpcResponse::Scrollback { lines }) => {
+                        Ok(CallToolResult::structured(json!({ "lines": lines })).into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn send_input_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        send_input_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: SendInputArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                .service
+                .ipc
+                .request(IpcRequest::RequestInjection {
+                    pane: args.pane,
+                    text: args.text,
+                })
+                .await
+            {
+                // 审批已创建（pending）——**未注入**；resolve 走 tess CLI。
+                Ok(IpcResponse::ApprovalCreated { id }) => Ok(CallToolResult::structured(json!({
+                    "approval_id": id,
+                    "status": "pending",
+                    "message": "approval pending — input NOT injected until the user approves (tess approve <id> yes)",
+                }))
+                .into()),
+                Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                Err(e) => Ok(tool_error(e.to_string()).into()),
+            }
+            })
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+/// 在给定 AsyncRead/Write 对上运行 MCP server（测试经 duplex 流驱动真实
+/// server；[`run_mcp_server`] 为 stdio 便捷入口）。
+///
+/// 流程：IPC Hello 握手（协议版本校验 + `allow_injection` 门控）→ 组装
+/// 路由 → rmcp `serve_server`（initialize 协商）→ 等待 server 结束
+/// （客户端断开 / 传输关闭）。
+pub async fn run_mcp_server_on<R, W>(
+    ipc: IpcClient,
+    reader: R,
+    writer: W,
+) -> Result<(), RunMcpError>
+where
+    R: AsyncRead + Send + 'static + Unpin,
+    W: AsyncWrite + Send + 'static + Unpin,
+{
+    let hello = ipc.hello().await.map_err(RunMcpError::Ipc)?;
+    if hello.version != IPC_PROTOCOL_VERSION {
+        return Err(RunMcpError::Ipc(IpcError::Protocol(format!(
+            "ipc protocol version mismatch: daemon {}, expected {IPC_PROTOCOL_VERSION}",
+            hello.version
+        ))));
+    }
+
+    let mut router = Router::new(TesseraMcpHandler { ipc });
+    // R7（controller note 5）：未知工具名 → JSON-RPC method-not-found（-32601，
+    // 落到 handler 默认 call_tool），而非 rmcp 默认的 invalid_params
+    // "tool not found"（-32602）——透明穿透 = 语义更准确的错误码。
+    router.tool_router.transparent_when_not_found = true;
+    router = router
+        .with_tool(session_list_route())
+        .with_tool(read_scrollback_route());
+    // §9.5：send_input 仅在守护进程 allow_injection 时注册（默认 = 只读集）。
+    let router = if hello.allow_injection {
+        router.with_tool(send_input_route())
+    } else {
+        router
+    };
+
+    let running = serve_server(router, (reader, writer))
+        .await
+        .map_err(|e| RunMcpError::Rmcp(Box::new(e.into())))?;
+    running
+        .waiting()
+        .await
+        .map_err(|e| RunMcpError::Rmcp(Box::new(e.into())))?;
+    Ok(())
+}
+
+/// stdio 拉起 MCP server（`tessd mcp` 子命令入口）：连接守护进程 IPC 后
+/// 在标准流上服务 MCP。stdout 保留给 MCP 协议——运营日志一律 stderr。
+pub async fn run_mcp_server(ipc: IpcClient) -> Result<(), RunMcpError> {
+    let (reader, writer) = rmcp::transport::io::stdio_pipes();
+    run_mcp_server_on(ipc, reader, writer).await
+}

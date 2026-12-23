@@ -31,6 +31,25 @@ use crate::audit::{self, AuditEntry, AuditLog};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ApprovalId(u64);
 
+impl ApprovalId {
+    /// IPC 线格式表示（Task 7）：返回内值计数器。
+    ///
+    /// IPC 协议以 u64 承载审批 id（[`crate::ipc::IpcRequest::ResolveApproval`]）；
+    /// 内值保持私有以阻止**构造**任意 id，线格式只做单向透出。
+    pub const fn as_u64(&self) -> u64 {
+        self.0
+    }
+
+    /// 从线格式表示重建（Task 7，IPC server 侧消费入站请求）。
+    ///
+    /// 安全性：[`ApprovalBridge::resolve`] 有 unknown-id 守卫——伪造 / 越界
+    /// id 只会得到 `unknown approval id` 错误，无法触碰他人审批；id 可猜测性
+    /// 处于同用户信任边界内（§4.6 基线，peer credential 加固属 Phase 1）。
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 /// 请求方 agent 的来源身份：审计记录 `agent` / `session` 字段的输入
 /// （设计文档 §4.6）。
 ///
@@ -81,6 +100,20 @@ impl ApprovalBridge {
             pending: HashMap::new(),
             queues: HashMap::new(),
         }
+    }
+
+    /// 列出当前可见的 pane（Task 7：只读直通后端）。
+    ///
+    /// Mediated Host Bridge（§3.3）：IPC server 侧的一切会话操作都经 bridge
+    /// ——后端句柄由 bridge 独占，调用方不另持引用。只读、无审计（审计边界
+    /// 由调用方在 IPC 层写工具调用记录，见 [`crate::ipc`]）。
+    ///
+    /// `&mut self`（而非 `&self`）：`ApprovalBridge` 为 Send 而非 Sync
+    /// （后端 `Box<dyn SessionBackend>` 只泄漏 Send），`&self` 会使返回
+    /// future 非 Send、破坏 owning task 的 `tokio::spawn`（`&mut T: Send`
+    /// ⟺ `T: Send`）。单拥有者模型下独占借用本就是语义要求。
+    pub async fn list_panes(&mut self) -> Vec<PaneId> {
+        self.backend.list_panes().await
     }
 
     /// agent 请求向 `pane` 注入 `text`。**不注入**（安全不变量 §3.3）：

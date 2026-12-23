@@ -3,8 +3,10 @@
 //! Phase 0 骨架入口（实施计划见 docs/plans/）：
 //! - clap 子命令 `daemon`：占位启动，打印启动信息后退出——Phase 0 尚无
 //!   IPC 监听面（不做任何网络监听）；
+//! - clap 子命令 `mcp`：stdio MCP 代理，连接守护进程 IPC（Task 7，
+//!   见 [`tessd::mcp_proxy`]）；
 //! - tracing 初始化：由 `RUST_LOG` 控制，输出只写 **stderr**——stdout 保留
-//!   给未来的 MCP stdio 通道，守护进程不得向其写运营日志；
+//!   给 MCP stdio 通道，守护进程/代理不得向其写运营日志；
 //! - 配置：平台特定默认路径 + CLI flag 覆盖（见 `tessd::config`）。
 
 use clap::Parser;
@@ -19,6 +21,13 @@ async fn main() {
     let config = Config::from_cli(&cli);
     match cli.command {
         Command::Daemon { .. } => run_daemon(&config),
+        Command::Mcp => {
+            if let Err(e) = tessd::mcp_proxy::run(&config).await {
+                // stdout 保留给 MCP stdio 通道——错误一律 stderr + 非零退出。
+                eprintln!("tessd mcp: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 

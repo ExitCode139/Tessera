@@ -1,0 +1,707 @@
+//! MCP 最小工具集测试（Task 7，接口层）。
+//!
+//! 全栈进程内验证：真实 [`IpcServer`]（mock 后端 + 真实审计文件）+ 真实
+//! [`protocol::mcp::run_mcp_server_on`]（rmcp server）+ rmcp 测试客户端
+//! （经 duplex 流，驱动真实 initialize/tools/list/tools/call 协议）。
+//!
+//! 钉扎内容（brief Step 1 + controller notes 5/6 + Review Focus 4）：
+//! - `session.list` 返回 pane 列表，且写工具调用审计（P4）；
+//! - `terminal.send_input` 返回 pending 审批 id 且后端未注入；resolve 后
+//!   注入发生（经 bridge，绝不直接注入）；reject 零注入；
+//! - 默认（无 `--allow-injection`）工具列表**不含** `terminal.send_input`；
+//!   启用后含之（两态钉扎）；IPC 层同样拒绝（defense in depth）；
+//! - `read_scrollback` 调用后审计文件含工具调用条目（Phase 0 内容边界：
+//!   scrollback 源属 backend/session 层，未接线前返回结构化错误）；
+//! - 工具 schema 带 `version: 1` 声明（§4.4）；
+//! - R7 畸形输入：畸形 JSON 行 → 错误响应且继续服务；未知 IPC 请求变体
+//!   → 错误；未知 MCP 工具名 → JSON-RPC method-not-found；
+//! - Review Focus 4：MCP client 断开 → pending 审批保留待决策、服务健康、
+//!   无死锁；
+//! - （cfg(unix)）IPC socket 权限 `0600`。
+//!
+//! 平台：unix socket（CI ubuntu/macos）/ Windows 命名管道（本地即运行——
+//! 比 brief "仅编译验证"更强的本地证据）。mock 后端与 `bridge.rs` 测试
+//! 同模式；临时文件唯一命名（controller note 8 模式）。
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use protocol::ApprovalDecision;
+use protocol::ipc::{
+    IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ServeOptions,
+};
+use protocol::mcp::run_mcp_server_on;
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, ErrorCode};
+use rmcp::service::{RoleClient, RunningService};
+use serde_json::{Value, json};
+use session::{PaneId, SessionBackend};
+
+const TEST_AGENT: &str = "test-agent";
+
+// ---------------------------------------------------------------------------
+// mock 后端（与 tests/bridge.rs 同模式；list_panes 返回受控 pane 列表）
+// ---------------------------------------------------------------------------
+
+/// 输入记录：`(pane, 注入文本)` 序列。
+type InputLog = Arc<Mutex<Vec<(PaneId, String)>>>;
+
+/// 记录每一次 `send_input` 调用：注入行为的唯一观测点。
+struct MockBackend {
+    inputs: InputLog,
+    panes: Vec<PaneId>,
+}
+
+impl SessionBackend for MockBackend {
+    fn list_panes(&self) -> Pin<Box<dyn Future<Output = Vec<PaneId>> + Send + '_>> {
+        let panes = self.panes.clone();
+        Box::pin(async move { panes })
+    }
+
+    fn send_input(
+        &self,
+        pane: &PaneId,
+        text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let pane = pane.clone();
+        let text = text.to_owned();
+        Box::pin(async move {
+            self.inputs.lock().unwrap().push((pane, text));
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 临时资源（唯一命名 + Drop 清理）
+// ---------------------------------------------------------------------------
+
+/// 测试结束清理的临时文件（审计日志、unix socket 文件）。
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 唯一 nonce：pid + 纳秒尾段 + 进程内序号（避免跨平台 socket 路径长度
+/// 上限：紧凑格式）。
+fn unique_nonce() -> String {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 % 100_000_000)
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, n)
+}
+
+/// 测试 IPC 端点：unix socket 文件 / Windows 命名管道（唯一名）。
+fn test_socket_path(nonce: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("tessera-t-{nonce}.sock"))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\.\pipe\tessera-t-{nonce}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 全栈 harness：IpcServer + MCP server + rmcp 测试客户端
+// ---------------------------------------------------------------------------
+
+struct Harness {
+    /// rmcp 测试客户端（已 initialize）。
+    client: RunningService<RoleClient, ()>,
+    /// 原始 IPC 客户端：resolve / defense-in-depth / 断开测试用。
+    ipc: IpcClient,
+    /// mock 后端输入记录。
+    inputs: InputLog,
+    audit_path: PathBuf,
+    socket_path: PathBuf,
+    _server: tokio::task::JoinHandle<()>,
+    _mcp: tokio::task::JoinHandle<Result<(), protocol::mcp::RunMcpError>>,
+    _temp: TempFiles,
+}
+
+/// 搭建全栈：bind IPC server（mock 后端 + 审计）→ 连接 IpcClient →
+/// duplex 流上拉起 run_mcp_server_on → rmcp 客户端连接。
+async fn setup(allow_injection: bool) -> Harness {
+    let nonce = unique_nonce();
+    let socket_path = test_socket_path(&nonce);
+    let audit_path = std::env::temp_dir().join(format!("tessera-t-audit-{nonce}.jsonl"));
+
+    let inputs: InputLog = Arc::new(Mutex::new(Vec::new()));
+    let backend = MockBackend {
+        inputs: inputs.clone(),
+        panes: vec!["pane-1".into(), "pane-2".into()],
+    };
+
+    let server = IpcServer::bind(&socket_path).expect("bind IPC 端点");
+    let server_handle = server
+        .serve(
+            Box::new(backend),
+            &audit_path,
+            ServeOptions {
+                allow_injection,
+                agent: TEST_AGENT.to_owned(),
+            },
+        )
+        .expect("serve IPC server");
+
+    let ipc = IpcClient::connect(&socket_path).await.expect("connect IPC");
+
+    let (server_transport, client_transport) = tokio::io::duplex(256 * 1024);
+    let (reader, writer) = tokio::io::split(server_transport);
+    let mcp_handle = tokio::spawn(run_mcp_server_on(ipc.clone(), reader, writer));
+
+    let client = ().serve(client_transport).await.expect("MCP client serve");
+
+    let mut temp = vec![audit_path.clone()];
+    if cfg!(unix) {
+        // 运行时判断（非 cfg 属性）：Windows 下命名管道无文件可清理，
+        // remove_file 静默失败。
+        temp.push(socket_path.clone());
+    }
+    Harness {
+        client,
+        ipc,
+        inputs,
+        audit_path,
+        socket_path,
+        _server: server_handle,
+        _mcp: mcp_handle,
+        _temp: TempFiles(temp),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 断言辅助
+// ---------------------------------------------------------------------------
+
+/// 审计文件 → JSONL 逐行解析（naive line reader：每行一个 JSON 对象）。
+fn audit_lines(path: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("审计行必须是 JSON"))
+        .collect()
+}
+
+/// 工具调用审计条目（`record == "tool_call"` 判别）。
+fn tool_call_entries(lines: &[Value]) -> Vec<&Value> {
+    lines
+        .iter()
+        .filter(|v| v.get("record").and_then(Value::as_str) == Some("tool_call"))
+        .collect()
+}
+
+/// `tools/list` 的工具名（排序）。
+async fn tool_names(client: &RunningService<RoleClient, ()>) -> Vec<String> {
+    let mut names: Vec<String> = client
+        .peer()
+        .list_tools(Default::default())
+        .await
+        .expect("tools/list")
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 调用工具并解包 `CallToolResult`。
+async fn call_tool(
+    client: &RunningService<RoleClient, ()>,
+    name: &str,
+    args: Value,
+) -> rmcp::model::CallToolResult {
+    let arguments = args.as_object().cloned().unwrap_or_default();
+    client
+        .call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(arguments))
+        .await
+        .expect("tools/call 应有响应（工具级错误以 isError 结果表达）")
+}
+
+/// 结果首块文本。
+fn first_text(result: &rmcp::model::CallToolResult) -> String {
+    use rmcp::model::ContentBlock;
+    result
+        .content
+        .first()
+        .map(|b| match b {
+            ContentBlock::Text(t) => t.text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        })
+        .unwrap_or_default()
+}
+
+/// 经原始 IPC 客户端 resolve 审批（tess CLI 路径，非 MCP 工具面）。
+async fn resolve_via_ipc(ipc: &IpcClient, id: u64, decision: ApprovalDecision) -> IpcResponse {
+    ipc.request(IpcRequest::ResolveApproval { id, decision })
+        .await
+        .expect("resolve 应成功")
+}
+
+// ---------------------------------------------------------------------------
+// brief Step 1：session.list / send_input 审批流
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn session_list_returns_panes_and_audits_the_call() {
+    let h = setup(true).await;
+    let result = call_tool(&h.client, "session.list", json!({})).await;
+
+    // pane 列表来自后端（真实 list_panes 经 IPC → bridge）。
+    let panes = result
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("panes").cloned());
+    assert_eq!(panes, Some(json!(["pane-1", "pane-2"])));
+    assert_ne!(result.is_error, Some(true));
+
+    // P4：只读工具调用同样写审计（tool、args 摘要、ts）。
+    let lines = audit_lines(&h.audit_path);
+    let entries = tool_call_entries(&lines);
+    assert_eq!(entries.len(), 1, "session.list 应恰写一条工具调用审计");
+    let entry = entries[0];
+    assert_eq!(entry["tool"], json!("session.list"));
+    assert_eq!(entry["agent"], json!(TEST_AGENT));
+    assert_eq!(entry["record"], json!("tool_call"));
+    assert!(entry["ts"].as_str().is_some_and(|ts| ts.ends_with('Z')));
+}
+
+#[tokio::test]
+async fn send_input_returns_pending_id_and_injection_happens_only_after_resolve() {
+    let h = setup(true).await;
+    let result = call_tool(
+        &h.client,
+        "terminal.send_input",
+        json!({ "pane": "pane-1", "text": "ls\n" }),
+    )
+    .await;
+
+    // 返回 pending 审批 id；后端未注入（安全不变量 §3.3）。
+    let approval_id = result
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("approval_id").and_then(Value::as_u64))
+        .expect("send_input 结果应携带 approval_id");
+    assert_eq!(
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str),
+        Some("pending")
+    );
+    assert!(
+        h.inputs.lock().unwrap().is_empty(),
+        "未审批输入永不抵达后端：{:?}",
+        h.inputs.lock().unwrap()
+    );
+
+    // 审计：pending 记录（decision = null，命令文本原样）。
+    let lines = audit_lines(&h.audit_path);
+    let pending: Vec<&Value> = lines
+        .iter()
+        .filter(|v| v.get("record").is_none() && v.get("decision").is_some())
+        .filter(|v| v["command"] == json!("ls\n"))
+        .collect();
+    assert_eq!(pending.len(), 1, "应恰有一条 pending 审计记录");
+    assert!(pending[0]["decision"].is_null(), "pending = decision null");
+
+    // resolve（tess CLI 路径）→ 注入发生。
+    resolve_via_ipc(&h.ipc, approval_id, ApprovalDecision::Approve).await;
+    assert_eq!(
+        h.inputs.lock().unwrap().as_slice(),
+        &[("pane-1".to_owned(), "ls\n".to_owned())][..],
+        "approve 后注入应发生且内容原样"
+    );
+    // 审计：决策记录追加（approve）。
+    let lines = audit_lines(&h.audit_path);
+    let decided: Vec<&Value> = lines
+        .iter()
+        .filter(|v| v.get("record").is_none() && v["decision"] == json!("approve"))
+        .collect();
+    assert_eq!(decided.len(), 1, "应追加一条 approve 决策记录");
+}
+
+#[tokio::test]
+async fn send_input_rejection_injects_nothing() {
+    let h = setup(true).await;
+    let result = call_tool(
+        &h.client,
+        "terminal.send_input",
+        json!({ "pane": "pane-1", "text": "rm -rf /\n" }),
+    )
+    .await;
+    let approval_id = result
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("approval_id").and_then(Value::as_u64))
+        .expect("approval_id");
+
+    resolve_via_ipc(&h.ipc, approval_id, ApprovalDecision::Reject).await;
+    assert!(
+        h.inputs.lock().unwrap().is_empty(),
+        "reject 零注入：{:?}",
+        h.inputs.lock().unwrap()
+    );
+    let lines = audit_lines(&h.audit_path);
+    let rejected = lines
+        .iter()
+        .filter(|v| v["decision"] == json!("reject"))
+        .count();
+    assert_eq!(rejected, 1, "应追加一条 reject 决策记录");
+}
+
+// ---------------------------------------------------------------------------
+// controller note 6：allow_injection 两态钉扎（§9.5）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn default_toolset_excludes_send_input() {
+    let h = setup(false).await;
+    let names = tool_names(&h.client).await;
+    assert_eq!(
+        names,
+        vec![
+            "session.list".to_owned(),
+            "terminal.read_scrollback".to_owned()
+        ],
+        "默认（无 --allow-injection）= 只读工具集"
+    );
+
+    // 调用未注册工具 → JSON-RPC method-not-found（R7：rmcp 默认行为验证）。
+    let err = h
+        .client
+        .call_tool(CallToolRequestParams::new("terminal.send_input"))
+        .await
+        .expect_err("未注册工具应报错");
+    match err {
+        rmcp::ServiceError::McpError(e) => assert_eq!(
+            e.code,
+            ErrorCode::METHOD_NOT_FOUND,
+            "未知工具应为 JSON-RPC method-not-found（-32601）：{e}"
+        ),
+        other => panic!("未知工具应为 JSON-RPC error，实际：{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn injection_enabled_toolset_includes_send_input() {
+    let h = setup(true).await;
+    let names = tool_names(&h.client).await;
+    assert!(
+        names.contains(&"terminal.send_input".to_owned()),
+        "启用 --allow-injection 后应注册 send_input：{names:?}"
+    );
+    assert_eq!(names.len(), 3);
+}
+
+#[tokio::test]
+async fn injection_disabled_rejects_request_injection_at_ipc_layer() {
+    // defense in depth：即便 MCP 面未注册工具，IPC 层同样拒绝。
+    let h = setup(false).await;
+    let err = h
+        .ipc
+        .request(IpcRequest::RequestInjection {
+            pane: "pane-1".into(),
+            text: "ls\n".into(),
+        })
+        .await
+        .expect_err("allow_injection=false 时 IPC 层应拒绝注入");
+    match err {
+        IpcError::Remote(msg) => assert!(
+            msg.contains("allow-injection") || msg.contains("injection"),
+            "拒绝消息应说明原因：{msg}"
+        ),
+        other => panic!("应为 Remote 错误：{other:?}"),
+    }
+    assert!(h.inputs.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// read_scrollback：审计覆盖 + Phase 0 内容边界
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn read_scrollback_is_audited_and_reports_phase0_boundary() {
+    let h = setup(true).await;
+    let result = call_tool(
+        &h.client,
+        "terminal.read_scrollback",
+        json!({ "pane": "pane-1", "range": 50 }),
+    )
+    .await;
+
+    // Phase 0：scrollback 源属 backend/session 层（controller note 8），
+    // 未接线 → 结构化工具错误（诚实报告，不伪造内容）。
+    assert_eq!(result.is_error, Some(true), "Phase 0 应报工具级错误");
+    assert!(
+        first_text(&result).contains("scrollback"),
+        "错误消息应说明 scrollback 边界：{}",
+        first_text(&result)
+    );
+
+    // P4：只读调用同样审计（tool + args 摘要 + ts）。
+    let lines = audit_lines(&h.audit_path);
+    let entries = tool_call_entries(&lines);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["tool"], json!("terminal.read_scrollback"));
+    assert_eq!(entries[0]["pane"], json!("pane-1"));
+    assert!(
+        entries[0]["args"]
+            .as_str()
+            .is_some_and(|a| a.contains("pane-1")),
+        "args 摘要应含 pane：{}",
+        entries[0]["args"]
+    );
+    // 内容边界：审计绝不含 scrollback 内容（此处无源可泄；钉扎字段集）。
+    assert!(entries[0].get("output").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// §4.4：工具 schema 版本声明
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tool_schemas_declare_version_1() {
+    let h = setup(true).await;
+    let tools = h
+        .client
+        .peer()
+        .list_tools(Default::default())
+        .await
+        .expect("tools/list")
+        .tools;
+    assert_eq!(tools.len(), 3);
+    for tool in &tools {
+        assert_eq!(
+            tool.input_schema.get("version"),
+            Some(&json!(1)),
+            "工具 {} 的 schema 应声明 version: 1",
+            tool.name
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPC 握手 + 协议版本
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ipc_hello_reports_protocol_version_and_injection_flag() {
+    let h = setup(false).await;
+    match h.ipc.request(IpcRequest::Hello).await.expect("hello") {
+        IpcResponse::Hello {
+            version,
+            allow_injection,
+        } => {
+            assert_eq!(version, IPC_PROTOCOL_VERSION);
+            assert!(!allow_injection);
+        }
+        other => panic!("expected Hello, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R7：畸形输入 / 未知变体 / 断开（接口层红线）
+// ---------------------------------------------------------------------------
+
+/// 原始字节级 IPC 客户端（绕过 IpcClient 的序列化，发送畸形载荷）。
+#[cfg(unix)]
+struct RawConn {
+    reader: tokio::io::BufReader<tokio::io::ReadHalf<tokio::net::UnixStream>>,
+    writer: tokio::io::WriteHalf<tokio::net::UnixStream>,
+}
+
+#[cfg(windows)]
+struct RawConn {
+    reader:
+        tokio::io::BufReader<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+    writer: tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
+}
+
+impl RawConn {
+    async fn connect(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let stream = tokio::net::UnixStream::connect(path).await?;
+            let (r, w) = tokio::io::split(stream);
+            Ok(Self {
+                reader: tokio::io::BufReader::new(r),
+                writer: w,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let pipe = ClientOptions::new().open(path)?;
+            let (r, w) = tokio::io::split(pipe);
+            Ok(Self {
+                reader: tokio::io::BufReader::new(r),
+                writer: w,
+            })
+        }
+    }
+
+    async fn write_line(&mut self, payload: &str) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            #[cfg(unix)]
+            Self { writer, .. } => {
+                writer.write_all(payload.as_bytes()).await?;
+                writer.flush().await
+            }
+            #[cfg(windows)]
+            Self { writer, .. } => {
+                writer.write_all(payload.as_bytes()).await?;
+                writer.flush().await
+            }
+        }
+    }
+
+    async fn read_line(&mut self) -> std::io::Result<String> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        match self {
+            #[cfg(unix)]
+            Self { reader, .. } => {
+                reader.read_line(&mut line).await?;
+            }
+            #[cfg(windows)]
+            Self { reader, .. } => {
+                reader.read_line(&mut line).await?;
+            }
+        }
+        Ok(line)
+    }
+}
+
+#[tokio::test]
+async fn malformed_ipc_line_gets_error_response_and_server_keeps_serving() {
+    let h = setup(true).await;
+    let mut raw = RawConn::connect(&h.temp_socket_path())
+        .await
+        .expect("raw connect");
+
+    // 畸形 JSON 行 → 错误响应（不崩溃、不断连）。
+    raw.write_line("this is not json {{{\n")
+        .await
+        .expect("write malformed");
+    let resp: Value = serde_json::from_str(&raw.read_line().await.expect("read error resp"))
+        .expect("error response must be JSON");
+    assert_eq!(resp["type"], json!("error"));
+    assert!(resp["message"].as_str().is_some());
+
+    // 同一连接继续服务：合法请求正常响应。
+    raw.write_line("{\"type\":\"list_sessions\"}\n")
+        .await
+        .expect("write valid");
+    let resp: Value = serde_json::from_str(&raw.read_line().await.expect("read resp"))
+        .expect("response must be JSON");
+    assert_eq!(resp["type"], json!("panes"));
+    assert_eq!(resp["panes"], json!(["pane-1", "pane-2"]));
+
+    // 服务器整体健康：新连接 + MCP 客户端仍可用。
+    let result = call_tool(&h.client, "session.list", json!({})).await;
+    assert!(result.structured_content.unwrap().get("panes").is_some());
+}
+
+#[tokio::test]
+async fn unknown_ipc_request_variant_errors() {
+    let h = setup(true).await;
+    let mut raw = RawConn::connect(&h.temp_socket_path())
+        .await
+        .expect("raw connect");
+    raw.write_line("{\"type\":\"frobnicate\",\"pane\":\"pane-1\"}\n")
+        .await
+        .expect("write unknown variant");
+    let resp: Value = serde_json::from_str(&raw.read_line().await.expect("read resp"))
+        .expect("error response must be JSON");
+    assert_eq!(resp["type"], json!("error"));
+    assert!(resp["message"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn client_disconnect_keeps_pending_approval_and_server_healthy() {
+    // Review Focus 4：MCP client 中途断开 → 无死锁、pending 审批保留待
+    // 决策、服务（IPC + bridge）不阻塞。
+    let h = setup(true).await;
+    let result = call_tool(
+        &h.client,
+        "terminal.send_input",
+        json!({ "pane": "pane-1", "text": "whoami\n" }),
+    )
+    .await;
+    let approval_id = result
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("approval_id").and_then(Value::as_u64))
+        .expect("approval_id");
+
+    // 断开：丢弃 MCP 客户端（duplex 关闭 → MCP server 任务结束）。
+    let socket_path = h.temp_socket_path();
+    drop(h.client);
+    h._mcp.abort();
+
+    // pending 审批保留：经原始 IPC（tess CLI 路径）resolve 仍成功并注入。
+    resolve_via_ipc(&h.ipc, approval_id, ApprovalDecision::Approve).await;
+    assert_eq!(
+        h.inputs.lock().unwrap().as_slice(),
+        &[("pane-1".to_owned(), "whoami\n".to_owned())][..],
+        "断开后 pending 审批应保留待决策且可 resolve"
+    );
+
+    // 服务器健康：新 IPC 连接仍可用。
+    let fresh = IpcClient::connect(&socket_path).await.expect("reconnect");
+    match fresh
+        .request(IpcRequest::ListSessions)
+        .await
+        .expect("list after disconnect")
+    {
+        IpcResponse::Panes { panes } => assert_eq!(panes, vec!["pane-1", "pane-2"]),
+        other => panic!("expected Panes, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cfg(unix)：socket 权限 0600
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_permissions_are_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let nonce = unique_nonce();
+    let path = test_socket_path(&nonce);
+    let _server = IpcServer::bind(&path).expect("bind");
+    let mode = std::fs::metadata(&path)
+        .expect("stat socket")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "socket 权限应为 0600，实际 {mode:o}");
+    let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// harness 辅助：暴露 socket 路径（断开测试复用连接）
+// ---------------------------------------------------------------------------
+
+impl Harness {
+    fn temp_socket_path(&self) -> PathBuf {
+        self.socket_path.clone()
+    }
+}

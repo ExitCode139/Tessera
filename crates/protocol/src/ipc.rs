@@ -1,0 +1,625 @@
+//! 守护进程 IPC：行协议 server/client（设计文档 §3.1 controller-first、§9.3）。
+//!
+//! **线协议**：serde JSON，一行一个对象，`\n` 分隔（[`IpcRequest`] /
+//! [`IpcResponse`]，`type` 字段判别）。客户端同一连接上**同步**请求-响应
+//! （写一行 → 读一行）；[`IpcClient`] 内部 [`Mutex`] 串行化，支持多任务
+//! 共享（Clone + Send + Sync）。单行读取上限 [`MAX_LINE_BYTES`]（防御性
+//! 边界；同用户进程属信任边界，§4.6 基线）。
+//!
+//! **传输**：Unix socket（CI ubuntu/macos 运行时验证）/ Windows 命名管道
+//! （本地即运行；`\\.\pipe\tessera-tessd` 无每用户成分 + ACL 加固属
+//! Phase 1，见 task-7 报告 R14）。socket 权限 `0600` + 用户私有目录
+//! （brief IPC 安全）。**无网络监听**（§9.3：仅本地 IPC）。
+//!
+//! **并发模型（controller note 2，Task 7 架构决策）**：
+//! - **单一 owning task** 持有 [`ApprovalBridge`]（内含后端 + 审计）：全部
+//!   请求经有界 mpsc 通道路由到该任务**串行**处理——一个 bridge、一个审计
+//!   日志、决策串行（安全不变量）。连接任务（每连接一个，Send）只读写
+//!   流并经通道投递请求 / 接收响应（oneshot）。
+//! - owning task 可 `tokio::spawn` 的前提是 [`SessionBackend`] 满足 `Send`
+//!   supertrait（controller note 2b 的最小契约扩展；单拥有者模型，不要求
+//!   `Sync`）。纯 note 2a（LocalSet + spawn_local）被否：嵌套 LocalSet 语义
+//!   不确定且守护进程接线处负担重。
+//! - 慢请求（如 resolve 等待注入）阻塞同一 bridge 上的后续请求——串行
+//!   模型的固有代价，Phase 0 可接受（本地 IPC，P95 < 300 ms 余量充足）。
+//!
+//! **断开处理（Review Focus 4）**：客户端掉线 → 连接任务在下次读/写时
+//! 感知并关闭；已投递到 owning task 的在途请求**运行至完成**（副作用已
+//! 发生：pending 审批保留待决策），响应写入失败即丢弃——无死锁、无泄漏、
+//! 总线不阻塞（T7 无总线交互）。在途请求的**取消**（断开即跳过未处理
+//! 请求）需要取消信道，属 Phase 1 候选——已记录。
+//!
+//! **审计（P4 / §9.1）**：只读工具调用（`session.list` /
+//! `terminal.read_scrollback`）由 owning task 写 [`ToolCallEntry`]；
+//! `terminal.send_input` 的审计由 bridge 的 pending / 决策记录覆盖
+//! （不重复）。审计写失败 → fail-closed 拒绝调用（与 R15 同一哲学）。
+//!
+//! **allow_injection（§9.5）**：[`ServeOptions::allow_injection`] = false
+//! 时 [`IpcRequest::RequestInjection`] 一律拒绝（defense in depth；MCP 侧
+//! 另经 [`crate::mcp`] 的 Hello 握手不注册 send_input 工具）。
+//!
+//! **Hello 握手**：[`IpcRequest::Hello`] → [`IpcResponse::Hello`] 携带
+//! IPC 协议版本与 `allow_injection`——MCP server 据此门控工具注册
+//! （brief §9.5：注册以**守护进程**的 flag 为准，而非代理自身的 flag）。
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::ApprovalDecision;
+use crate::audit::{self, AuditLog, ToolCallEntry, truncate_args_summary};
+use crate::bridge::{AgentSource, ApprovalBridge, ApprovalId};
+use session::SessionBackend;
+
+/// IPC 线协议版本（Hello 握手交换；不匹配 → MCP server 拒绝启动）。
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+/// 请求通道容量：有界（背压）；owning task 串行消费，容量只影响排队深度。
+const REQUEST_CHANNEL_CAPACITY: usize = 64;
+
+/// 单行读取上限（1 MiB）：防御性边界——畸形/恶意超长行不会耗尽内存。
+/// 覆盖未来 scrollback 响应；当前 Phase 0 响应均为小对象。
+const MAX_LINE_BYTES: u64 = 1024 * 1024;
+
+/// 连接任务 → owning task 的消息：请求 + 响应回信道。
+type IpcMessage = (IpcRequest, oneshot::Sender<IpcResponse>);
+
+// ---------------------------------------------------------------------------
+// 线协议类型
+// ---------------------------------------------------------------------------
+
+/// IPC 请求（client → daemon）。`type` 字段判别（snake_case）。
+///
+/// `ResolveApproval` 供 `tess` CLI 使用（Task 8）——MCP 工具面**无**
+/// resolve 入口（brief：最小工具面）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    /// 握手：返回协议版本 + `allow_injection`（§9.5 门控依据）。
+    Hello,
+    /// 列出可见 pane（MCP `session.list`）。
+    ListSessions,
+    /// 读取 pane scrollback（MCP `terminal.read_scrollback`）。
+    /// `range` = 末尾 N 行（`None` = 全部可用）；Phase 0 scrollback 源
+    /// 未接线（backend/session 层能力），一律返回结构化错误。
+    ReadScrollback { pane: String, range: Option<u64> },
+    /// 请求注入（MCP `terminal.send_input`，经 bridge 审批，不直接注入）。
+    RequestInjection { pane: String, text: String },
+    /// 用户对审批作出决策（tess CLI 路径）。
+    ResolveApproval { id: u64, decision: ApprovalDecision },
+}
+
+/// IPC 响应（daemon → client）。`type` 字段判别。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcResponse {
+    /// Hello 握手响应。
+    Hello { version: u32, allow_injection: bool },
+    /// [`IpcRequest::ListSessions`] 成功：pane 列表。
+    Panes { panes: Vec<String> },
+    /// [`IpcRequest::ReadScrollback`] 成功：scrollback 行。
+    /// Phase 0 不产出（源未接线）——线契约占位，接线时追加产出即可。
+    #[allow(dead_code)]
+    Scrollback { lines: Vec<String> },
+    /// [`IpcRequest::RequestInjection`] 成功：pending 审批 id（未注入）。
+    ApprovalCreated { id: u64 },
+    /// [`IpcRequest::ResolveApproval`] 成功。
+    Resolved,
+    /// 操作被拒绝 / 失败（消息说明原因）。畸形请求行亦回此变体
+    /// （服务器继续服务，R7）。
+    Error { message: String },
+}
+
+/// IPC 错误（client 侧）：传输 / 对端拒绝 / 线格式违例。
+#[derive(Debug)]
+pub enum IpcError {
+    /// 传输 IO 失败（连接断开、读写失败等）。
+    Io(io::Error),
+    /// 对端返回 [`IpcResponse::Error`]（操作被拒绝 / 失败）。
+    Remote(String),
+    /// 线格式违例（无法解析的响应行等）。
+    Protocol(String),
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "ipc io error: {e}"),
+            Self::Remote(m) => write!(f, "{m}"),
+            Self::Protocol(p) => write!(f, "ipc protocol error: {p}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Remote(_) | Self::Protocol(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for IpcError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Hello 握手结果（[`IpcClient::hello`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerHello {
+    /// IPC 线协议版本。
+    pub version: u32,
+    /// 守护进程是否以 `--allow-injection` 启动（§9.5 门控依据）。
+    pub allow_injection: bool,
+}
+
+// ---------------------------------------------------------------------------
+// client
+// ---------------------------------------------------------------------------
+
+/// 客户端连接（平台特定流的读写半）。
+enum Conn {
+    #[cfg(unix)]
+    Unix {
+        reader: BufReader<tokio::io::ReadHalf<tokio::net::UnixStream>>,
+        writer: tokio::io::WriteHalf<tokio::net::UnixStream>,
+    },
+    #[cfg(windows)]
+    Windows {
+        reader: BufReader<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+        writer: tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
+    },
+}
+
+impl Conn {
+    async fn write_line(&mut self, line: &str) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { writer, .. } => {
+                writer.write_all(line.as_bytes()).await?;
+                writer.flush().await
+            }
+            #[cfg(windows)]
+            Self::Windows { writer, .. } => {
+                writer.write_all(line.as_bytes()).await?;
+                writer.flush().await
+            }
+        }
+    }
+
+    /// 读一行（含 `\n`）；返回 0 = 对端关闭。上限 [`MAX_LINE_BYTES`]。
+    async fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { reader, .. } => reader.take(MAX_LINE_BYTES).read_line(buf).await,
+            #[cfg(windows)]
+            Self::Windows { reader, .. } => reader.take(MAX_LINE_BYTES).read_line(buf).await,
+        }
+    }
+}
+
+/// IPC 客户端：连接守护进程端点，同步请求-响应。
+///
+/// Clone 共享同一连接（[`Mutex`] 串行化）；Send + Sync——MCP 工具 handler
+/// （rmcp 要求 Send + Sync）可持有。
+#[derive(Clone)]
+pub struct IpcClient {
+    conn: Arc<Mutex<Conn>>,
+}
+
+#[cfg(unix)]
+async fn connect_platform(path: &Path) -> io::Result<Conn> {
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    let (read, write) = tokio::io::split(stream);
+    Ok(Conn::Unix {
+        reader: BufReader::new(read),
+        writer: write,
+    })
+}
+
+#[cfg(windows)]
+async fn connect_platform(path: &Path) -> io::Result<Conn> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let pipe = ClientOptions::new().open(path)?;
+    let (read, write) = tokio::io::split(pipe);
+    Ok(Conn::Windows {
+        reader: BufReader::new(read),
+        writer: write,
+    })
+}
+
+impl IpcClient {
+    /// 连接 `path` 处的守护进程 IPC 端点（unix socket / Windows 命名管道）。
+    pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        let conn = connect_platform(path.as_ref()).await?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// 发送一个请求并等待响应（串行化：同一连接同一时刻一个在途请求）。
+    ///
+    /// 对端 [`IpcResponse::Error`] 映射为 [`IpcError::Remote`]；传输失败
+    /// → [`IpcError::Io`]；响应行无法解析 → [`IpcError::Protocol`]。
+    pub async fn request(&self, req: IpcRequest) -> Result<IpcResponse, IpcError> {
+        let mut conn = self.conn.lock().await;
+        let mut line = serde_json::to_string(&req)
+            .map_err(|e| IpcError::Protocol(format!("serialize request: {e}")))?;
+        line.push('\n');
+        conn.write_line(&line).await?;
+
+        let mut resp_line = String::new();
+        let n = conn.read_line(&mut resp_line).await?;
+        if n == 0 {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "daemon closed the IPC connection",
+            )));
+        }
+        let resp: IpcResponse = serde_json::from_str(resp_line.trim())
+            .map_err(|e| IpcError::Protocol(format!("malformed response line: {e}")))?;
+        match resp {
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Ok(other),
+        }
+    }
+
+    /// Hello 握手：协议版本 + `allow_injection`（§9.5 门控依据）。
+    pub async fn hello(&self) -> Result<ServerHello, IpcError> {
+        match self.request(IpcRequest::Hello).await? {
+            IpcResponse::Hello {
+                version,
+                allow_injection,
+            } => Ok(ServerHello {
+                version,
+                allow_injection,
+            }),
+            other => Err(IpcError::Protocol(format!(
+                "expected Hello response, got {other:?}"
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// server
+// ---------------------------------------------------------------------------
+
+/// [`IpcServer::serve`] 选项。
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    /// §9.5：守护进程是否以 `--allow-injection` 启动。`false` →
+    /// [`IpcRequest::RequestInjection`] 一律拒绝（defense in depth）。
+    pub allow_injection: bool,
+    /// 审计 `agent` 标签（工具调用记录 + bridge 注入记录共用）。
+    /// 实例级标签——逐调用身份（peer credential）属 Phase 1。
+    pub agent: String,
+}
+
+/// IPC server：绑定端点（[`IpcServer::bind`]）后由 [`IpcServer::serve`]
+/// 拉起单一 owning task（持有 bridge + 审计）与平台特定 accept 循环。
+pub struct IpcServer {
+    #[cfg(unix)]
+    listener: tokio::net::UnixListener,
+    #[cfg(windows)]
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(windows)]
+    pipe_path: PathBuf,
+}
+
+impl IpcServer {
+    /// 绑定 `path` 处的端点：unix socket（权限 `0600`，父目录 `0700`，
+    /// 陈旧 socket 清理 + 存活探测）/ Windows 命名管道
+    /// （`first_pipe_instance`：已有 server 实例 → 错误）。
+    ///
+    /// 失败语义：端点已被存活守护进程占用 → `AddressInUse`（unix）/
+    /// OS 错误（windows）。
+    pub fn bind(path: impl AsRef<Path>) -> io::Result<IpcServer> {
+        bind_platform(path.as_ref())
+    }
+
+    /// 拉起 server：单一 owning task（bridge + 审计，串行处理全部请求），
+    /// 外加 accept 循环（每连接一个任务）。返回 owning task 的句柄
+    /// （[`JoinHandle`]）——`abort()` 是停止机制；server 本体随进程生命周期。
+    ///
+    /// `audit_path` 打开**两个** append 句柄（bridge 审批记录 / 工具调用
+    /// 记录）：写全部发生在 owning task 内（串行），两句柄不并发交错；
+    /// JSONL 行完整性由单行写入 + flush 保证。
+    pub fn serve(
+        self,
+        backend: Box<dyn SessionBackend>,
+        audit_path: impl AsRef<Path>,
+        opts: ServeOptions,
+    ) -> io::Result<JoinHandle<()>> {
+        let bridge_audit = AuditLog::open(audit_path.as_ref())?;
+        let tool_audit = AuditLog::open(audit_path.as_ref())?;
+        let bridge = ApprovalBridge::new(backend, bridge_audit);
+        let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
+        // keepalive：owning task 持有一个 sender——全部连接断开时 rx 不关闭
+        // （server 随进程生命周期存活；停止机制 = JoinHandle::abort）。
+        // 在 cfg 块之前克隆：accept 循环会 move tx。
+        let keepalive = tx.clone();
+
+        #[cfg(unix)]
+        {
+            let IpcServer { listener } = self;
+            // accept 失败 → 终止 accept 循环（fail-fast）。Phase 0 无观测
+            // 通道（tracing 属 tessd 层）；生产接线（T8/T9）应予以暴露。
+            tokio::spawn(async move {
+                let _ = accept_loop(listener, tx).await;
+            });
+        }
+        #[cfg(windows)]
+        {
+            let IpcServer { pipe, pipe_path } = self;
+            tokio::spawn(async move {
+                let _ = accept_loop(pipe, pipe_path, tx).await;
+            });
+        }
+
+        Ok(tokio::spawn(owning_task(
+            bridge, tool_audit, rx, keepalive, opts,
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn bind_platform(path: &Path) -> io::Result<IpcServer> {
+    bind_unix(path)
+}
+
+#[cfg(windows)]
+fn bind_platform(path: &Path) -> io::Result<IpcServer> {
+    bind_windows(path)
+}
+
+#[cfg(unix)]
+fn bind_unix(path: &Path) -> io::Result<IpcServer> {
+    use std::os::unix::fs::PermissionsExt;
+    // 用户私有父目录（brief IPC 安全：0600 socket + 用户私有目录）。
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    // 存活探测：有进程在监听 → "already running"；否则清理陈旧文件再 bind。
+    // （探测-清理-bind 之间存在竞态窗口——Phase 0 同用户信任边界内可接受。）
+    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddressInUse,
+            format!("daemon already running at {}", path.display()),
+        ));
+    }
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    // socket 权限 0600（brief Step 1 ③）。
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(IpcServer { listener })
+}
+
+#[cfg(windows)]
+fn bind_windows(path: &Path) -> io::Result<IpcServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    // first_pipe_instance：已有 server 实例在运行 → OS 错误（"already
+    // running" 检测）。ACL 加固（每用户成分）属 Phase 1（R14）。
+    let pipe = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(path)?;
+    Ok(IpcServer {
+        pipe,
+        pipe_path: path.to_path_buf(),
+    })
+}
+
+#[cfg(unix)]
+async fn accept_loop(
+    mut listener: tokio::net::UnixListener,
+    tx: mpsc::Sender<IpcMessage>,
+) -> io::Result<()> {
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let (read, write) = tokio::io::split(stream);
+        tokio::spawn(handle_connection(read, write, tx.clone()));
+    }
+}
+
+#[cfg(windows)]
+async fn accept_loop(
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    pipe_path: PathBuf,
+    tx: mpsc::Sender<IpcMessage>,
+) -> io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    loop {
+        server.connect().await?;
+        let connected = server;
+        // 先构造下一实例再移交当前连接（tokio 命名管道惯例：避免客户端
+        // 偶发 NotFound——始终至少有一个实例可用）。
+        server = ServerOptions::new().create(&pipe_path)?;
+        let (read, write) = tokio::io::split(connected);
+        tokio::spawn(handle_connection(read, write, tx.clone()));
+    }
+}
+
+/// 单一 owning task：串行处理全部 IPC 请求（一个 bridge、一个审计日志、
+/// 决策串行——安全不变量）。
+async fn owning_task(
+    mut bridge: ApprovalBridge,
+    mut tool_audit: AuditLog,
+    mut req_rx: mpsc::Receiver<IpcMessage>,
+    keepalive: mpsc::Sender<IpcMessage>,
+    opts: ServeOptions,
+) {
+    let _keepalive = keepalive;
+    while let Some((req, tx)) = req_rx.recv().await {
+        let resp = dispatch(&mut bridge, &mut tool_audit, req, &opts).await;
+        // 响应发送失败（连接已断开）：请求副作用已应用（pending 审批保留
+        // 待决策）——Phase 0 断开语义（模块文档）。
+        let _ = tx.send(resp);
+    }
+}
+
+/// 请求分发：全部经 bridge / 审计（Mediated Host Bridge，§3.3）。
+async fn dispatch(
+    bridge: &mut ApprovalBridge,
+    tool_audit: &mut AuditLog,
+    req: IpcRequest,
+    opts: &ServeOptions,
+) -> IpcResponse {
+    match req {
+        IpcRequest::Hello => IpcResponse::Hello {
+            version: IPC_PROTOCOL_VERSION,
+            allow_injection: opts.allow_injection,
+        },
+        IpcRequest::ListSessions => {
+            // P4：只读调用同样审计；fail-closed（审计失败 → 拒绝调用）。
+            if let Err(e) = log_tool_call(tool_audit, opts, "session.list", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let panes = bridge.list_panes().await;
+            IpcResponse::Panes { panes }
+        }
+        IpcRequest::ReadScrollback { pane, range } => {
+            let summary = format!(
+                "pane={pane} range={}",
+                range.map_or_else(|| "all".to_owned(), |r| r.to_string())
+            );
+            if let Err(e) = log_tool_call(
+                tool_audit,
+                opts,
+                "terminal.read_scrollback",
+                &summary,
+                Some(&pane),
+            ) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            // Phase 0 边界：scrollback 源属 backend/session 层（controller
+            // note 8），SessionBackend 契约尚无 scrollback 能力 → 诚实报告
+            // 结构化错误（不伪造内容）。接线 seam：替换本臂为后端读取。
+            IpcResponse::Error {
+                message: "scrollback source unavailable: SessionBackend does not yet expose scrollback (Phase 0 boundary — wire when the backend/session layer provides it)".to_owned(),
+            }
+        }
+        IpcRequest::RequestInjection { pane, text } => {
+            // §9.5 defense in depth：MCP 面未注册工具之外，IPC 层同样拒绝。
+            if !opts.allow_injection {
+                return IpcResponse::Error {
+                    message:
+                        "input injection disabled: daemon started without --allow-injection (§9.5)"
+                            .to_owned(),
+                };
+            }
+            // 注入必经 bridge（审批 + 审计）——绝不直接写后端（安全不变量）。
+            match bridge.request_injection(
+                pane,
+                &text,
+                AgentSource {
+                    agent: opts.agent.clone(),
+                    session: None,
+                },
+            ) {
+                Ok(id) => IpcResponse::ApprovalCreated { id: id.as_u64() },
+                // R15 fail-closed：审计失败 → 无 pending、绝不注入。
+                Err(e) => IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed, request refused): {e}"),
+                },
+            }
+        }
+        IpcRequest::ResolveApproval { id, decision } => {
+            match bridge.resolve(ApprovalId::from_u64(id), decision).await {
+                Ok(()) => IpcResponse::Resolved,
+                Err(e) => IpcResponse::Error { message: e },
+            }
+        }
+    }
+}
+
+/// 写工具调用审计记录（P4）。失败向上传播（调用方 fail-closed）。
+fn log_tool_call(
+    audit: &mut AuditLog,
+    opts: &ServeOptions,
+    tool: &str,
+    args_summary: &str,
+    pane: Option<&str>,
+) -> io::Result<()> {
+    audit.log_tool_call(ToolCallEntry {
+        ts: audit::now_rfc3339(),
+        agent: opts.agent.clone(),
+        session: None,
+        pane: pane.map(str::to_owned),
+        record: "tool_call",
+        tool: tool.to_owned(),
+        args: truncate_args_summary(args_summary),
+    })
+}
+
+/// 连接任务：行协议读写循环。畸形行 → 错误响应并**继续服务**（R7：不
+/// 崩溃、不断连）；EOF / IO 错误 / owning task 消失 → 关闭连接。
+async fn handle_connection<R, W>(read: R, mut write: W, tx: mpsc::Sender<IpcMessage>)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(read);
+    loop {
+        let mut line = String::new();
+        // `&mut reader`：take 消费接收者，循环内每轮借用（不 move）。
+        match (&mut reader)
+            .take(MAX_LINE_BYTES)
+            .read_line(&mut line)
+            .await
+        {
+            Ok(0) => break, // EOF：客户端断开
+            Ok(_) => {}
+            Err(_) => break, // IO 错误：关闭连接
+        }
+        let req: IpcRequest = match serde_json::from_str(line.trim()) {
+            Ok(r) => r,
+            Err(e) => {
+                // R7：畸形/未知变体 → 错误响应，继续服务。
+                let resp = IpcResponse::Error {
+                    message: format!("malformed request line: {e}"),
+                };
+                if write_response(&mut write, &resp).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let (resp_tx, resp_rx) = oneshot::channel();
+        if tx.send((req, resp_tx)).await.is_err() {
+            break; // owning task 已消失 → 关闭
+        }
+        let resp = match resp_rx.await {
+            Ok(r) => r,
+            Err(_) => break, // owning task 已消失 → 关闭
+        };
+        if write_response(&mut write, &resp).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// 写一行响应（JSON + `\n`，写后 flush）。
+async fn write_response<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    resp: &IpcResponse,
+) -> io::Result<()> {
+    let mut line =
+        serde_json::to_string(resp).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    line.push('\n');
+    write.write_all(line.as_bytes()).await?;
+    write.flush().await
+}

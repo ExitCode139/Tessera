@@ -40,6 +40,41 @@ pub struct AuditEntry {
     pub decision: Option<ApprovalDecision>,
 }
 
+/// 工具调用审计记录（Task 7，P4：全部工具调用——含只读——均审计，构成
+/// §9.1"上下文外发可见"的本地记录）。
+///
+/// **schema 选择（controller note 4）**：与 [`AuditEntry`] 同写一个 JSONL
+/// 文件，以 `record` 字段判别（常量 `"tool_call"`）；[`AuditEntry`] 无该
+/// 字段（缺席 = 审批记录）。由此：
+/// - 旧条目保持可被 naive line reader 解析（每行一个 JSON 对象，不变）；
+/// - [`AuditEntry`] 六字段边界**原样不动**（不加工具字段、绝不加输出字段）；
+/// - append-only + 每次写入 flush 不变。
+///
+/// 内容边界：只记工具名 + 参数摘要（[`truncate_args_summary`] 截断），
+/// **绝不记 scrollback 内容 / 命令输出**（与 [`AuditEntry`] 同一边界）。
+///
+/// 注入类工具（`terminal.send_input`）**不写**本记录：其审计由 bridge 的
+/// pending / 决策记录覆盖（含命令文本与决策，信息更丰富）——避免重复；
+/// 只读工具（`session.list` / `terminal.read_scrollback`）由 IPC server
+/// 侧写本记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolCallEntry {
+    /// RFC 3339 UTC 时间戳（秒精度，与 [`AuditEntry::ts`] 同源）。
+    pub ts: String,
+    /// 来源 agent 标签（IPC server 实例级标签；逐调用身份属 Phase 1）。
+    pub agent: String,
+    /// agent 会话标识；Phase 0 MCP 流无会话上下文 → `null`。
+    pub session: Option<String>,
+    /// 目标 pane；无 pane 上下文的工具（如 `session.list`）为 `null`。
+    pub pane: Option<String>,
+    /// 判别字段：常量 `"tool_call"`（[`AuditEntry`] 无此字段 = 审批记录）。
+    pub record: &'static str,
+    /// 工具名（如 `terminal.read_scrollback`）。
+    pub tool: String,
+    /// 参数摘要（`key=value` 对，截断至 200 字符；空参数为空串）。
+    pub args: String,
+}
+
 /// append-only JSONL 审计日志：持有 append 模式文件句柄，每条记录写入后 flush。
 pub struct AuditLog {
     file: File,
@@ -65,6 +100,31 @@ impl AuditLog {
         self.file.flush()?;
         Ok(())
     }
+
+    /// 追加工具调用记录（Task 7）：与 [`AuditLog::log`] 同一写入路径
+    /// （一行 JSON + flush），记录类型由 [`ToolCallEntry::record`] 判别。
+    pub fn log_tool_call(&mut self, entry: ToolCallEntry) -> std::io::Result<()> {
+        let mut line = serde_json::to_string(&entry)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+        self.file.flush()?;
+        Ok(())
+    }
+}
+
+/// 工具调用参数摘要的截断上限（字符）：防御性边界——审计只记摘要，
+/// 绝不借摘要通道携带大块内容（内容边界 §9.2）。
+const ARGS_SUMMARY_MAX_CHARS: usize = 200;
+
+/// 参数摘要 → 截断字符串（按字符边界，非字节边界：不切断多字节字符）。
+pub(crate) fn truncate_args_summary(summary: &str) -> String {
+    if summary.chars().count() <= ARGS_SUMMARY_MAX_CHARS {
+        return summary.to_owned();
+    }
+    let mut truncated: String = summary.chars().take(ARGS_SUMMARY_MAX_CHARS).collect();
+    truncated.push('…');
+    truncated
 }
 
 /// 当前 UTC 时间的 RFC 3339 字符串（秒精度）。无第三方时间库（controller

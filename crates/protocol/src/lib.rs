@@ -11,15 +11,21 @@
 //! - 工具 schema 版本化与渐进披露（风险 3 缓解）
 //!
 //! Phase 0 进展：审批 bridge + append-only 审计日志已实现（Task 6）；
-//! MCP server 最小工具集见后续任务。
+//! MCP server 最小工具集 + IPC 行协议已实现（Task 7，见 [`ipc`] / [`mcp`]）。
 
 pub mod audit;
 pub mod bridge;
+pub mod ipc;
+pub mod mcp;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 用户对 agent 发起操作的审批决策（建议模式，设计文档 §4.6）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// `Deserialize`（Task 7）：IPC 入站请求（`IpcRequest::ResolveApproval`）
+/// 携带线格式决策（`"approve"` / `"reject"`，与 [`Serialize`] 的
+/// `rename_all = "lowercase"` 对称）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalDecision {
     /// 用户确认，允许注入。

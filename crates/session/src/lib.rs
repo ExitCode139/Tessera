@@ -44,7 +44,15 @@ pub enum SessionEvent {
 /// R9：方法使用手动 boxed future（`Pin<Box<dyn Future + Send>>`）而非裸
 /// `async fn`，以保持 trait 对象安全——`tessd::host::SessionHost` 持有
 /// `Box<dyn SessionBackend>`，裸 `async fn` 会破坏对象安全。
-pub trait SessionBackend {
+///
+/// `Send` supertrait（Task 7 契约扩展，controller note 2b）：IPC server 侧
+/// （`protocol::ipc`）的单一 owning task 需要把后端移入 `tokio::spawn` 的
+/// 任务（future 必须 Send），而 `Box<dyn SessionBackend>` 默认不泄漏
+/// auto trait——不加 supertrait 则后端无法跨任务移交。单拥有者模型
+/// （bridge 独占后端），故**不要求 `Sync`**。`PtyBackend` 经
+/// `Arc<Mutex<Registry>>` 天然满足；未来后端应保证状态可安全移交（加锁
+/// 或独占所有权）。
+pub trait SessionBackend: Send {
     /// 列出当前可见的 pane。
     fn list_panes(&self) -> Pin<Box<dyn Future<Output = Vec<PaneId>> + Send + '_>>;
 

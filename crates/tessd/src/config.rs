@@ -27,6 +27,11 @@ pub enum Command {
         #[arg(long)]
         allow_injection: bool,
     },
+    /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
+    ///
+    /// 工具集（只读 / 可注入）以守护进程的 `--allow-injection` 为准
+    /// （IPC Hello 握手），本代理无注入 flag。
+    Mcp,
 }
 
 /// 守护进程运行配置。
@@ -63,6 +68,8 @@ impl Config {
             Command::Daemon { allow_injection } => {
                 config.allow_injection = *allow_injection;
             }
+            // MCP 代理：无 flag——allow_injection 以守护进程为准（IPC 握手）。
+            Command::Mcp => {}
         }
         config
     }

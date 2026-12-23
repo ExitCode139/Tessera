@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+# MCP 代理子命令（Task 7）：`tessd mcp` 经 protocol::ipc 连接守护进程。
+protocol = { path = "../protocol" }
 session = { path = "../session" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 tracing = "0.1"
