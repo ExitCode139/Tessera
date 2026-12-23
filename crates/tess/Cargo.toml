@@ -8,3 +8,18 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+# IPC 客户端（Task 8）：复用 protocol::ipc 与守护进程通信（审批 resolve /
+# 会话列表 / pending 审批列表）。
+protocol = { path = "../protocol" }
+# 单线程运行时足够（CLI 单连接顺序请求）；`#[tokio::main(flavor =
+# "current_thread")]`。tokio net/sync 等特性由 protocol 的 tokio 依赖提供。
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[dev-dependencies]
+# UI 层测试（R7 红线）：启动真实 tess 二进制。
+assert_cmd = "2"
+predicates = "3"
+# 进程内测试：mock 后端（SessionBackend）+ 审计文件 JSONL 断言。
+serde_json = "1"
+session = { path = "../session" }

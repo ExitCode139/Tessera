@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use session::{PaneId, SessionBackend};
 
 use crate::ApprovalDecision;
@@ -77,6 +78,29 @@ struct PendingApproval {
     decision: Option<ApprovalDecision>,
 }
 
+/// pending 审批摘要（Task 8，R16）：[`ApprovalBridge::list_pending`] 的
+/// 线格式投影——`tess approve list` 展示给用户决策所需的最小字段集
+/// （id/agent/pane/command）。
+///
+/// **线契约**（[`crate::ipc::IpcResponse::PendingApprovals`] 携带）：命令
+/// 文本进入 IPC **响应**是合法的——CLI 需要展示用户"批准的是什么"；这与
+/// 审计内容边界（§9.2：工具调用审计记录绝不携带命令文本）是两回事，后者
+/// 由 IPC server 侧的只读臂审计约定维持。
+///
+/// `session` 字段**不在**摘要内（controller note 1 钉扎的最小字段集；
+/// Phase 0 CLI 无会话上下文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalSummary {
+    /// 审批 id（线格式 u64，与 [`IpcRequest::ResolveApproval`] 对称）。
+    pub id: u64,
+    /// 请求方 agent 名称（pending 记录的 `agent`）。
+    pub agent: String,
+    /// 目标 pane。
+    pub pane: String,
+    /// 待注入的命令文本（原样——展示用途；审计边界见上方文档）。
+    pub command: String,
+}
+
 /// 审批 bridge：pending 队列 + 审计日志 + 后端注入执行者。
 pub struct ApprovalBridge {
     backend: Box<dyn SessionBackend>,
@@ -114,6 +138,32 @@ impl ApprovalBridge {
     /// ⟺ `T: Send`）。单拥有者模型下独占借用本就是语义要求。
     pub async fn list_panes(&mut self) -> Vec<PaneId> {
         self.backend.list_panes().await
+    }
+
+    /// pending 审批快照（Task 8，R16）：[`PendingApprovalSummary`] 列表，
+    /// 按 id 升序（= 请求顺序——确定性表格，`tess approve list` 消费）。
+    ///
+    /// 只读、无审计（与 [`Self::list_panes`] 同一约定：审计由 IPC 层只读臂
+    /// 写 [`crate::audit::ToolCallEntry`]）。已决策但未执行的审批（非队首
+    /// 等待级联）**仍在列表中**——用户已决策但注入未发生，列表如实反映。
+    ///
+    /// **同步 `&self`**（而非 [`Self::list_panes`] 的 `&mut self` + async）：
+    /// 纯内存读（HashMap 投影 + 排序），无 future——`list_panes` 的 `&mut`
+    /// 是 async 跨任务 Send 所需，此处无此约束；`&self` 是只读快照的自然
+    /// 签名，调用方（IPC owning task）持 `&mut bridge` 亦可调用。
+    pub fn list_pending(&self) -> Vec<PendingApprovalSummary> {
+        let mut summaries: Vec<PendingApprovalSummary> = self
+            .pending
+            .iter()
+            .map(|(id, record)| PendingApprovalSummary {
+                id: id.as_u64(),
+                agent: record.agent.clone(),
+                pane: record.pane.clone(),
+                command: record.text.clone(),
+            })
+            .collect();
+        summaries.sort_by_key(|s| s.id);
+        summaries
     }
 
     /// agent 请求向 `pane` 注入 `text`。**不注入**（安全不变量 §3.3）：

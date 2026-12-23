@@ -1,0 +1,413 @@
+//! `tess` UI 层测试（Task 8，R7 红线：启动**真实二进制**）。
+//!
+//! assert_cmd + predicates（brief Files 行指定；许可 MIT/Apache-2.0，
+//! 添加时已核验）。覆盖（brief Step 2 + controller note 4）：
+//! - `--help` / `--version`；
+//! - 守护进程未运行 → 明确错误信息 + 非零退出码（stdout 为空）；
+//! - 对测试 IPC server：`approve list` / `sessions`（输出表格含
+//!   id/agent/pane/命令字段——`sessions` 为 pane 列表，ListSessions 线
+//!   契约只返回 pane id）；`status`（守护进程存活 + 会话数）；
+//! - `approve <id> yes|no` 成功且 bridge 收到 Resolve（注入发生/零注入，
+//!   测试进程内 mock 后端观测）；unknown id → 明确错误 + 非零退出；
+//! - 非法子命令 / 缺参数 → usage 错误 + 非零退出码；
+//! - `--socket` flag 覆盖生效（所有对测试 server 的调用都经 `--socket`
+//!   指向非默认端点——覆盖即证明）。
+//!
+//! 进程内层（CLI 函数直调）见 `tests/cli.rs`。
+//!
+//! 并发模型：测试进程持有 IpcServer（tokio 任务）；二进制调用经
+//! `spawn_blocking` 阻塞等待子进程——当前线程 runtime 在 await 处让出，
+//! server 任务照常推进（无死锁）。harness Drop abort owning task
+//! （controller note 10）。
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use assert_cmd::Command;
+use predicates::prelude::*;
+use protocol::ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, ServeOptions};
+use session::{PaneId, SessionBackend};
+
+const TEST_AGENT: &str = "test-agent";
+
+/// 真实 `tess` 二进制。
+fn tess() -> Command {
+    Command::cargo_bin("tess").expect("tess 二进制应可定位")
+}
+
+// ---------------------------------------------------------------------------
+// mock 后端（与 tests/cli.rs / protocol/tests/bridge.rs 同模式）
+// ---------------------------------------------------------------------------
+
+/// 输入记录：`(pane, 注入文本)` 序列。
+type InputLog = Arc<Mutex<Vec<(PaneId, String)>>>;
+
+/// 记录每一次 `send_input` 调用：注入行为的唯一观测点。
+struct MockBackend {
+    inputs: InputLog,
+    panes: Vec<PaneId>,
+}
+
+impl SessionBackend for MockBackend {
+    fn list_panes(&self) -> Pin<Box<dyn Future<Output = Vec<PaneId>> + Send + '_>> {
+        let panes = self.panes.clone();
+        Box::pin(async move { panes })
+    }
+
+    fn send_input(
+        &self,
+        pane: &PaneId,
+        text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let pane = pane.clone();
+        let text = text.to_owned();
+        Box::pin(async move {
+            self.inputs.lock().unwrap().push((pane, text));
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 临时资源（唯一命名 + Drop 清理）
+// ---------------------------------------------------------------------------
+
+/// 测试结束清理的临时文件（审计日志、unix socket 文件）。
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 唯一 nonce：pid + 纳秒尾段 + 进程内序号。
+fn unique_nonce() -> String {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 % 100_000_000)
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, n)
+}
+
+/// 测试 IPC 端点：unix socket 文件 / Windows 命名管道（唯一名）。
+fn test_socket_path(nonce: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("tessera-t8b-{nonce}.sock"))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\.\pipe\tessera-t8b-{nonce}"))
+    }
+}
+
+/// 必然无守护进程的端点路径（守护进程缺席测试）。
+fn unreachable_socket_path() -> PathBuf {
+    test_socket_path(&format!("unreachable-{}", unique_nonce()))
+}
+
+// ---------------------------------------------------------------------------
+// harness：测试进程内的 IpcServer（供真实二进制连接）
+// ---------------------------------------------------------------------------
+
+struct Harness {
+    /// mock 后端输入记录。
+    inputs: InputLog,
+    /// IPC 客户端（创建 pending 用——模拟 agent 侧）。
+    ipc: IpcClient,
+    socket_path: PathBuf,
+    _server: tokio::task::JoinHandle<()>,
+    _temp: TempFiles,
+}
+
+/// controller note 10：测试结束确定性清理——abort owning task。
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self._server.abort();
+    }
+}
+
+/// 搭建：bind IPC server（mock 后端 + 审计，allow_injection=true）→ 连接。
+async fn setup() -> Harness {
+    let nonce = unique_nonce();
+    let socket_path = test_socket_path(&nonce);
+    let audit_path = std::env::temp_dir().join(format!("tessera-t8b-audit-{nonce}.jsonl"));
+
+    let inputs: InputLog = Arc::new(Mutex::new(Vec::new()));
+    let backend = MockBackend {
+        inputs: inputs.clone(),
+        panes: vec!["pane-1".into(), "pane-2".into()],
+    };
+
+    let server = IpcServer::bind(&socket_path).expect("bind IPC 端点");
+    let server_handle = server
+        .serve(
+            Box::new(backend),
+            &audit_path,
+            ServeOptions {
+                allow_injection: true,
+                agent: TEST_AGENT.to_owned(),
+            },
+        )
+        .expect("serve IPC server");
+
+    let ipc = IpcClient::connect(&socket_path).await.expect("connect IPC");
+
+    // 预热握手（Windows 命名管道竞态防护）：`ClientOptions::open` 对
+    // ERROR_PIPE_BUSY **不重试**（tokio 文档行为）；accept 循环在接受上一
+    // 连接之后才创建下一实例。请求往返只有在"下一实例已创建 + 连接任务
+    // 已 spawn"之后才可能完成——预热保证真实二进制（及 create_pending）
+    // 的后续连接不会落入 busy 窗口。Hello 无审计副作用。
+    ipc.hello().await.expect("warmup handshake");
+
+    let mut temp = vec![audit_path.clone()];
+    if cfg!(unix) {
+        temp.push(socket_path.clone());
+    }
+    Harness {
+        inputs,
+        ipc,
+        socket_path,
+        _server: server_handle,
+        _temp: TempFiles(temp),
+    }
+}
+
+impl Harness {
+    /// 经 IPC 创建一个 pending 审批（agent 侧路径）。
+    async fn create_pending(&self, pane: &str, text: &str) -> u64 {
+        match self
+            .ipc
+            .request(IpcRequest::RequestInjection {
+                pane: pane.to_owned(),
+                text: text.to_owned(),
+            })
+            .await
+            .expect("创建 pending 审批应成功")
+        {
+            IpcResponse::ApprovalCreated { id } => id,
+            other => panic!("expected ApprovalCreated, got {other:?}"),
+        }
+    }
+
+    /// `--socket <本 harness 端点>` 参数对（覆盖默认路径——note 4 钉扎）。
+    fn socket_args(&self) -> Vec<String> {
+        vec![
+            "--socket".to_owned(),
+            self.socket_path
+                .to_str()
+                .expect("socket 路径应为 UTF-8")
+                .to_owned(),
+        ]
+    }
+}
+
+/// `--socket <harness 端点>` + 子命令参数。
+fn args_with_socket(h: &Harness, rest: &[&str]) -> Vec<String> {
+    let mut args = h.socket_args();
+    args.extend(rest.iter().map(|s| (*s).to_owned()));
+    args
+}
+
+// ---------------------------------------------------------------------------
+// 无守护进程参与：--help / --version / usage 错误 / 缺席错误
+// ---------------------------------------------------------------------------
+
+#[test]
+fn help_lists_subcommands_and_socket_flag() {
+    tess().args(["--help"]).assert().success().stdout(
+        predicate::str::contains("status")
+            .and(predicate::str::contains("sessions"))
+            .and(predicate::str::contains("approve"))
+            .and(predicate::str::contains("--socket")),
+    );
+}
+
+#[test]
+fn version_flag_prints_version() {
+    tess()
+        .args(["--version"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn invalid_subcommand_is_usage_error() {
+    tess()
+        .args(["frobnicate"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("error"));
+}
+
+#[test]
+fn approve_without_args_is_usage_error() {
+    tess()
+        .args(["approve"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("error"));
+}
+
+#[test]
+fn approve_id_without_decision_is_usage_error() {
+    tess()
+        .args(["approve", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("decision"));
+}
+
+#[test]
+fn status_without_daemon_fails_clearly() {
+    let dead = unreachable_socket_path();
+    let dead_str = dead.to_str().expect("路径应为 UTF-8");
+    tess()
+        .args(["--socket", dead_str, "status"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("connect").and(predicate::str::contains("tessd")));
+}
+
+// ---------------------------------------------------------------------------
+// 对测试 IPC server：真实二进制端到端
+// ---------------------------------------------------------------------------
+
+/// 在 spawn_blocking 中运行二进制（测试线程不阻塞 runtime——见模块文档）。
+fn run_binary(args: &[String]) -> std::io::Result<std::process::Output> {
+    let mut cmd = tess();
+    cmd.args(args);
+    cmd.output()
+}
+
+#[tokio::test]
+async fn approve_list_table_shows_id_agent_pane_command() {
+    let h = setup().await;
+    let id = h.create_pending("pane-1", "ls -la\n").await;
+
+    let args = args_with_socket(&h, &["approve", "list"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "approve list 应成功：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 表格字段（brief Step 2：id/agent/pane/命令）。
+    for field in ["ID", "AGENT", "PANE", "COMMAND"] {
+        assert!(stdout.contains(field), "表头应含 {field}：{stdout}");
+    }
+    assert!(
+        stdout.contains(&id.to_string()),
+        "应含审批 id {id}：{stdout}"
+    );
+    assert!(stdout.contains(TEST_AGENT), "应含 agent：{stdout}");
+    assert!(stdout.contains("pane-1"), "应含 pane：{stdout}");
+    assert!(stdout.contains("ls -la"), "应含命令：{stdout}");
+}
+
+#[tokio::test]
+async fn sessions_table_lists_panes() {
+    let h = setup().await;
+    let args = args_with_socket(&h, &["sessions"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pane-1"), "应列出 pane-1：{stdout}");
+    assert!(stdout.contains("pane-2"), "应列出 pane-2：{stdout}");
+}
+
+#[tokio::test]
+async fn status_reports_daemon_alive_and_session_count() {
+    let h = setup().await;
+    let args = args_with_socket(&h, &["status"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("running"), "应报告守护进程存活：{stdout}");
+    assert!(stdout.contains("2"), "应报告会话（pane）数 2：{stdout}");
+}
+
+#[tokio::test]
+async fn approve_yes_injects_via_bridge() {
+    let h = setup().await;
+    let id = h.create_pending("pane-1", "ls -la\n").await;
+
+    let args = args_with_socket(&h, &["approve", &id.to_string(), "yes"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "approve yes 应成功：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("approved"),
+        "应报告 approved"
+    );
+    assert_eq!(
+        h.inputs.lock().unwrap().as_slice(),
+        &[("pane-1".to_owned(), "ls -la\n".to_owned())][..],
+        "bridge 应收到 Resolve 且注入发生（CLI 绝不直接注入）"
+    );
+}
+
+#[tokio::test]
+async fn approve_no_injects_nothing() {
+    let h = setup().await;
+    let id = h.create_pending("pane-1", "rm -rf /\n").await;
+
+    let args = args_with_socket(&h, &["approve", &id.to_string(), "no"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("rejected"),
+        "应报告 rejected"
+    );
+    assert!(
+        h.inputs.lock().unwrap().is_empty(),
+        "reject 零注入：{:?}",
+        h.inputs.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn approve_unknown_id_fails_clearly() {
+    let h = setup().await;
+    let args = args_with_socket(&h, &["approve", "999999", "yes"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(!out.status.success(), "unknown id 应非零退出");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown approval id"),
+        "stderr 应说明 unknown approval id：{stderr}"
+    );
+}

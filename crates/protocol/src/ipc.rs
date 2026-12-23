@@ -30,7 +30,7 @@
 //! 请求）需要取消信道，属 Phase 1 候选——已记录。
 //!
 //! **审计（P4 / §9.1）**：只读工具调用（`session.list` /
-//! `terminal.read_scrollback`）由 owning task 写 [`ToolCallEntry`]；
+//! `terminal.read_scrollback` / `approval.list`）由 owning task 写 [`ToolCallEntry`]；
 //! `terminal.send_input` 的审计由 bridge 的 pending / 决策记录覆盖
 //! （不重复）。审计写失败 → fail-closed 拒绝调用（与 R15 同一哲学）。
 //!
@@ -53,7 +53,7 @@ use tokio::task::JoinHandle;
 
 use crate::ApprovalDecision;
 use crate::audit::{self, AuditLog, ToolCallEntry, truncate_args_summary};
-use crate::bridge::{AgentSource, ApprovalBridge, ApprovalId};
+use crate::bridge::{AgentSource, ApprovalBridge, ApprovalId, PendingApprovalSummary};
 use session::SessionBackend;
 
 /// IPC 线协议版本（Hello 握手交换；不匹配 → MCP server 拒绝启动）。
@@ -75,8 +75,8 @@ type IpcMessage = (IpcRequest, oneshot::Sender<IpcResponse>);
 
 /// IPC 请求（client → daemon）。`type` 字段判别（snake_case）。
 ///
-/// `ResolveApproval` 供 `tess` CLI 使用（Task 8）——MCP 工具面**无**
-/// resolve 入口（brief：最小工具面）。
+/// `ResolveApproval` / `ListPendingApprovals` 供 `tess` CLI 使用（Task 8）
+/// ——MCP 工具面**无** resolve / pending 列表入口（brief：最小工具面）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -92,6 +92,12 @@ pub enum IpcRequest {
     RequestInjection { pane: String, text: String },
     /// 用户对审批作出决策（tess CLI 路径）。
     ResolveApproval { id: u64, decision: ApprovalDecision },
+    /// 列出 pending 审批（tess CLI `approve list`，Task 8/R16）。只读；
+    /// 审计约定与其余只读臂一致（owning task 写 [`ToolCallEntry`]，
+    /// fail-closed 次序）。brief 的 `approve list` 需求在 T7 线协议上
+    /// 不可实现（无 list-pending 变体 + bridge pending 表私有）——本变体
+    /// 为 controller 批准的最小协议扩展。
+    ListPendingApprovals,
 }
 
 /// IPC 响应（daemon → client）。`type` 字段判别。
@@ -110,6 +116,13 @@ pub enum IpcResponse {
     ApprovalCreated { id: u64 },
     /// [`IpcRequest::ResolveApproval`] 成功。
     Resolved,
+    /// [`IpcRequest::ListPendingApprovals`] 成功：pending 审批摘要
+    /// （id 升序）。命令文本进入**响应**是合法的（CLI 需展示用户批准
+    /// 什么）——审计内容边界（§9.2）由只读臂的 [`ToolCallEntry`] 约定
+    /// 独立维持（审计记录绝不携带命令文本）。
+    PendingApprovals {
+        approvals: Vec<PendingApprovalSummary>,
+    },
     /// 操作被拒绝 / 失败（消息说明原因）。畸形请求行亦回此变体
     /// （服务器继续服务，R7）。
     Error { message: String },
@@ -557,6 +570,20 @@ async fn dispatch(
             match bridge.resolve(ApprovalId::from_u64(id), decision).await {
                 Ok(()) => IpcResponse::Resolved,
                 Err(e) => IpcResponse::Error { message: e },
+            }
+        }
+        IpcRequest::ListPendingApprovals => {
+            // 只读调用约定（Task 8/R16）：先写 ToolCallEntry（tool=
+            // `approval.list`），fail-closed 次序与其余只读臂一致（审计写
+            // 失败 → 拒绝调用）。args 摘要为空（无参数）；命令文本**不进**
+            // 审计（内容边界 §9.2——响应携带合法，审计记录不携带）。
+            if let Err(e) = log_tool_call(tool_audit, opts, "approval.list", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            IpcResponse::PendingApprovals {
+                approvals: bridge.list_pending(),
             }
         }
     }
