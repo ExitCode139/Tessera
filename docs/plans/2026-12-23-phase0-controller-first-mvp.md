@@ -162,14 +162,17 @@ async fn late_subscriber_gets_no_history() {
 ### Task 2：PtyBackend（portable-pty）+ 契约 async 化
 
 **Files:**
+- Create: `crates/session/src/bus.rs`（**R8 迁移**：EventBus 自 tessd::host 移入——事件传输与 SessionEvent 同属 session 契约 crate，避免 session↔tessd 正常依赖环；签名不变：new/subscribe/publish）
 - Modify: `crates/session/Cargo.toml`（+portable-pty, +tokio）
-- Modify: `crates/session/src/lib.rs`（`SessionBackend` 迁移为原生 `async fn`，edition 2024/MSRV 1.85 支持）
+- Modify: `crates/session/src/lib.rs`（`SessionBackend` 迁移为 async；**R9：用手动 std boxed future（`Pin<Box<dyn Future + Send>>`）保持对象安全**，或生命周期病态时用 async-trait（MIT）——trait 内裸 `async fn` 会使 tessd 的 `Box<dyn SessionBackend>` 非法）
 - Create: `crates/session/src/pty.rs`
+- Modify: `crates/tessd/src/host.rs`（EventBus 改为 `use session::bus::EventBus` 或 re-export；SessionHost 实质不变）
+- Modify: `crates/tessd/tests/event_bus.rs`（随 EventBus 迁至 `crates/session/tests/bus.rs`）
 - Test: `crates/session/tests/pty_backend.rs`
 
 **Interfaces:**
 - Consumes: `SessionBackend`、`SessionEvent`、`PaneId`
-- Produces: `session::pty::PtyBackend::spawn(shell: &str, args: &[&str], bus: EventBus) -> Result<PtyBackend, PtyError>`；`list_panes() -> Vec<PaneId>`；`send_input(pane, text)`；输出字节经 `EventBus::publish(Output)` 回流。退出码检测不在本任务（依赖 Task 3 integration 标记）。
+- Produces: `session::bus::EventBus`（R8 迁移，签名同 Task 1 产物）；`session::pty::PtyBackend::spawn(shell: &str, args: &[&str], bus: EventBus) -> Result<PtyBackend, PtyError>`（同步）；`list_panes()`、`send_input(pane, text)` 为 async（trait 迁移，R9 boxed future）；输出字节经 `EventBus::publish(Output)` 回流。退出码检测不在本任务（依赖 Task 3 integration 标记）。
 
 - [ ] **Step 1: 写失败测试**：
 
