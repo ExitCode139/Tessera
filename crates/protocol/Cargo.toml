@@ -7,4 +7,15 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# Phase 0 将引入 session 依赖与 MCP SDK（rmcp），见 docs/plans/。
+[dependencies]
+# 审计条目序列化（Task 6：append-only JSONL 审计日志）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 注入执行者：审批 bridge 消费 session::SessionBackend（Task 6）。
+session = { path = "../session" }
+
+[dev-dependencies]
+# #[tokio::test]：bridge 测试为 async（resolve 需 await backend.send_input）。
+tokio = { version = "1", features = ["rt", "macros"] }
+
+# Phase 0 将引入 MCP SDK（rmcp），见 docs/plans/。

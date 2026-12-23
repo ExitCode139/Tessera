@@ -10,10 +10,17 @@
 //! - 建议模式审批 bridge + 审计日志
 //! - 工具 schema 版本化与渐进披露（风险 3 缓解）
 //!
-//! 骨架阶段：仅定义审批决策类型，实现见 docs/plans/。
+//! Phase 0 进展：审批 bridge + append-only 审计日志已实现（Task 6）；
+//! MCP server 最小工具集见后续任务。
+
+pub mod audit;
+pub mod bridge;
+
+use serde::Serialize;
 
 /// 用户对 agent 发起操作的审批决策（建议模式，设计文档 §4.6）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ApprovalDecision {
     /// 用户确认，允许注入。
     Approve,
