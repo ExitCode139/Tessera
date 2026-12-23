@@ -10,6 +10,9 @@
 //! - `approve <id> yes|no` 成功且 bridge 收到 Resolve（注入发生/零注入，
 //!   测试进程内 mock 后端观测）；unknown id → 明确错误 + 非零退出；
 //! - 非法子命令 / 缺参数 → usage 错误 + 非零退出码；
+//! - **退出码契约钉扎（M2 fix round 1）**：usage=2（clap 惯例 + 手工校验）
+//!   / runtime=1（守护进程缺席、对端拒绝）——`.code(2)`/`.code(1)` 精确
+//!   断言钉扎，2↔1 互换或 usage 路径退出 0 的回归显式失败；
 //! - `--socket` flag 覆盖生效（所有对测试 server 的调用都经 `--socket`
 //!   指向非默认端点——覆盖即证明）。
 //!
@@ -247,6 +250,7 @@ fn invalid_subcommand_is_usage_error() {
         .args(["frobnicate"])
         .assert()
         .failure()
+        .code(2)
         .stderr(predicate::str::contains("error"));
 }
 
@@ -256,6 +260,7 @@ fn approve_without_args_is_usage_error() {
         .args(["approve"])
         .assert()
         .failure()
+        .code(2)
         .stderr(predicate::str::contains("error"));
 }
 
@@ -265,6 +270,7 @@ fn approve_id_without_decision_is_usage_error() {
         .args(["approve", "1"])
         .assert()
         .failure()
+        .code(2)
         .stderr(predicate::str::contains("decision"));
 }
 
@@ -276,6 +282,7 @@ fn status_without_daemon_fails_clearly() {
         .args(["--socket", dead_str, "status"])
         .assert()
         .failure()
+        .code(1)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("connect").and(predicate::str::contains("tessd")));
 }
@@ -405,6 +412,13 @@ async fn approve_unknown_id_fails_clearly() {
         .expect("spawn_blocking")
         .expect("二进制应可启动");
     assert!(!out.status.success(), "unknown id 应非零退出");
+    // M2 fix round 1：精确退出码钉扎——runtime 错误 = 1（与 usage=2 区分；
+    // 2↔1 互换回归在此显式失败）。
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unknown id 应退出码 1（runtime 错误）"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("unknown approval id"),
