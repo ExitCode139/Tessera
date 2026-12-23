@@ -38,4 +38,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee test-output.log
+      # 失败诊断：logs API/UI 需登录（公开仓库亦然），annotations 是唯一免认证
+      # 视图。Rust {:?} 已转义控制字符（\u{1b} 形式），日志文本 annotation 安全；
+      # 每行一条 annotation，% 与 CR 按 GitHub 规范转义，体量有界。
+      - name: Publish failure diagnostics
+        if: failure()
+        shell: bash
+        continue-on-error: true
+        run: |
+          {
+            grep "panicked at" test-output.log || true
+            sed -n '/panicked at/,/^$/p' test-output.log | head -c 40000
+          } | sed 's/%/%25/g' | while IFS= read -r line; do
+            line=${line//$'\r'/%0D}
+            [ -n "$line" ] && echo "::error::$line"
+          done
