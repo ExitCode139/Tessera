@@ -133,6 +133,24 @@ struct Harness {
     _temp: TempFiles,
 }
 
+/// Fix Round 1 item 3：测试结束**确定性**清理——abort 两个后台任务
+/// （IPC accept 循环 + owning task、MCP server），否则它们活到 runtime
+/// 关闭为止（持有审计文件句柄 / 连接任务）。
+///
+/// Drop 次序说明：`Drop::drop` 先于字段析构运行；字段按声明序析构
+/// （`_temp` 最后）。abort 是协作式的（任务在下一 await 点取消），故
+/// `_temp::drop`（删审计文件）可能在 owning task 的审计句柄关闭**之前**
+/// 运行——实测（Windows / Rust std）`remove_file` 对仍打开的 append 句柄
+/// **成功**（std 以 FILE_SHARE_DELETE 打开 → delete-pending 语义：目录项
+/// 立即消失，文件对象随最后句柄关闭销毁），故无临时文件残留，次序无关
+/// 紧要。abort 的价值 = 任务不再存活 + 行为确定性。
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self._server.abort();
+        self._mcp.abort();
+    }
+}
+
 /// 搭建全栈：bind IPC server（mock 后端 + 审计）→ 连接 IpcClient →
 /// duplex 流上拉起 run_mcp_server_on → rmcp 客户端连接。
 async fn setup(allow_injection: bool) -> Harness {
@@ -430,6 +448,22 @@ async fn injection_disabled_rejects_request_injection_at_ipc_layer() {
         other => panic!("应为 Remote 错误：{other:?}"),
     }
     assert!(h.inputs.lock().unwrap().is_empty());
+
+    // Fix Round 1 item 1：被拒绝的注入尝试是安全相关事件——拒绝前必须写
+    // tool_call 审计（P4）。args 摘要 = pane（与只读臂一致；注入文本不进
+    // 摘要通道——内容边界）。
+    let lines = audit_lines(&h.audit_path);
+    let entries = tool_call_entries(&lines);
+    assert_eq!(entries.len(), 1, "被拒绝的注入应恰写一条工具调用审计");
+    assert_eq!(entries[0]["tool"], json!("terminal.send_input"));
+    assert_eq!(entries[0]["record"], json!("tool_call"));
+    assert_eq!(entries[0]["pane"], json!("pane-1"));
+    let args = entries[0]["args"].as_str().expect("args 摘要");
+    assert!(args.contains("pane-1"), "args 应含 pane：{args}");
+    assert!(
+        !args.contains("ls"),
+        "args 摘要绝不含注入文本（内容边界）：{args}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -635,6 +669,57 @@ async fn unknown_ipc_request_variant_errors() {
     assert!(resp["message"].as_str().is_some());
 }
 
+/// 超长行（> `MAX_LINE_BYTES` = 1 MiB，ipc.rs 私有常量——此处同值硬编码）：
+/// `take` 限界读取 → serde 错误路径 → 错误响应，**无悬挂**；连接保持存活，
+/// 后续合法请求最终成功（Fix Round 1 item 4）。
+///
+/// 钉扎当前语义：超限行的**残余字节**（payload_len - 1 MiB）会污染紧随其
+/// 后的**一次**读取（该行以错误响应消化）。完整 resync（丢弃至行边界）属
+/// Phase 1 候选——见 task-7-report Fix Round 1 节。
+#[tokio::test]
+async fn oversized_ipc_line_gets_error_response_and_server_keeps_serving() {
+    const MAX_LINE_BYTES: usize = 1024 * 1024; // 与 ipc.rs 同值
+    let h = setup(true).await;
+    let mut raw = RawConn::connect(&h.temp_socket_path())
+        .await
+        .expect("raw connect");
+
+    // 1 MiB + 1 字节、无换行：服务端 take 限界读满 1 MiB（无分隔符）→
+    // serde 失败 → 错误响应（有界，不悬挂）。
+    let oversized = "x".repeat(MAX_LINE_BYTES + 1);
+    raw.write_line(&oversized).await.expect("write oversized");
+    let resp: Value = serde_json::from_str(&raw.read_line().await.expect("read error resp"))
+        .expect("error response must be JSON");
+    assert_eq!(resp["type"], json!("error"));
+    assert!(
+        resp["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("malformed")),
+        "超限行应以 malformed 错误表达：{resp}"
+    );
+
+    // 残余 1 字节污染紧随的一次读取 → 该行也以错误消化（当前语义，钉扎）。
+    raw.write_line("{\"type\":\"list_sessions\"}\n")
+        .await
+        .expect("write valid #1");
+    let resp: Value = serde_json::from_str(&raw.read_line().await.expect("read resp #1"))
+        .expect("response must be JSON");
+    assert_eq!(
+        resp["type"],
+        json!("error"),
+        "残余字节污染的一次读取应以错误消化"
+    );
+
+    // 同一连接继续服务：下一次合法请求正常响应（无悬挂、无断连）。
+    raw.write_line("{\"type\":\"list_sessions\"}\n")
+        .await
+        .expect("write valid #2");
+    let resp: Value = serde_json::from_str(&raw.read_line().await.expect("read resp #2"))
+        .expect("response must be JSON");
+    assert_eq!(resp["type"], json!("panes"));
+    assert_eq!(resp["panes"], json!(["pane-1", "pane-2"]));
+}
+
 #[tokio::test]
 async fn client_disconnect_keeps_pending_approval_and_server_healthy() {
     // Review Focus 4：MCP client 中途断开 → 无死锁、pending 审批保留待
@@ -652,9 +737,12 @@ async fn client_disconnect_keeps_pending_approval_and_server_healthy() {
         .and_then(|v| v.get("approval_id").and_then(Value::as_u64))
         .expect("approval_id");
 
-    // 断开：丢弃 MCP 客户端（duplex 关闭 → MCP server 任务结束）。
+    // 断开：取消 MCP 客户端服务（duplex 关闭 → MCP server 任务结束）。
+    // Harness 现实现 Drop（Fix Round 1 item 3）→ 字段不可 move-out，
+    // 改用 rmcp 公开 API：cancellation_token(&self).cancel() 取消客户端
+    // 服务任务 → 其持有的 duplex 流被丢弃 → 服务端感知 EOF（与 drop 等效）。
     let socket_path = h.temp_socket_path();
-    drop(h.client);
+    h.client.cancellation_token().cancel();
     h._mcp.abort();
 
     // pending 审批保留：经原始 IPC（tess CLI 路径）resolve 仍成功并注入。

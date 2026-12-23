@@ -515,6 +515,22 @@ async fn dispatch(
         IpcRequest::RequestInjection { pane, text } => {
             // §9.5 defense in depth：MCP 面未注册工具之外，IPC 层同样拒绝。
             if !opts.allow_injection {
+                // Fix Round 1 item 1：被拒绝的注入尝试是安全相关事件——
+                // 拒绝**前**写 tool_call 审计（P4，与只读臂同一 fail-closed
+                // 次序：审计写失败 → 以审计错误拒绝）。args 摘要 = pane
+                // （与只读臂一致；注入文本不进摘要通道——内容边界 §9.2）。
+                let summary = format!("pane={pane}");
+                if let Err(e) = log_tool_call(
+                    tool_audit,
+                    opts,
+                    "terminal.send_input",
+                    &summary,
+                    Some(&pane),
+                ) {
+                    return IpcResponse::Error {
+                        message: format!("audit write failed (fail-closed): {e}"),
+                    };
+                }
                 return IpcResponse::Error {
                     message:
                         "input injection disabled: daemon started without --allow-injection (§9.5)"

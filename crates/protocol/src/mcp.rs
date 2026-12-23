@@ -41,7 +41,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse};
+use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, ServerHello};
 
 /// 工具 schema 版本（§4.4）：`inputSchema.version` 声明值。
 pub const SCHEMA_VERSION: u32 = 1;
@@ -270,6 +270,19 @@ fn send_input_route() -> ToolRoute<TesseraMcpHandler> {
 // 入口
 // ---------------------------------------------------------------------------
 
+/// 校验 Hello 握手结果：协议版本必须匹配（Fix Round 1 item 2：从
+/// [`run_mcp_server_on`] 提取为可单测函数）。不匹配 → 拒绝启动，错误
+/// 消息标识双方版本。
+pub(crate) fn check_hello(hello: &ServerHello) -> Result<(), IpcError> {
+    if hello.version != IPC_PROTOCOL_VERSION {
+        return Err(IpcError::Protocol(format!(
+            "ipc protocol version mismatch: daemon {}, expected {IPC_PROTOCOL_VERSION}",
+            hello.version
+        )));
+    }
+    Ok(())
+}
+
 /// 在给定 AsyncRead/Write 对上运行 MCP server（测试经 duplex 流驱动真实
 /// server；[`run_mcp_server`] 为 stdio 便捷入口）。
 ///
@@ -286,12 +299,7 @@ where
     W: AsyncWrite + Send + 'static + Unpin,
 {
     let hello = ipc.hello().await.map_err(RunMcpError::Ipc)?;
-    if hello.version != IPC_PROTOCOL_VERSION {
-        return Err(RunMcpError::Ipc(IpcError::Protocol(format!(
-            "ipc protocol version mismatch: daemon {}, expected {IPC_PROTOCOL_VERSION}",
-            hello.version
-        ))));
-    }
+    check_hello(&hello).map_err(RunMcpError::Ipc)?;
 
     let mut router = Router::new(TesseraMcpHandler { ipc });
     // R7（controller note 5）：未知工具名 → JSON-RPC method-not-found（-32601，
@@ -323,4 +331,63 @@ where
 pub async fn run_mcp_server(ipc: IpcClient) -> Result<(), RunMcpError> {
     let (reader, writer) = rmcp::transport::io::stdio_pipes();
     run_mcp_server_on(ipc, reader, writer).await
+}
+
+// ---------------------------------------------------------------------------
+// 单元测试（Fix Round 1 item 2）
+// ---------------------------------------------------------------------------
+//
+// 选择：单测提取出的 [`check_hello`]（而非 fake daemon 发 `{"version": 2}`）
+// ——版本校验是承重的全部逻辑；fake daemon 方案需要一套自定义版本的 IPC
+// server，成本高于收益。happy path（版本 1）已由 mcp_tools.rs 的
+// `ipc_hello_reports_protocol_version_and_injection_flag` 端到端钉扎。
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_hello_accepts_matching_version() {
+        let hello = ServerHello {
+            version: IPC_PROTOCOL_VERSION,
+            allow_injection: false,
+        };
+        assert!(check_hello(&hello).is_ok());
+        // allow_injection 不影响版本校验（门控在路由组装处）。
+        let hello_on = ServerHello {
+            version: IPC_PROTOCOL_VERSION,
+            allow_injection: true,
+        };
+        assert!(check_hello(&hello_on).is_ok());
+    }
+
+    #[test]
+    fn check_hello_rejects_mismatched_versions() {
+        // 钉扎（Fix Round 1 item 2）：不匹配 → 拒绝启动（Err），且错误为
+        // Protocol 类、消息标识 daemon 版本与期望版本。
+        for version in [0u32, 2, 3, u32::MAX] {
+            let hello = ServerHello {
+                version,
+                allow_injection: true,
+            };
+            let err = check_hello(&hello).expect_err("版本不匹配必须拒绝启动");
+            match err {
+                IpcError::Protocol(msg) => {
+                    assert!(
+                        msg.contains("version mismatch"),
+                        "错误应说明版本问题：{msg}"
+                    );
+                    assert!(
+                        msg.contains(&version.to_string()),
+                        "错误应标识 daemon 版本 {version}：{msg}"
+                    );
+                    assert!(
+                        msg.contains(&IPC_PROTOCOL_VERSION.to_string()),
+                        "错误应标识期望版本 {IPC_PROTOCOL_VERSION}：{msg}"
+                    );
+                }
+                other => panic!("版本不匹配应为 Protocol 错误，实际：{other:?}"),
+            }
+        }
+    }
 }
