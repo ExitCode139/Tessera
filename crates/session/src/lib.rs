@@ -8,9 +8,11 @@
 //! 风险 4 缓解（设计文档 §10）：契约收敛到最小集（pane 生命周期、命令块事件、
 //! 输入注入、布局查询），非共性能力放扩展接口。
 //!
-//! Phase 0 进展：`PtyBackend` 已实现（Task 2）；Tmux/Zellij 见后续任务。
+//! Phase 0 进展：`PtyBackend` 已实现（Task 2）；shell integration 注入
+//! 组件已实现（Task 3）；Tmux/Zellij 见后续任务。
 
 pub mod bus;
+pub mod integration;
 pub mod pty;
 
 use std::future::Future;

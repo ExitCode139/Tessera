@@ -1,0 +1,344 @@
+//! `session::integration` 测试（Task 3）。
+//!
+//! 分两层：
+//! 1. **脚本内容契约**（跨平台运行，Windows 本地执行）：`bash_script()`/
+//!    `zsh_script()` 字符串必须含 brief §4.5(1) 规定的 OSC 133 标记序列
+//!    （BEL 终止）、退出码占位、cwd 嵌入与 PROMPT_COMMAND/precmd+preexec
+//!    机制——钉死 Task 5 解析器的跨任务契约；
+//! 2. **PTY 端到端**（brief Step 1，`#[cfg(unix)]` 门控）：spawn /bin/bash
+//!    注入 integration，发送 `pwd` 与 `false`，断言 bus 字节流按序含
+//!    `]133;A`、`]133;B`、`]133;C`、`]133;D;1`。Windows 本地 SKIP
+//!    （与 `tests/pty_backend.rs` 同模式），首跑在 GitHub Actions CI (ubuntu)。
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use session::SessionBackend;
+use session::integration::{
+    IntegrationError, Shell, bash_script, bootstrap_command, detect_shell, inject_into,
+    integration_script_path, zsh_script,
+};
+
+/// 记录 `send_input` 调用的 mock 后端：验证注入只经 `send_input` 这一
+/// 唯一合法输入路径，且引导命令内容正确。
+struct MockBackend {
+    inputs: InputLog,
+    result: Result<(), String>,
+}
+
+impl SessionBackend for MockBackend {
+    fn list_panes(&self) -> Pin<Box<dyn Future<Output = Vec<session::PaneId>> + Send + '_>> {
+        Box::pin(async move { Vec::new() })
+    }
+
+    fn send_input(
+        &self,
+        pane: &session::PaneId,
+        text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let pane = pane.clone();
+        let text = text.to_owned();
+        Box::pin(async move {
+            self.inputs.lock().unwrap().push((pane, text));
+            self.result.clone()
+        })
+    }
+}
+
+/// mock 后端的输入记录：`(pane, 注入文本)` 序列。
+type InputLog = Arc<Mutex<Vec<(session::PaneId, String)>>>;
+
+fn mock_backend(result: Result<(), String>) -> (MockBackend, InputLog) {
+    let inputs: InputLog = Arc::new(Mutex::new(Vec::new()));
+    (
+        MockBackend {
+            inputs: inputs.clone(),
+            result,
+        },
+        inputs,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 脚本内容契约（跨平台；钉死 Task 5 解析器消费的标记格式）
+// ---------------------------------------------------------------------------
+
+/// bash 脚本契约：PROMPT_COMMAND（bash 无 preexec，B 走 PS0）+ OSC 133
+/// 标记（BEL 终止）+ D 携带 `%d` 退出码占位 + PS1 嵌入 cwd + 双重 source 守卫。
+#[test]
+fn bash_script_pins_osc133_contract() {
+    let s = bash_script();
+
+    // 机制：PROMPT_COMMAND（C/D/A）+ PS0（B，Enter 后、执行前展开）。
+    assert!(
+        s.contains("PROMPT_COMMAND=__tessera_prompt_command"),
+        "bash must hook PROMPT_COMMAND"
+    );
+    assert!(s.contains("PS0="), "bash must emit B via PS0");
+
+    // 标记序列：ESC=`\033`，BEL=`\a` 终止；D 携带退出码占位 `%d`。
+    assert!(
+        s.contains(r"printf '\033]133;A\a'"),
+        "missing prompt-start marker ESC]133;A"
+    );
+    assert!(
+        s.contains(r"PS0=$'\033]133;B\a'"),
+        "missing command-start marker ESC]133;B"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;C\a'"),
+        "missing output-end marker ESC]133;C"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;D;%d\a'"),
+        "missing exit-code marker ESC]133;D;<code>"
+    );
+
+    // cwd 嵌入 prompt（`\w` 每次 prompt 重新展开）。
+    assert!(s.contains(r"PS1='\w \$ '"), "prompt must embed cwd via \\w");
+
+    // precmd 体内顺序：C（上一命令输出结束）→ D;rc（退出码）→ A（下一
+    // prompt 开始）。结合 PS0=B 即得每块运行时序 A → B → 输出 → C → D。
+    let c = s.find(r"133;C").expect("C marker");
+    let d = s.find(r"133;D").expect("D marker");
+    let a = s.find(r"133;A").expect("A marker");
+    assert!(c < d && d < a, "precmd body must emit C, then D, then A");
+
+    // 双重 source 守卫（守护进程重启后重复注入不重复挂钩子）。
+    assert!(
+        s.contains("__tessera_loaded"),
+        "missing double-source guard"
+    );
+}
+
+/// zsh 脚本契约：precmd+preexec 钩子数组 + 同一 OSC 133 标记格式 +
+/// cwd 嵌入 + 双重 source 守卫。
+#[test]
+fn zsh_script_pins_osc133_contract() {
+    let s = zsh_script();
+
+    // 机制：zsh 原生钩子数组（与用户已有钩子可组合）。
+    assert!(
+        s.contains("precmd_functions+=(__tessera_precmd)"),
+        "zsh must hook precmd_functions"
+    );
+    assert!(
+        s.contains("preexec_functions+=(__tessera_preexec)"),
+        "zsh must hook preexec_functions"
+    );
+
+    // 标记序列：与 bash 完全一致（Task 5 解析器只认一种格式）。
+    assert!(
+        s.contains(r"printf '\033]133;A\a'"),
+        "missing prompt-start marker ESC]133;A"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;B\a'"),
+        "missing command-start marker ESC]133;B"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;C\a'"),
+        "missing output-end marker ESC]133;C"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;D;%d\a'"),
+        "missing exit-code marker ESC]133;D;<code>"
+    );
+
+    // cwd 嵌入 prompt。
+    assert!(s.contains(r"PS1='\w \$ '"), "prompt must embed cwd");
+
+    // precmd 体内顺序：C → D;rc → A。
+    let c = s.find(r"133;C").expect("C marker");
+    let d = s.find(r"133;D").expect("D marker");
+    let a = s.find(r"133;A").expect("A marker");
+    assert!(c < d && d < a, "precmd body must emit C, then D, then A");
+
+    // 双重 source 守卫。
+    assert!(
+        s.contains("__tessera_loaded"),
+        "missing double-source guard"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// detect_shell
+// ---------------------------------------------------------------------------
+
+/// 按 shell 二进制名/路径分类：basename、大小写不敏感、精确匹配。
+#[test]
+fn detect_shell_classifies_bash_and_zsh() {
+    assert_eq!(detect_shell("/bin/bash"), Some(Shell::Bash));
+    assert_eq!(detect_shell("bash"), Some(Shell::Bash));
+    assert_eq!(detect_shell("BASH"), Some(Shell::Bash));
+    assert_eq!(detect_shell("/usr/local/bin/zsh"), Some(Shell::Zsh));
+    assert_eq!(detect_shell("zsh"), Some(Shell::Zsh));
+
+    // 未识别 → None（调用方跳过注入；Shell::Unknown 留给后端原生报告）。
+    assert_eq!(detect_shell("/bin/fish"), None);
+    assert_eq!(detect_shell("powershell"), None);
+    assert_eq!(detect_shell(""), None);
+}
+
+// ---------------------------------------------------------------------------
+// inject_into（mock 后端；跨平台运行）
+// ---------------------------------------------------------------------------
+
+/// 注入 = 脚本落盘（用户缓存目录）+ 恰好一次 `send_input` 引导命令。
+#[tokio::test]
+async fn inject_into_writes_script_and_sends_bootstrap() {
+    let (backend, inputs) = mock_backend(Ok(()));
+    let pane = "pane-1".to_string();
+
+    inject_into(&backend, &pane, Shell::Bash).await.unwrap();
+
+    // 1) 脚本已写入用户缓存目录，内容与 bash_script() 一致。
+    let path = integration_script_path(Shell::Bash).expect("bash has a script path");
+    let content = std::fs::read_to_string(&path).expect("script file must exist");
+    assert_eq!(content, bash_script());
+
+    // 2) 恰好一次 send_input：test -f 守卫 + source 引导，引用落盘路径。
+    let recorded = inputs.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "exactly one send_input call");
+    assert_eq!(recorded[0].0, pane);
+    assert_eq!(recorded[0].1, bootstrap_command(&path));
+    assert!(
+        recorded[0].1.contains("test -f '"),
+        "bootstrap guards with test -f"
+    );
+    assert!(
+        recorded[0].1.contains("source '"),
+        "bootstrap sources the script"
+    );
+    assert!(recorded[0].1.contains(&path.display().to_string()));
+    assert!(
+        recorded[0].1.ends_with('\n'),
+        "bootstrap ends with newline (Enter)"
+    );
+}
+
+/// zsh 注入写 `integration.zsh`，内容一致。
+#[tokio::test]
+async fn inject_into_zsh_writes_zsh_script() {
+    let (backend, _inputs) = mock_backend(Ok(()));
+    let pane = "pane-1".to_string();
+
+    inject_into(&backend, &pane, Shell::Zsh).await.unwrap();
+
+    let path = integration_script_path(Shell::Zsh).expect("zsh has a script path");
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("integration.zsh")
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), zsh_script());
+}
+
+/// `Shell::Unknown` 无对应脚本：显式报错，且不发送任何输入。
+#[tokio::test]
+async fn inject_into_unknown_shell_is_rejected() {
+    let (backend, inputs) = mock_backend(Ok(()));
+    let pane = "pane-1".to_string();
+
+    let err = inject_into(&backend, &pane, Shell::Unknown)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, IntegrationError::UnsupportedShell { .. }));
+    assert!(inputs.lock().unwrap().is_empty(), "no input on rejection");
+}
+
+/// `send_input` 失败原样上报（不吞错）。
+#[tokio::test]
+async fn inject_into_propagates_send_input_error() {
+    let (backend, _inputs) = mock_backend(Err("unknown pane: pane-9".to_string()));
+    let pane = "pane-9".to_string();
+
+    let err = inject_into(&backend, &pane, Shell::Zsh).await.unwrap_err();
+    match err {
+        IntegrationError::SendInput { pane: p, source } => {
+            assert_eq!(p, pane);
+            assert!(
+                source.contains("pane-9"),
+                "backend error preserved: {source}"
+            );
+        }
+        other => panic!("expected SendInput error, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PTY 端到端（brief Step 1；unix 门控，CI 首跑）
+// ---------------------------------------------------------------------------
+
+/// 在字节流中查找子串首次出现位置。
+#[cfg(unix)]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// brief Step 1：spawn /bin/bash → 注入 integration → 发送 `pwd` 与
+/// `false`（退出码 1），断言 bus 字节流按序含 `]133;A`、`]133;B`、
+/// `]133;C`、`]133;D;1`。
+///
+/// `#[cfg(unix)]` 门控：Windows 本地 SKIP（与 `tests/pty_backend.rs` 同
+/// 模式），首跑在 GitHub Actions CI (ubuntu) / WSL。
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_block_markers_reach_the_bus() {
+    use std::time::Duration;
+
+    use session::SessionEvent;
+    use session::bus::EventBus;
+
+    const NEEDLES: [&[u8]; 4] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;C", b"\x1b]133;D;1"];
+
+    let bus = EventBus::new(64);
+    // 先订阅再 spawn/注入：总线无历史回放，避免错过标记。
+    let mut rx = bus.subscribe();
+    let backend =
+        session::pty::PtyBackend::spawn("/bin/bash", &[], bus.clone()).expect("spawn /bin/bash");
+    let pane = backend.list_panes().await.remove(0);
+
+    inject_into(&backend, &pane, Shell::Bash)
+        .await
+        .expect("inject integration");
+
+    // 注入与命令按序写入 PTY：bash 顺序处理 source → pwd → false。
+    backend.send_input(&pane, "pwd\n").await.unwrap();
+    backend.send_input(&pane, "false\n").await.unwrap();
+
+    // 累积 Output 字节（标记可能跨事件分片），10 秒内确认四个标记齐备。
+    let mut received: Vec<u8> = Vec::new();
+    let mut positions: [Option<usize>; 4] = [None; 4];
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(SessionEvent::Output { bytes, .. }) = rx.recv().await {
+                received.extend_from_slice(&bytes);
+                for (i, needle) in NEEDLES.iter().enumerate() {
+                    if positions[i].is_none() && received.len() >= needle.len() {
+                        positions[i] = find_subslice(&received, needle);
+                    }
+                }
+                if positions.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+
+    assert!(
+        done,
+        "timed out waiting for OSC 133 markers; stream so far: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+
+    // 每块时序：A（prompt）< B（命令开始）< C（输出结束）< D;1（退出码）。
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2] && positions[2] < positions[3],
+        "marker order A < B < C < D;1 violated: {positions:?}"
+    );
+}
