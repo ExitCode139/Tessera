@@ -43,7 +43,9 @@
 //! （brief §9.5：注册以**守护进程**的 flag 为准，而非代理自身的 flag）。
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -405,7 +407,7 @@ fn bind_unix(path: &Path) -> io::Result<IpcServer> {
     // （探测-清理-bind 之间存在竞态窗口——Phase 0 同用户信任边界内可接受。）
     if std::os::unix::net::UnixStream::connect(path).is_ok() {
         return Err(io::Error::new(
-            io::ErrorKind::AddressInUse,
+            io::ErrorKind::AddrInUse,
             format!("daemon already running at {}", path.display()),
         ));
     }
@@ -434,7 +436,7 @@ fn bind_windows(path: &Path) -> io::Result<IpcServer> {
 
 #[cfg(unix)]
 async fn accept_loop(
-    mut listener: tokio::net::UnixListener,
+    listener: tokio::net::UnixListener,
     tx: mpsc::Sender<IpcMessage>,
 ) -> io::Result<()> {
     loop {
