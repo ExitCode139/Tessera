@@ -87,17 +87,21 @@ impl ApprovalBridge {
     /// 创建 pending 审批、写入 pending 审计记录（decision = null）、返回
     /// 审批 id。
     ///
-    /// pending 审计记录是不变量的一部分：写入失败时 panic 中止（fail-closed）
-    /// ——宁可崩溃也不让未审计的审批存在。审计先于插入：panic 后不残留
-    /// 未审计的 pending 状态。
+    /// **fail-closed（R15）**：pending 审计记录是不变量的一部分——审计写入
+    /// 失败时返回 `Err`，**不插入 pending、绝不注入**：宁可拒绝请求也不让
+    /// 未审计的审批存在。审计先于插入：失败路径不残留任何状态（id 计数器
+    /// 也不消耗，无序号空洞）。
+    ///
+    /// 错误类型选 [`std::io::Error`] 而非 String（与 `resolve` 的 String 不
+    /// 对称，是有意为之）：本方法唯一失败源是审计 IO，io::Error 保留 kind /
+    /// OS 错误码（调用方可区分磁盘满 / 权限等并重试或告警）；`resolve` 的
+    /// 失败类混合（未知 id / 重复决策 / 注入失败），String 是其实用选择。
     pub fn request_injection(
         &mut self,
         pane: PaneId,
         text: &str,
         source: AgentSource,
-    ) -> ApprovalId {
-        self.next_id += 1;
-        let id = ApprovalId(self.next_id);
+    ) -> Result<ApprovalId, std::io::Error> {
         let record = PendingApproval {
             pane: pane.clone(),
             text: text.to_owned(),
@@ -113,12 +117,13 @@ impl ApprovalBridge {
             command: record.text.clone(),
             decision: None,
         };
-        self.audit.log(entry).expect(
-            "audit: pending 记录写入失败——拒绝创建未审计审批（安全不变量 §3.3，fail-closed）",
-        );
+        // fail-closed（§3.3）：审计先于插入，写入失败 → Err，无未审计状态残留。
+        self.audit.log(entry)?;
+        self.next_id += 1;
+        let id = ApprovalId(self.next_id);
         self.pending.insert(id, record);
         self.queues.entry(pane).or_default().push_back(id);
-        id
+        Ok(id)
     }
 
     /// 用户对审批 `id` 作出决策。
@@ -130,8 +135,11 @@ impl ApprovalBridge {
     ///
     /// 决策记录与决策审计记录同生共死：审计写入失败时回滚决策（可重试）。
     ///
-    /// 注入失败：审批仍被消费（出队，避免 pane 队列死锁），错误原样返回；
-    /// 决策审计记录已写入——Phase 0 内容边界只记决策，不记注入结果。
+    /// 注入失败：审批仍被消费（出队，避免 pane 队列死锁），且**级联不中断**
+    /// ——已决策的后继继续执行（reviewer #1：否则预批准的后继卡在队首被静默
+    /// 丢弃）；本次调用遇到的所有注入失败 join 后作为 `Err` 返回（每条命名
+    /// 失败审批 id），不静默吞掉。决策审计记录已写入——Phase 0 内容边界只
+    /// 记决策，不记注入结果。
     pub async fn resolve(
         &mut self,
         id: ApprovalId,
@@ -175,7 +183,12 @@ impl ApprovalBridge {
         }
 
         // Phase 3：执行队首并级联——只推进已决策的队首。
+        // 注入失败**不中断级联**（reviewer #1）：失败的队首被消费、队列照常
+        // 推进，否则预批准的后继会卡在队首被静默丢弃（审计说 "approve" 而
+        // 命令永不执行）。本次 resolve 遇到的所有注入失败都记录在案，最终
+        // join 返回（每条命名失败审批 id）——不静默吞掉任何失败。
         let mut cursor = id;
+        let mut failures: Vec<String> = Vec::new();
         loop {
             let (pane, text, decision) = {
                 let record = self.pending.get(&cursor).expect("队首必在 pending 表中");
@@ -199,8 +212,10 @@ impl ApprovalBridge {
                 }
             }
 
-            // 注入失败：错误上报（审批已消费，队列已推进）。
-            injection.map_err(|e| format!("send_input failed for {cursor:?}: {e}"))?;
+            // 注入失败：记录（不中断级联——见上方注释）。
+            if let Err(e) = injection {
+                failures.push(format!("send_input failed for {cursor:?}: {e}"));
+            }
 
             // 级联：下一队首仅当已决策才继续执行。
             let next = self
@@ -213,6 +228,10 @@ impl ApprovalBridge {
                 None => break,
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
 }
