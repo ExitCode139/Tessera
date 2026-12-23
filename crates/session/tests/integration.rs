@@ -382,6 +382,17 @@ async fn bash_block_markers_reach_the_bus() {
 ///
 /// `/bin/zsh` 缺失时干净 SKIP（ubuntu CI 可能未装 zsh；macOS 自带）。
 /// 其余防御模式与 bash e2e 相同（先订阅、超时+流 dump、跨事件分片重扫）。
+///
+/// 密封性（hermetic）spawn：以 `-f` 启动，跳过所有启动文件。Ubuntu/Debian 的
+/// zsh 在用户启动文件（~/.zshenv/.zprofile/.zshrc/.zlogin）缺失时，/etc/zsh 侧
+/// 的 newuser-install 向导会弹出菜单等待按键，compinit 的 insecure-directory
+/// 提示会二次劫持输入——两者把本测试注入的 bootstrap/pwd/false 字节吃掉
+/// （CI runs #11/#15 ubuntu 证据：wizard → compinit 提示 → bootstrap 文本被
+/// 截断损坏 → 集成脚本从未 source → 无 OSC 133 标记 → 10s 超时）。`-f` 同时
+/// 置 NO_RCS 与 NO_GLOBAL_RCS（`--no-rcs` 单独不够：向导钩子在系统 rc 里），
+/// 集成脚本本就经 bootstrap 命令显式 source，跳过 rc 不影响被测契约，测试在
+/// 任意机器上确定性运行；脚本逻辑本身已在 macOS zsh 验证正确（run #15 macOS
+/// leg 绿）。bash e2e 不受影响：bash 无向导机制，/etc/bash.bashrc 静默。
 #[cfg(unix)]
 #[tokio::test]
 async fn zsh_block_markers_reach_the_bus() {
@@ -404,8 +415,10 @@ async fn zsh_block_markers_reach_the_bus() {
     let bus = EventBus::new(64);
     // 先订阅再 spawn/注入：总线无历史回放，避免错过标记。
     let mut rx = bus.subscribe();
+    // `-f`：密封 spawn——跳过 ~/.zsh* 与 /etc/zsh/*，避免 Debian/Ubuntu
+    // newuser-install 向导与 compinit 提示劫持注入输入（见上方 doc 注释）。
     let backend =
-        session::pty::PtyBackend::spawn("/bin/zsh", &[], bus.clone()).expect("spawn /bin/zsh");
+        session::pty::PtyBackend::spawn("/bin/zsh", &["-f"], bus.clone()).expect("spawn /bin/zsh");
     let pane = backend.list_panes().await.remove(0);
 
     inject_into(&backend, &pane, Shell::Zsh)
