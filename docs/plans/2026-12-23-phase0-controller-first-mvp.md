@@ -10,6 +10,8 @@
 
 **Spec:** `docs/design/终端设计文档.md` v0.4。本计划实现其 §8 Phase 0；§3（数据流与不变量）、§4.3–4.6（分层）、§9（隐私）、§10（风险 8/5/3）配合阅读。立项书：`docs/立项书.md`。
 
+**修订:** rev.2（2026-12-23）——立项审查补全：新增"测试策略"一节；Task 1 补配置/日志；Task 4 补会话所有权约定；Task 5 补 fuzz/property 测试；Task 6 补审计内容边界；Task 7 补最小权限（§9.5）、工具调用审计（P4）、IPC 安全边界；Task 10 补 crate 名定案与评测集用户依赖注记。
+
 ## Global Constraints
 
 - 许可 MIT；任何新依赖必须为 MIT/ISC/Apache/BSD，落库前复核许可证（设计文档 §6；Warp AGPL 代码零复制）。
@@ -20,6 +22,7 @@
 - 平台：Phase 0 运行时验证在 macOS/Linux（bash/zsh）；Windows 必须编译通过并过 CI（PtyBackend 经 ConPTY 编译期可用；运行时验证属 Phase 3）。
 - 性能：MCP 工具调用往返 P95 < 300 ms（本地）；tessd 常驻内存 < 100 MB（1000 命令 scrollback 场景），Phase 0 实测记录（§8）。
 - 范围防线（§8）：进度紧张按序裁剪 PtyBackend 高级能力 → 非 tmux 抽象预留；TmuxBackend 保持完整。**数据通路 spike（Task 0）与 MCP 闭环（Task 9）不可裁剪**——失败即触发路线复审，而非延期。
+- 日志：`tessd` 用 `tracing` 结构化日志（RUST_LOG 控制）；daemon 不得向 stdout 写运行日志（stdout 保留给 MCP stdio 通道）。
 
 ## Review Focus
 
@@ -28,6 +31,24 @@
 3. 用户审批前 agent 连续两次 `terminal.send_input` 同一 pane → 按 pane 串行排队，不覆盖、不乱序（§4.6 多 agent 并发注入）。→ Task 6 测试钉住。
 4. MCP client 调用中途断开 → 无死锁、无泄漏的 pending 审批、事件总线不阻塞。→ Task 7 测试钉住。
 5. tmux server 死亡或 pane 被手动关闭 → 后端产出错误/销毁事件，tessd 不 panic。→ Task 4 测试钉住。
+
+## 测试策略
+
+**分层：**
+
+| 层 | 范围 | 工具/位置 | 对应任务 |
+|---|---|---|---|
+| 单元 | 纯逻辑：osc133 解析、块组装、审批桥队列、配置 | `cargo test`，各 crate `tests/` 与内联 `#[cfg(test)]` | T1/T5/T6 |
+| 集成 | 后端 × EventBus、MCP server × IPC（进程内或回环） | `cargo test` 集成测试 | T2/T4/T7 |
+| E2E | 真实 agent（Claude Code/Codex）× 全链路 | `scripts/e2e_demo.sh` + 人工记录 | T9 |
+| 评测 | 识别准确率语料、上下文质量 A/B、性能指标 | `tests/eval/` harness | T5/T10 |
+| Spike | 数据通路验证（探索性） | 手动实验 + 证据记录 | T0 |
+
+**规则：**
+- Spike 豁免：Task 0 为探索性，不要求 TDD，但结论必须可复现（`spike-results.md` 记录命令与证据）。
+- Fuzz 策略：OSC 133 解析器面对**不可信字节流**（pane 内恶意程序、ssh 远程输出），必须过 proptest property 测试（Task 5 Step 4b）；`cargo-fuzz` target 可选（`fuzz/` 目录，feature 门控，默认不启用）。
+- 覆盖率：Phase 0 用 `cargo-llvm-cov` 建基线（只记录、不设门禁）；门禁设定属 Phase 1 考量。
+- CI 门禁：`fmt --check` + `clippy -D warnings` + `test` × ubuntu/macos/windows（`ci.yml` 已就位）。
 
 ## File Structure
 
@@ -49,7 +70,8 @@ crates/
     ipc.rs            # 守护进程 IPC server/client（unix socket / named pipe）
     mcp.rs            # rmcp server：最小工具集 + schema 版本声明
   tessd/src/
-    main.rs           # 入口：tokio runtime + 子命令（daemon / mcp）
+    main.rs           # 入口：tokio runtime + 子命令（daemon / mcp）+ tracing 初始化
+    config.rs         # 默认路径（平台特定、用户私有）+ CLI 覆盖 + allow_injection 开关（§9.5）
     host.rs           # EventBus + SessionHost：后端注册、生命周期、事件聚合
     mcp_proxy.rs      # `tessd mcp`：stdio MCP 子进程 → IPC 代理
   tess/src/
@@ -86,14 +108,16 @@ docs/plans/
 ### Task 1：事件总线 + 守护进程骨架
 
 **Files:**
-- Modify: `crates/tessd/Cargo.toml`（+tokio, +clap）
+- Modify: `crates/tessd/Cargo.toml`（+tokio, +clap, +tracing, +tracing-subscriber）
 - Modify: `crates/tessd/src/main.rs`
 - Create: `crates/tessd/src/host.rs`
+- Create: `crates/tessd/src/config.rs`
 - Test: `crates/tessd/tests/event_bus.rs`
+- Test: `crates/tessd/tests/config.rs`
 
 **Interfaces:**
 - Consumes: `session::SessionEvent`、`session::PaneId`
-- Produces: `tessd::host::EventBus`（`new(capacity: usize) -> EventBus`、`subscribe() -> broadcast::Receiver<SessionEvent>`、`publish(evt: SessionEvent) -> Result<(), BroadcastError>`）；`SessionHost`（后端注册表，Task 2 填充）；`tessd` 子命令 `daemon`（占位启动）
+- Produces: `tessd::host::EventBus`（`new(capacity: usize) -> EventBus`、`subscribe() -> broadcast::Receiver<SessionEvent>`、`publish(evt: SessionEvent) -> Result<(), BroadcastError>`）；`tessd::config::Config`（`from_args() -> Config`、`default_paths() -> Config`；字段：`socket_path`、`audit_log_path`、`allow_injection: bool`（默认 `false`——§9.5 最小权限：注入工具注册以此门控））；`SessionHost`（后端注册表，Task 2 填充）；`tessd` 子命令 `daemon`（占位启动；`--allow-injection` flag）
 
 - [ ] **Step 1: 写失败测试** `event_bus.rs`：
 
@@ -122,9 +146,10 @@ async fn late_subscriber_gets_no_history() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败** — `cargo test -p tessd`：FAIL（`EventBus` 未定义）。
-- [ ] **Step 3: 实现** — `host.rs`：`EventBus` 包装 `tokio::sync::broadcast`；`SessionHost` 持后端句柄列表与 `EventBus`（Phase 0 先空壳）。`main.rs`：clap 子命令 `daemon`（打印启动信息占位）+ tokio 入口。
-- [ ] **Step 4: 运行确认通过** — `cargo test -p tessd` PASS；`cargo clippy --workspace -- -D warnings` 无警告。
+- [ ] **Step 1b: 写配置单测**（`crates/tessd/tests/config.rs`）：`default_paths()` 在 Unix/Windows 均返回用户私有目录下的平台特定路径（Unix 断言 `$XDG_RUNTIME_DIR` 系；Windows 编译通过级断言）；`--allow-injection` 默认 `false`、flag 覆盖为 `true`。
+- [ ] **Step 2: 运行确认失败** — `cargo test -p tessd`：FAIL（`EventBus` 与 `Config` 未定义）。
+- [ ] **Step 3: 实现** — `host.rs`：`EventBus` 包装 `tokio::sync::broadcast`；`SessionHost` 持后端句柄列表与 `EventBus`（Phase 0 先空壳）。`main.rs`：clap 子命令 `daemon`（打印启动信息占位）+ tokio 入口。另 `config.rs`：默认路径平台特定且用户私有（Unix：`$XDG_RUNTIME_DIR/tessera/tessd.sock`、`$XDG_DATA_HOME/tessera/audit.jsonl`，回退 `~/.tessera/`；Windows：named pipe + `%LOCALAPPDATA%\tessera\`，编译通过级）；CLI flag 覆盖；入口初始化 `tracing`（RUST_LOG 控制，daemon 不向 stdout 写日志）。
+- [ ] **Step 4: 运行确认通过** — `cargo test -p tessd`（含 config 单测）PASS；`cargo clippy --workspace -- -D warnings` 无警告。
 - [ ] **Step 5: Commit** — `git commit -m "feat(tessd): event bus and daemon skeleton"`
 
 ---
@@ -194,6 +219,7 @@ Windows 上以 `#[cfg(unix)]` 门控（ConPTY 运行时验证属 Phase 3，编�
 **Interfaces:**
 - Produces: `session::tmux::TmuxBackend::attach(session_name: &str, bus: EventBus) -> Result<TmuxBackend, TmuxError>`（`tmux -C -u` 子进程 + control pipe）；`list_panes()`（解析 `%begin/%end` pane 列表）；`send_input(pane, text)`（`send-keys -t -l` + Enter）；输出捕获（`pipe-pane -O -e -t <pane>` 或 `%output` 订阅）。
 - 若 Task 0 结论为失败：本任务改为**记录降级决定**（PtyBackend 主路径），仅实现最小 stub 并标注，不继续投入。
+- 会话所有权约定：仅 attach 用户显式命名的会话；演示与测试一律使用 `tess-*` 前缀的 tess 管理会话，**绝不触碰用户现有会话**。
 
 - [ ] **Step 1: 写失败测试** — 创建测试用 tmux 会话（新 session，非用户现有），attach 后 `list_panes()` 非空；`send_input` 注入 `echo tmux-hello`，bus 收到含该字符串的 Output。
 - [ ] **Step 2: 运行确认失败** — FAIL。
@@ -206,7 +232,7 @@ Windows 上以 `#[cfg(unix)]` 门控（ConPTY 运行时验证属 Phase 3，编�
 ### Task 5：OSC 133 解析器 + 命令块组装器【退出标准核心】
 
 **Files:**
-- Modify: `crates/context/Cargo.toml`（+session 依赖）
+- Modify: `crates/context/Cargo.toml`（+session 依赖，+proptest dev-dependency）
 - Create: `crates/context/src/osc133.rs`、`crates/context/src/blocks.rs`
 - Test: `crates/context/tests/osc133.rs`、`crates/context/tests/blocks.rs`
 - Create: `tests/eval/command_sequences/`（识别准确率语料，Task 10 复用）
@@ -251,6 +277,7 @@ fn multiline_command_is_one_block() {
 - [ ] **Step 2: 运行确认失败** — FAIL。
 - [ ] **Step 3: 实现** — `osc133.rs` 增量状态机（处理 BEL/ST 终止、跨 chunk 残留）；`blocks.rs` 组装 + 退化切片（时间戳分块，≥2s 无标记视为新块）。
 - [ ] **Step 4: 运行确认通过** — PASS。
+- [ ] **Step 4b: fuzz/property 测试（不可信字节流面）** — 加 `proptest`（dev-dependency）。性质：① 任意随机字节流（0–4KB）按随机分块喂入 → 解析器**不 panic**；② 组装器只追加不回退（单调）；③ 解析器状态内存有界（无无界增长）。可选：`cargo-fuzz` target（`fuzz/` 目录，`fuzz` feature 门控，默认不启用）。
 - [ ] **Step 5: 建准确率语料** — `tests/eval/command_sequences/`：≥20 组真实 bash/zsh 命令序列（含多行、heredoc、退出码非零、cwd 变更、cd 后执行），期望块数与字段以 JSON 标注。
 - [ ] **Step 6: Commit** — `git commit -m "feat(context): OSC 133 parser and command block assembler"`
 
@@ -266,6 +293,7 @@ fn multiline_command_is_one_block() {
 **Interfaces:**
 - Consumes: `session::SessionBackend`（注入执行者）、`ApprovalDecision`
 - Produces: `protocol::bridge::ApprovalBridge::new(backend, audit) -> ApprovalBridge`；`request_injection(pane, text, source: AgentSource) -> ApprovalId`（**不直接注入**：创建 pending 审批，返回 id）；`resolve(approval_id, ApprovalDecision)`（批准 → 调 backend 注入；拒绝 → 丢弃）；同一 pane 的 pending 按 FIFO 串行（Review Focus 3）。`protocol::audit::AuditLog::open(path) -> AuditLog`；`log(entry: AuditEntry{ts, agent, session, pane, command, decision})`（append-only JSONL；哈希链 Phase 1，§4.6）。
+- 内容边界（Phase 0）：审计日志**只记命令文本与决策，不记命令输出**（避免敏感数据大规模落盘）；脱敏规则与静态加密属 Phase 1（设计文档 §9.2、风险 6）。
 
 - [ ] **Step 1: 写失败测试**：
 
@@ -300,9 +328,12 @@ async fn rejection_writes_audit_and_injects_nothing() { /* Reject → 无注入 
 
 **Interfaces:**
 - Produces: `protocol::ipc::IpcServer::bind(path) -> IpcServer`（unix socket；Windows 用 named pipe，Phase 0 仅 Unix 运行时验证）+ `IpcClient::connect(path)`；请求枚举 `IpcRequest::{ListSessions, ReadScrollback{pane, range}, RequestInjection{pane, text}, ResolveApproval{id, decision}}`（serde JSON 行协议）。`protocol::mcp::run_mcp_server(ipc: IpcClient) -> Result<()>`：工具 `terminal.read_scrollback`、`terminal.send_input`、`session.list`（schema 带 `version: 1` 声明；`send_input` 经 bridge 走审批，**不直接注入**）。`tessd mcp` 子命令：stdio 拉起 MCP server 并连接守护进程 IPC。
-- 渐进披露（风险 3）：Phase 0 仅注册上述 3 工具，不做动态加载。
+- 最小权限（§9.5）：`terminal.send_input` 仅在 daemon 以 `--allow-injection` 启动时注册（默认关闭 = 只读工具集）；启用后仍必经审批 bridge。
+- 审计覆盖全部工具调用（P4）：`read_scrollback`/`session.list` 调用同样写审计（tool、args 摘要、ts）——构成 §9.1"上下文外发可见"的本地记录。
+- IPC 安全：socket 权限 `0600` + 用户私有目录（路径来自 Task 1 `Config`）。残余风险（记录、不阻塞）：同用户进程属信任边界（与 §4.6 基线一致）；MCP 工具面无 resolve 入口；peer credential 加固（SO_PEERCRED / Windows token）属 Phase 1。
+- 渐进披露（风险 3）：Phase 0 仅注册上述工具（按 `allow_injection` 动态子集），不做动态加载。
 
-- [ ] **Step 1: 写失败测试** `mcp_tools.rs` — 用 rmcp 测试客户端（或手写 JSON-RPC over stdio）：`session.list` 返回 pane 列表；`terminal.send_input` 返回 pending 审批 id 且 backend 未注入；`resolve` 后注入发生。
+- [ ] **Step 1: 写失败测试** `mcp_tools.rs` — 用 rmcp 测试客户端（或手写 JSON-RPC over stdio）：`session.list` 返回 pane 列表；`terminal.send_input` 返回 pending 审批 id 且 backend 未注入；`resolve` 后注入发生。另加：① 默认（无 `--allow-injection`）工具列表**不含** `terminal.send_input`；② `read_scrollback` 调用后审计文件含工具调用条目；③（cfg(unix)）IPC socket 权限为 `0600`。
 - [ ] **Step 2: 运行确认失败** — FAIL。
 - [ ] **Step 3: 实现** — `ipc.rs` 行协议 server/client；`mcp.rs` rmcp server 装配（工具 handler 全部经 IPC → bridge）；`mcp_proxy.rs` 子命令。断开处理（Review Focus 4）：client 掉线 → 取消在途请求、pending 审批保留待决策、bus 不阻塞。
 - [ ] **Step 4: 运行确认通过** — PASS；附加：中途断开测试。
@@ -367,7 +398,8 @@ async fn rejection_writes_audit_and_injects_nothing() { /* Reject → 无注入 
 - [ ] **Step 1: 写失败测试/harness** — metrics_harness 对已知输入应报告准确率/延迟/内存三项指标（初始 FAIL：未实现）。
 - [ ] **Step 2: 实现 harness** — 准确率：跑 Task 5 语料对比期望 JSON；延迟：tokio 计时统计；内存：`/proc` 或平台 API 采样 RSS。
 - [ ] **Step 3: 运行并记录** — 三项指标实测值写入 `docs/plans/phase0-exit-report.md`（含未达标项与原因）。
-- [ ] **Step 4: 评测集 v0 采集** — 按 `corpus_v0.md` 方法采集初始条目并标注。
+- [ ] **Step 4: 评测集 v0 采集** — 按 `corpus_v0.md` 方法采集初始条目并标注（**用户依赖**：需用户提供一周真实失败会话；不可得时先用合成语料建 harness，采集顺延并记录）。
+- [ ] **Step 4b: 发布 crate 名定案（D5）** — crates.io 检查候选名（`tessd`、`tessera-cli` 等；注意 `tessera`/`tess` 已被占用），定案后回写立项书 D5 与设计文档 §10 未决问题 7。
 - [ ] **Step 5: Commit** — `git commit -m "test: phase 0 exit metrics harness and eval corpus v0"`
 
 ---
