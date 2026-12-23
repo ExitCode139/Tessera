@@ -15,18 +15,27 @@ const DEGRADED_GAP_SECS: u64 = 2;
 /// 命令块组装器：消费 [`RawMark`]（经 [`Osc133Parser`]）或 [`SessionEvent`]，
 /// 流式组装 [`CommandBlock`](crate::CommandBlock)。
 ///
+/// # Per-pane 实例化
+///
+/// **一个组装器对应一个 pane 的流**：`push`/`feed_all` 只持有一个
+/// [`Osc133Parser`] 与一份 `current` 累积。若多个 pane 的 `Output` 事件交错喂入
+/// 同一组装器，标记状态会互相混染（解析器状态机与块累积交叉污染）。Task 6 应
+/// 为每个 pane 实例化独立的组装器。
+///
 /// # 两个入口
 ///
 /// - [`feed_all`](Self::feed_all)：批量便捷入口（测试/scrollback 回放）——喂
 ///   整段字节，返回所有完成的块。
-/// - [`push`](Self::push)：流式入口——逐 [`SessionEvent`] 处理，内部持有
-///   [`Osc133Parser`]（跨事件保持增量状态），返回本次事件完成的最后一个块。
+/// - [`push`](Self::push)：流式入口（**lossless**）——逐 [`SessionEvent`] 处理，
+///   内部持有 [`Osc133Parser`]（跨事件保持增量状态），返回本次事件完成的**全部**
+///   块（无完成块时为空 vec）。
 ///
 /// # 块边界与退化（§4.5(5)）
 ///
 /// - 有标记流：A→B→C→D 界定一个 `structured=true` 块；D 到达即发出。
 /// - 无标记流：累积为退化块，`structured=false`；间隔 ≥ [`DEGRADED_GAP_SECS`]
-///   秒（注入时钟判定）、遇到首个标记、或 `feed_all` 结束 → 发出。
+///   秒（注入时钟判定，**仅 `push` 路径**）、遇到首个标记、或 `feed_all` 结束
+///   → 发出。
 ///
 /// # pane 归属
 ///
@@ -60,6 +69,8 @@ struct Structured {
     seen_c: bool,
     /// D 携带的退出码（`RawMark::ExitCode` 的内层值）。
     exit: Option<i32>,
+    /// 计时锚点：**B（命令开始）时刻**（R11），驱动 `duration_ms` 与 `timestamp`。
+    /// A 创建时的 `started` 仅为占位（A-without-B 畸形流的回退），被 B 覆写。
     started: SystemTime,
 }
 
@@ -108,12 +119,14 @@ impl BlockAssembler {
         out
     }
 
-    /// 流式入口：处理一个 [`SessionEvent`]，返回本次完成的最后一个块。
+    /// 流式入口（**lossless**）：处理一个 [`SessionEvent`]，返回本次完成的**全部**
+    /// 块（无完成块时返回空 vec）。一次 `Output` 事件完成多块（如快速连续命令落在
+    /// 同一 read）时全部返回、不丢失（R10）。
     ///
-    /// `Output` 字节经内部解析器（跨事件增量）；间隔 ≥ [`DEGRADED_GAP_SECS`]
-    /// 秒的未标记累积先切成退化块。一次事件完成多块时仅返回最后一个
-    /// （批量请用 [`feed_all`](Self::feed_all)）。
-    pub fn push(&mut self, event: SessionEvent) -> Option<CommandBlock> {
+    /// `Output` 字节经内部解析器（跨事件增量）；间隔 ≥ [`DEGRADED_GAP_SECS`] 秒的
+    /// 未标记累积先切成退化块。**A 已见但 D 未达的块仍被扣住**（不发出，保持
+    /// brief test 1 语义：未完成块不发射）。
+    pub fn push(&mut self, event: SessionEvent) -> Vec<CommandBlock> {
         match event {
             SessionEvent::Output { pane, bytes } => {
                 self.pane = pane;
@@ -124,12 +137,12 @@ impl BlockAssembler {
                 for mark in self.parser.feed(&bytes) {
                     self.process_mark(mark, &mut out);
                 }
-                out.into_iter().last()
+                out
             }
             // session 的简化 CommandBlock 事件：context 自字节组装完整块，忽略。
-            SessionEvent::CommandBlock { .. } => None,
+            SessionEvent::CommandBlock { .. } => Vec::new(),
             // pane 销毁：发出未标记累积（退化块），避免丢失。
-            SessionEvent::PaneDestroyed { .. } => self.flush_unstructured(),
+            SessionEvent::PaneDestroyed { .. } => self.flush_unstructured().into_iter().collect(),
         }
     }
 
@@ -143,7 +156,12 @@ impl BlockAssembler {
             }
             RawMark::CommandStart => {
                 self.flush_unstructured_into(out);
-                self.structured_mut().seen_b = true;
+                // R11：计时锚点 = B（命令开始）。覆写 A 时刻的占位 `started`；
+                // B-before-A 畸形流下 structured_mut 自动创建的 started 同样在此覆写。
+                let now = (self.clock)();
+                let s = self.structured_mut();
+                s.seen_b = true;
+                s.started = now;
             }
             RawMark::OutputEnd => {
                 self.flush_unstructured_into(out);
@@ -242,14 +260,15 @@ impl BlockAssembler {
     /// 组装退化块（`structured=false`，§4.5(5)）：无命令/cwd/退出码，output
     /// 为累积的原始文本。
     fn build_degraded(&mut self, buf: Vec<u8>, started: SystemTime) -> CommandBlock {
-        let now = (self.clock)();
         CommandBlock {
             pane: self.pane.clone(),
             command: String::new(),
             cwd: None,
             exit_code: None,
             output: String::from_utf8_lossy(&buf).into_owned(),
-            duration_ms: elapsed_ms(started, now),
+            // R11：退化块无 B 标记、不宣称"执行时长" → None（timestamp 仍记录
+            // 累积开始时刻）。
+            duration_ms: None,
             timestamp: Some(rfc3339(started)),
             structured: false,
         }
@@ -295,6 +314,10 @@ fn extract_command_cwd_output(
     let prompt_raw = String::from_utf8_lossy(prompt).into_owned();
     let clean = strip_ansi(&prompt_raw);
     // 判别子：prompt 段含 CR/LF → 命令 echo（以 Enter 结尾）在段内 → 真实流。
+    //
+    // 理论失效边界（唯一一处）：真实 PTY 流但 A→B 段**无任何换行**——在 Task 3
+    // 的交互式 echo 契约下不可能（命令必以 Enter 结尾）；若未来有自动化**无 echo
+    // 写入**（如脚本直接写标记流），会被误判为合成模型，command/output 静默对调。
     let real_stream = prompt_raw.contains(['\r', '\n']);
 
     // prompt 装饰结束：首个 `$ ` 或 `# `（bash/zsh 集成 PS1 的结尾）。
@@ -418,4 +441,33 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rfc3339;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// rfc3339 已知向量（审查项 #3）：epoch 0 + 跨年代/跨年份日期，钉死 Hinnant
+    /// civil-from-days 实现（此前集成测试只断言 `.is_some()`）。
+    #[test]
+    fn rfc3339_known_vectors() {
+        // epoch 0 → 1970-01-01T00:00:00Z。
+        assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        // 946684800 → 2000-01-01T00:00:00Z（千禧年边界）。
+        assert_eq!(
+            rfc3339(UNIX_EPOCH + Duration::from_secs(946_684_800)),
+            "2000-01-01T00:00:00Z"
+        );
+        // 1000000000 → 2001-09-09T01:46:40Z。
+        assert_eq!(
+            rfc3339(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+            "2001-09-09T01:46:40Z"
+        );
+        // 1700000000 → 2023-11-14T22:13:20Z。
+        assert_eq!(
+            rfc3339(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20Z"
+        );
+    }
 }

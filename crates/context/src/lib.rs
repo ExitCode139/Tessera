@@ -28,9 +28,9 @@ pub struct CommandBlock {
     pub exit_code: Option<i32>,
     /// 命令输出。
     pub output: String,
-    /// 执行时长（毫秒）。
+    /// 执行时长（毫秒，B→D：命令开始至退出，R11——不含用户键入延迟；退化块为 None）。
     pub duration_ms: Option<u64>,
-    /// 时间戳（RFC 3339）。
+    /// 时间戳（RFC 3339，UTC；命令开始 B 时刻，R11）。
     pub timestamp: Option<String>,
     /// 是否结构化。`false` 表示退化块（全屏 TUI / ssh / 未注入 integration），
     /// agent 取用时得到明确的退化标记，而不是被误导性的结构（§4.5(5)）。

@@ -218,30 +218,105 @@ fn rapid_consecutive_commands_not_glued() {
 // ---------------------------------------------------------------------------
 
 /// 注入时钟：duration_ms 与 timestamp 由时钟决定（确定性）。
+/// R11 锚点：按 **B（命令开始）边界**分块——首段（A→B）在 t=0 喂入
+/// （started=B=t0），尾段（C→D）在 t=1.5s 喂入 → duration = D − B = 1500ms。
 #[test]
 fn injected_clock_drives_duration_and_timestamp() {
     let (clock, ns) = controlled_clock();
     let mut asm = BlockAssembler::with_clock(clock);
-
-    // t=0 开始一个块。
-    let stream = real_block("/tmp", "sleep 1", "done\n", 0);
-    // 分两半喂，中间推进时钟 1500ms。
-    let half = stream.len() / 2;
     let mut p = Osc133Parser::new();
-    let _ = asm.feed_all(&mut p, &stream[..half]);
+
+    // t=0：A + prompt + 命令 echo + B（命令开始）→ started = B = t0。
+    let head = {
+        let mut v = mark(b'A');
+        v.extend(prompt("/tmp"));
+        v.extend_from_slice(b"sleep 1\r\n");
+        v.extend_from_slice(&mark(b'B'));
+        v
+    };
+    let _ = asm.feed_all(&mut p, &head);
+
     ns.store(1_500_000_000, Ordering::SeqCst); // +1.5s
-    let blocks = asm.feed_all(&mut p, &stream[half..]);
+
+    // t=1.5s：输出 + C + D → 块完成，duration = D − B = 1500ms。
+    let tail = {
+        let mut v = b"done\n".to_vec();
+        v.extend_from_slice(&mark(b'C'));
+        v.extend_from_slice(&mark_d(0));
+        v
+    };
+    let blocks = asm.feed_all(&mut p, &tail);
 
     assert_eq!(blocks.len(), 1);
     assert_eq!(
         blocks[0].duration_ms,
         Some(1500),
-        "duration from injected clock"
+        "duration = D − B（注入时钟）"
     );
-    assert!(
-        blocks[0].timestamp.is_some(),
-        "timestamp populated from injected clock"
+    // timestamp = 命令开始 B 时刻（t=0 = epoch 0）。
+    assert_eq!(
+        blocks[0].timestamp.as_deref(),
+        Some("1970-01-01T00:00:00Z"),
+        "timestamp = B（命令开始）时刻"
     );
+}
+
+/// R11：duration 锚点 = B（命令开始）→ D（退出），**排除 A→B 的用户键入延迟**。
+/// A@t=0、B@t=1s（键入 1s）、C/D@t=1.8s → duration = D − B = 800ms
+/// （若仍 A 锚点会得到 1800ms）。
+#[test]
+fn duration_anchored_at_b_excludes_typing_latency() {
+    let (clock, ns) = controlled_clock();
+    let mut asm = BlockAssembler::with_clock(clock);
+    let mut p = Osc133Parser::new();
+
+    // t=0：A（prompt 开始）——用户开始键入，键入延迟自此。
+    let a_part = {
+        let mut v = mark(b'A');
+        v.extend(prompt("/tmp"));
+        v
+    };
+    let _ = asm.feed_all(&mut p, &a_part);
+
+    // t=1s：键入完成 → 命令 echo + B（命令开始）→ started = B = 1s。
+    ns.store(1_000_000_000, Ordering::SeqCst);
+    let b_part = {
+        let mut v = b"sleep 1\r\n".to_vec();
+        v.extend_from_slice(&mark(b'B'));
+        v
+    };
+    let _ = asm.feed_all(&mut p, &b_part);
+
+    // t=1.8s：执行完成 → C + D → duration = D − B = 800ms。
+    ns.store(1_800_000_000, Ordering::SeqCst);
+    let cd_part = {
+        let mut v = b"done\n".to_vec();
+        v.extend_from_slice(&mark(b'C'));
+        v.extend_from_slice(&mark_d(0));
+        v
+    };
+    let blocks = asm.feed_all(&mut p, &cd_part);
+
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].duration_ms,
+        Some(800),
+        "duration = D.timestamp − B.timestamp = 800ms；A→B 键入延迟（1000ms）须排除（A 锚点会给 1800ms）"
+    );
+}
+
+/// R11：退化/未结构化块**不宣称执行时长**（duration_ms=None）——无 B 标记，
+/// "执行时长"对其无意义。时钟置 0 以区分 None 与 Some(0)（防回退到 elapsed）。
+#[test]
+fn degraded_block_has_no_duration() {
+    let (clock, _ns) = controlled_clock(); // t=0：若回退 elapsed 会得 Some(0)
+    let mut asm = BlockAssembler::with_clock(clock);
+    let mut p = Osc133Parser::new();
+
+    let blocks = asm.feed_all(&mut p, b"vim file\x1b[2J\x1b[H");
+    assert_eq!(blocks.len(), 1);
+    assert!(!blocks[0].structured);
+    assert_eq!(blocks[0].duration_ms, None, "退化块不宣称执行时长（R11）");
 }
 
 /// 退化切片（≥2s 无标记 → 新块）：流式 push，间隔 ≥2s 把未标记累积切成
@@ -257,7 +332,7 @@ fn degraded_slice_on_time_gap() {
         pane: pane.clone(),
         bytes: b"vim ".to_vec(),
     });
-    assert!(b1.is_none(), "still accumulating, no block yet");
+    assert!(b1.is_empty(), "still accumulating, no block yet");
 
     // 推进到 t=3s（≥2s 无标记）→ 再喂触发切片。
     ns.store(3_000_000_000, Ordering::SeqCst);
@@ -265,16 +340,16 @@ fn degraded_slice_on_time_gap() {
         pane: pane.clone(),
         bytes: b"file".to_vec(),
     });
-    let b2 = b2.expect("gap >= 2s must flush degraded block");
-    assert!(!b2.structured);
-    assert_eq!(b2.pane, "pane-1");
+    assert_eq!(b2.len(), 1, "gap >= 2s must flush degraded block");
+    assert!(!b2[0].structured);
+    assert_eq!(b2[0].pane, "pane-1");
 
     // t=3s 再喂（间隔 0 < 2s）→ 继续累积，不发出。
     let b3 = asm.push(SessionEvent::Output {
         pane,
         bytes: b" more".to_vec(),
     });
-    assert!(b3.is_none(), "gap < 2s must not flush");
+    assert!(b3.is_empty(), "gap < 2s must not flush");
 }
 
 /// 未标记累积遇到首个标记（A）→ 先前文本切成退化块，新块结构化。
@@ -303,11 +378,34 @@ fn unmarked_text_before_marker_becomes_degraded_block() {
 fn pane_assigned_from_event() {
     let mut asm = BlockAssembler::new();
     let stream = real_block("/tmp", "ls", "x\n", 0);
-    let block = asm
-        .push(SessionEvent::Output {
-            pane: "pane-42".to_string(),
-            bytes: stream,
-        })
-        .expect("one completed block");
-    assert_eq!(block.pane, "pane-42");
+    let blocks = asm.push(SessionEvent::Output {
+        pane: "pane-42".to_string(),
+        bytes: stream,
+    });
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].pane, "pane-42");
+}
+
+/// R10（lossless）：单个 `Output` 事件完成**多块**（快速连续命令落在同一 read）
+/// → push 返回**全部**块，不丢失（旧签名 `Option` 只返回最后一个，丢弃前面的块）。
+#[test]
+fn push_returns_all_completed_blocks() {
+    let mut asm = BlockAssembler::new();
+    // 一个事件内含两个完整命令块（echo a → echo b）。
+    let mut stream = real_block("/tmp", "echo a", "a\n", 0);
+    stream.extend_from_slice(&real_block("/tmp", "echo b", "b\n", 1));
+
+    let blocks = asm.push(SessionEvent::Output {
+        pane: "pane-1".to_string(),
+        bytes: stream,
+    });
+    assert_eq!(
+        blocks.len(),
+        2,
+        "push 必须返回全部完成块（lossless，R10）——旧 Option 签名会丢失第一块"
+    );
+    assert_eq!(blocks[0].command, "echo a");
+    assert_eq!(blocks[0].exit_code, Some(0));
+    assert_eq!(blocks[1].command, "echo b");
+    assert_eq!(blocks[1].exit_code, Some(1));
 }

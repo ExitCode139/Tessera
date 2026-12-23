@@ -67,3 +67,14 @@ heredoc、快速连续命令（3 块）、管道、引号、zsh `~` 缩写 cwd�
 
 断言 ENTRY accuracy ≥ 90%（设计文档 Phase 0 退出标准）。当前：**100% / 100%**
 （24 条目 / 28 块）。Task 10 的 harness 直接消费本目录 JSON 复算该指标。
+
+## 批次喂入（feed_all）vs 流式 push：退化切片差异
+
+**批次喂入不应用 ≥2s 时间切片。** `BlockAssembler::check_time_gap`（≥`DEGRADED_GAP_SECS`
+秒无标记 → 切新退化块）**只在 `push` 路径运行**；`feed_all` 把无标记文本**整段**累积为
+一个退化块（每次调用至多 flush 一次），不做时间切片。本语料的准确率测试用 `feed_all`，
+故对退化条目只断言"产出 `structured=false` 块"，不涉切片时机。
+
+**Task 10 的 scrollback 回放应走流式 `push` 路径**（逐 `SessionEvent::Output` 喂入），
+以获得切片忠实的语义（长时间无标记的 TUI 输出会按 ≥2s 间隔切成多个退化块，而非糊成
+一块）。`push` 为 lossless（返回本次事件完成的全部块），适合逐事件回放。
