@@ -1,0 +1,10 @@
+[package]
+name = "tess"
+description = "Tessera CLI / TUI 控制面板：审批、审计、会话总览（设计文档 §3.1）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

@@ -1,0 +1,10 @@
+[package]
+name = "protocol"
+description = "协议层：MCP server、ACP client、Mediated Host Bridge、审计日志（设计文档 §4.4）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Phase 0 将引入 session 依赖与 MCP SDK（rmcp），见 docs/plans/。

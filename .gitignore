@@ -1,0 +1,10 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# 本地覆盖与编辑器
+*.local.toml
+.idea/
+.vscode/
+*.swp
+.DS_Store

@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/tessd", "crates/tess", "crates/session", "crates/context", "crates/protocol"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"

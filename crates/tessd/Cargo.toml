@@ -1,0 +1,10 @@
+[package]
+name = "tessd"
+description = "Tessera 常驻守护进程：agent 编排与上下文服务（设计文档 §3.1）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Phase 0 将按 docs/plans/ 实施计划引入实际依赖（portable-pty、rmcp 等）。

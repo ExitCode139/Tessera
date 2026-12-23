@@ -1,0 +1,10 @@
+[package]
+name = "context"
+description = "Context Engine：scrollback 结构化、代码库索引、三层压缩/恢复（设计文档 §4.5）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Phase 0 将引入 session 依赖（命令块事件消费），见 docs/plans/。

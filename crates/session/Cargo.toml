@@ -1,0 +1,10 @@
+[package]
+name = "session"
+description = "会话/多路复用层：SessionBackend 契约与 Tmux/Zellij/Pty 后端（设计文档 §4.3）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

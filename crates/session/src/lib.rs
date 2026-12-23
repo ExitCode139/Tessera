@@ -1,0 +1,42 @@
+//! 会话/多路复用层：`SessionBackend` 统一契约（设计文档 §4.3）。
+//!
+//! 三个实现：
+//! - `TmuxBackend`：持久化/无头会话（control mode、pipe-pane、wait-for）
+//! - `ZellijBackend`：交互式编排（pipe IPC、WASM 插件生态），Phase 1 只读接入
+//! - `PtyBackend`：无多路复用器环境的最小默认后端；Windows 优先路径（ConPTY）
+//!
+//! 风险 4 缓解（设计文档 §10）：契约收敛到最小集（pane 生命周期、命令块事件、
+//! 输入注入、布局查询），非共性能力放扩展接口。
+//!
+//! 骨架阶段：仅定义契约与事件类型，实现见 docs/plans/ 的 Phase 0 任务。
+
+/// 会话/窗格的唯一标识，由后端分配。
+pub type PaneId = String;
+
+/// 会话事件总线上的事件（设计文档 §3.3 数据流）。
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    /// 命令块边界。`structured = true` 来自 OSC 133 标记；
+    /// `false` 为"时间戳 + 原始输出切片"的退化块（设计文档 §4.5(5)）。
+    CommandBlock {
+        pane: PaneId,
+        command: String,
+        exit_code: Option<i32>,
+        structured: bool,
+    },
+    /// 原始输出块（未结构化字节，由 Context Engine 消费）。
+    Output { pane: PaneId, bytes: Vec<u8> },
+}
+
+/// 会话后端最小契约。
+pub trait SessionBackend {
+    /// 列出当前可见的 pane。
+    fn list_panes(&self) -> Vec<PaneId>;
+
+    /// 以用户键入语义注入文本。
+    ///
+    /// 不变量（设计文档 §3.3）：一切进入终端的输入必须经过审批 bridge
+    /// 并写入审计日志——该强制在 protocol 层的 Mediated Host Bridge 实施，
+    /// agent 永不直接持有 PTY 句柄。
+    fn send_input(&self, pane: &PaneId, text: &str) -> Result<(), String>;
+}
