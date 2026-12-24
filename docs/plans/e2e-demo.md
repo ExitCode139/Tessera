@@ -158,7 +158,7 @@ ID  AGENT  PANE    COMMAND
 | `cargo clippy --workspace --all-targets -- -D warnings`（native） | 通过（exit 0，零警告） |
 | `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings` | 通过（exit 0） |
 | `cargo test --workspace` | **124 通过 / 0 失败 / 1 ignored**（基线 123 + 新增回归测试 1） |
-| WSL（Ubuntu）`cargo test -p session` | 6 通过 / 0 失败（`cfg(windows)` 修复对 unix 不可见，unix 腿无回归） |
+| WSL（Ubuntu）`cargo test -p session` | 27 通过 / 0 失败（`cfg(windows)` 修复对 unix 不可见，unix 腿无回归） |
 
 MSRV 1.88 / edition 2024 不变；零新依赖。
 

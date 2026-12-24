@@ -361,7 +361,7 @@ try {
     Write-Host "  artifacts:     $AuditLog"
     Write-Host "                 $AuditRoLog"
     Write-Host "                 $AgentOutFile"
-    if ($script:Failed.Count -eq 0) {
+    if ($rc -eq 0) {
         Write-Host '  RESULT: PASS - Phase 0 closed loop demonstrated end-to-end (silent-exec = 0)' -ForegroundColor Green
     } else {
         Write-Host '  RESULT: FAIL' -ForegroundColor Red
