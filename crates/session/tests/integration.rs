@@ -285,6 +285,55 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// 剥离终端控制序列（CSI / OSC / 单个 ESC 跟随字符）与控制字符，仅留可见文本。
+///
+/// zsh 的 zle 在 A↔B 区间重绘 prompt 时会前缀控制序列：SGR 复位
+/// （`ESC[0m`/`ESC[27m`/`ESC[24m`）、清屏（`ESC[J`）、bracketed paste
+/// （`ESC[?2004h/l`），外加键入回显与 `\b`（Ubuntu zsh 5.8/5.9 实证——
+/// run #20/#21 ubuntu 红 + WSL 复现一致；macOS zsh 无前缀，故彼处绿）。
+/// 直接对原始字节 `starts_with('~')` 必被前导 ESC 破坏——跨环境健壮断言
+/// 须先剥离控制序列，再检查可见文本以展开 cwd（`~` 或 `/`）起始。
+#[cfg(unix)]
+fn strip_terminal_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI：ESC [ 参数字节… final（@–~）
+                Some('[') => {
+                    for final_byte in chars.by_ref() {
+                        if ('@'..='~').contains(&final_byte) {
+                            break;
+                        }
+                    }
+                }
+                // OSC：ESC ] 载荷… BEL（\x07）或 ST（ESC \）终止
+                Some(']') => {
+                    while let Some(o) = chars.next() {
+                        if o == '\x07' {
+                            break;
+                        }
+                        if o == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // 其他 ESC + 单字符（如 ESC ) 0）：消费该字符
+                Some(_) => {}
+                None => {}
+            },
+            // 其余控制字符（BEL/BS/CR/LF 等）与 DEL：剥离
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// brief Step 1：spawn /bin/bash → 注入 integration → 发送 `pwd` 与
 /// `false`（退出码 1），断言 bus 字节流按序含 `]133;A`、`]133;B`、
 /// `]133;C`、`]133;D;1`。
@@ -475,10 +524,13 @@ async fn zsh_block_markers_reach_the_bus() {
         );
     };
     let prompt = String::from_utf8_lossy(&received[a_end..b_start]);
-    let trimmed = prompt.trim();
+    // 剥离 zle 重绘控制序列（见 strip_terminal_controls 文档）后检查可见文本：
+    // prompt 须以展开 cwd（`~` 或 `/`）起始——Finding 1 修复的语义证明。
+    let visible = strip_terminal_controls(&prompt);
+    let trimmed = visible.trim();
     assert!(
         trimmed.starts_with('~') || trimmed.starts_with('/'),
-        "zsh prompt between A and B must show expanded cwd (%~), got: {trimmed:?}"
+        "zsh prompt between A and B must show expanded cwd (%~), got visible: {trimmed:?} (raw: {prompt:?})"
     );
     assert!(
         !prompt.contains("\\w"),
