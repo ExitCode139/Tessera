@@ -1,8 +1,9 @@
 //! `session::tmux::TmuxBackend` 集成测试（Task 4，brief Step 1/4 + Review Focus 5）。
 //!
 //! 整个文件 `#![cfg(unix)]` 门控：tmux 仅 unix（Windows 上编译为空，PtyBackend
-//! 仍是 Windows 路径）。需要 `tmux` 可执行文件（WSL/CI ubuntu 验证；GitHub
-//! ubuntu runner 若缺失由 controller 加 apt-get 安装步）。
+//! 仍是 Windows 路径）。需要 `tmux` 可执行文件：CI ubuntu 腿由
+//! `apt-get install -y zsh tmux` 保证（25c6b46）；macOS runner 不预装 →
+//! [`tmux_available`] skip 守卫干净跳过（M1 fast-follow，task-4-review）。
 //!
 //! **会话所有权（计划钉扎）**：每个测试创建自己的 `tess-test-*` 会话，结束
 //! `kill-session` 清理；server-kill 测试用 `tmux kill-server`（会波及同服务器
@@ -26,6 +27,15 @@ static TMUX_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 
 async fn lock_tmux() -> tokio::sync::MutexGuard<'static, ()> {
     TMUX_LOCK.lock().await
+}
+
+/// M1 fast-follow skip 守卫：tmux 二进制缺失时干净跳过（zsh e2e 同型，
+/// integration.rs 的 `/bin/zsh` 存在性检查）。GitHub macOS runner 不预装
+/// tmux（ubuntu 腿由 CI `apt-get install -y zsh tmux` 保证）；[`tmux_ok`]
+/// 的 `.expect` 在二进制缺失时 panic——无此守卫 macOS 腿会红（continue-on-
+/// error 非阻塞但毁信号完整性）。
+fn tmux_available() -> bool {
+    Command::new("tmux").arg("-V").output().is_ok()
 }
 
 /// 运行 tmux 命令并断言成功（测试夹具；失败即测试失败）。
@@ -60,6 +70,10 @@ fn kill_test_session(name: &str) {
 /// pane id，`%` 前缀——D3 映射）。
 #[tokio::test]
 async fn attach_lists_panes() {
+    if !tmux_available() {
+        eprintln!("skipping tmux e2e: tmux binary not present");
+        return;
+    }
     let _lock = lock_tmux().await;
     let session = "tess-test-list";
     create_test_session(session);
@@ -89,6 +103,10 @@ async fn attach_lists_panes() {
 /// 证明解码）。
 #[tokio::test]
 async fn send_input_echoes_output() {
+    if !tmux_available() {
+        eprintln!("skipping tmux e2e: tmux binary not present");
+        return;
+    }
     let _lock = lock_tmux().await;
     let session = "tess-test-echo";
     create_test_session(session);
@@ -154,6 +172,10 @@ async fn send_input_echoes_output() {
 /// 正确的 `Output{pane}`（单个 control 连接捕获所有 pane，含非活跃 pane）。
 #[tokio::test]
 async fn multi_pane_output_routes_per_pane() {
+    if !tmux_available() {
+        eprintln!("skipping tmux e2e: tmux binary not present");
+        return;
+    }
     let _lock = lock_tmux().await;
     let session = "tess-test-multi";
     create_test_session(session);
@@ -219,6 +241,10 @@ async fn multi_pane_output_routes_per_pane() {
 /// 列表；对死 pane `send_input` 返回 Err（不 panic）。
 #[tokio::test]
 async fn pane_death_publishes_destroyed() {
+    if !tmux_available() {
+        eprintln!("skipping tmux e2e: tmux binary not present");
+        return;
+    }
     let _lock = lock_tmux().await;
     let session = "tess-test-death";
     create_test_session(session);
@@ -270,6 +296,10 @@ async fn pane_death_publishes_destroyed() {
 /// **进程存活**（不 panic、不退出）；后续 list_panes 为空、send_input 报错。
 #[tokio::test]
 async fn server_kill_keeps_process_alive() {
+    if !tmux_available() {
+        eprintln!("skipping tmux e2e: tmux binary not present");
+        return;
+    }
     let _lock = lock_tmux().await;
     let session = "tess-test-serverkill";
     create_test_session(session);
@@ -316,6 +346,10 @@ async fn server_kill_keeps_process_alive() {
 /// 未知 pane 的输入注入走错误路径（不 panic），错误信息含 pane id。
 #[tokio::test]
 async fn send_input_unknown_pane_errors() {
+    if !tmux_available() {
+        eprintln!("skipping tmux e2e: tmux binary not present");
+        return;
+    }
     let _lock = lock_tmux().await;
     let session = "tess-test-unknown";
     create_test_session(session);
