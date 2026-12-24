@@ -60,18 +60,26 @@ jobs:
         shell: bash
         continue-on-error: true
         run: |
+          # Bounded, failure-relevant output only: a PASSING gate emits nothing
+          # (download/checking noise suppressed) so it no longer eats the per-check-run
+          # annotation quota and crowds out the real test failure (runs #20/#23/#24/#25:
+          # only download lines + exit-101 were visible, the panic was suppressed).
+          # Test log = panic region (sed, proven run #15) + compile errors/FAILED markers
+          # (sed alone misses non-panic failures); published FIRST = primary signal gets
+          # quota priority.
           publish() {
             local file=$1 mode=$2
             [ -f "$file" ] || return 0
             if [ "$mode" = panic ]; then
-              sed -n '/panicked at/,/^$/p' "$file" | head -c 40000
+              { sed -n '/panicked at/,/^$/p' "$file" | head -c 30000
+                grep -E '^error|error\[|error:|FAILED' "$file" | head -c 6000; }
             else
-              head -c 60000 "$file"
+              grep -E 'error|warning|error\[|warning\[|Diff in' "$file" | head -c 16000
             fi | sed 's/%/%25/g' | while IFS= read -r line; do
               line=${line//$'\r'/%0D}
               [ -n "$line" ] && echo "::error::$line"
             done
           }
+          publish test-output.log panic
           publish fmt-output.log gate
           publish clippy-output.log gate
-          publish test-output.log panic
