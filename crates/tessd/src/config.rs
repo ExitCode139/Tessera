@@ -13,6 +13,15 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "tessd", version, about)]
 pub struct Cli {
+    /// IPC 端点覆盖（Unix socket / Windows 命名管道路径）。
+    ///
+    /// hermetic 测试与多实例场景；默认 = 平台默认路径（与 `tess --socket`
+    /// 镜像同一约定——T8 §7.1 同步义务）。
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    /// 审计日志覆盖（JSONL 路径）。默认 = 平台默认路径。
+    #[arg(long, value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
     /// 子命令。
     #[command(subcommand)]
     pub command: Command,
@@ -21,7 +30,7 @@ pub struct Cli {
 /// tessd 子命令。
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 启动常驻守护进程（Phase 0 占位：尚无 IPC 监听）。
+    /// 启动常驻守护进程（真实托管：IPC 监听 + PtyBackend 会话，T9 Step 0）。
     Daemon {
         /// 允许注册输入注入工具（§9.5 最小权限，默认关闭）。
         #[arg(long)]
@@ -62,8 +71,17 @@ impl Config {
     }
 
     /// 从已解析的 CLI 构建配置。可测试入口（见 `tests/config.rs`）。
+    ///
+    /// `--socket` / `--audit-log` 覆盖优先于平台默认路径（T9 Step 0：
+    /// hermetic 测试唯一端点/审计文件；镜像 tess `--socket` 约定）。
     pub fn from_cli(cli: &Cli) -> Self {
         let mut config = Self::default_paths();
+        if let Some(socket) = &cli.socket {
+            config.socket_path = socket.clone();
+        }
+        if let Some(audit_log) = &cli.audit_log {
+            config.audit_log_path = audit_log.clone();
+        }
         match &cli.command {
             Command::Daemon { allow_injection } => {
                 config.allow_injection = *allow_injection;

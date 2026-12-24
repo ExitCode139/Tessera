@@ -12,11 +12,24 @@ clap = { version = "4", features = ["derive"] }
 # MCP 代理子命令（Task 7）：`tessd mcp` 经 protocol::ipc 连接守护进程。
 protocol = { path = "../protocol" }
 session = { path = "../session" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+# `signal`：T9 Step 0 守护进程优雅终止（ctrl-c / SIGTERM，见 `daemon`）。
+# `net`：Windows 命名管道 bind 失败分类探针（ClientOptions，见 `daemon`）。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }
+# UI 层测试（R7 红线：启动真实二进制）——workspace 既有版本（tess 同用），
+# 许可 MIT/Apache-2.0（T8 添加时已核验）；Cargo.lock 无新增包。
+assert_cmd = "2"
+predicates = "3"
+# MCP 握手 JSON-RPC 断言 + 审计 JSONL 解析（T9 Step 0 测试；T7 报告 §8#7
+# "无消费者不预声明"——现有消费者，按约添加）。
+serde_json = "1"
 session = { path = "../session" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+# `default_socket_path` 同步核验（T8 §7.1）：仅测试目标，无运行时耦合
+# （依赖方向 tessd ← tess 不构成环：tess 只依赖 protocol）。
+tess = { path = "../tess" }
+# `time`：就绪探测超时/轮询；`process`：测试内 tokio 进程管理（备用）。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }

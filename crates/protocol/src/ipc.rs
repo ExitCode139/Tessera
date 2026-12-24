@@ -365,17 +365,22 @@ impl IpcServer {
         #[cfg(unix)]
         {
             let IpcServer { listener } = self;
-            // accept 失败 → 终止 accept 循环（fail-fast）。Phase 0 无观测
-            // 通道（tracing 属 tessd 层）；生产接线（T8/T9）应予以暴露。
+            // accept 失败 → tracing::error! 暴露（§8.1 item 5：不得静默——
+            // T7 占位注释"Phase 0 无观测通道"由 T9 接线解除；tracing 为
+            // facade：本层 emit，tessd main.rs 订阅者渲染至 stderr）。
             tokio::spawn(async move {
-                let _ = accept_loop(listener, tx).await;
+                if let Err(e) = accept_loop(listener, tx).await {
+                    tracing::error!(error = %e, "ipc accept loop terminated");
+                }
             });
         }
         #[cfg(windows)]
         {
             let IpcServer { pipe, pipe_path } = self;
             tokio::spawn(async move {
-                let _ = accept_loop(pipe, pipe_path, tx).await;
+                if let Err(e) = accept_loop(pipe, pipe_path, tx).await {
+                    tracing::error!(error = %e, "ipc accept loop terminated");
+                }
             });
         }
 

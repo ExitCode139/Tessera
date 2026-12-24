@@ -16,6 +16,10 @@ session = { path = "../session" }
 # IPC 行协议 server/client（Task 7）：unix socket / Windows 命名管道，
 # 无网络监听（§9.3）。
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync"] }
+# accept 循环失败暴露（T9 Step 0，§8.1 item 5：不得静默）——tracing 为
+# facade：本层 emit 事件，tessd main.rs 订阅者渲染至 stderr。tracing 已在
+# 依赖图中（rmcp 间接依赖 + tessd 直接依赖），Cargo.lock 无新增包版本。
+tracing = "0.1"
 # MCP SDK（Task 7）：精确钉版（R13：3.x MINOR 可含破坏性变更）。最小
 # features：server + stdio 传输（transport-io）；不引入 auth/reqwest/
 # transport-streamable-http-*/skills-fs 等重依赖。

@@ -85,3 +85,51 @@ fn mcp_subcommand_parses_and_keeps_default_config() {
     let config = Config::from_cli(&cli);
     assert!(!config.allow_injection);
 }
+
+// ---------------------------------------------------------------------------
+// T9 Step 0：端点 / 审计覆盖（hermetic 测试必需——唯一 socket/管道路径 +
+// 临时审计文件；镜像 tess 的 `--socket` 顶层 flag 设计）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn socket_override_applies_to_config() {
+    let cli = Cli::try_parse_from(["tessd", "--socket", "/tmp/t9-custom.sock", "daemon"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.socket_path, PathBuf::from("/tmp/t9-custom.sock"));
+    // 审计路径不受影响（默认）。
+    assert_eq!(
+        config.audit_log_path,
+        Config::default_paths().audit_log_path
+    );
+}
+
+#[test]
+fn audit_log_override_applies_to_config() {
+    let cli =
+        Cli::try_parse_from(["tessd", "--audit-log", "/tmp/t9-audit.jsonl", "daemon"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.audit_log_path, PathBuf::from("/tmp/t9-audit.jsonl"));
+    // socket 路径不受影响（默认）。
+    assert_eq!(config.socket_path, Config::default_paths().socket_path);
+}
+
+#[test]
+fn overrides_apply_to_mcp_subcommand_too() {
+    // `tessd mcp` 经同一覆盖连接测试 daemon 端点（UI 层测试必需）。
+    let cli = Cli::try_parse_from(["tessd", "--socket", "/tmp/t9-x.sock", "mcp"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.socket_path, PathBuf::from("/tmp/t9-x.sock"));
+    assert!(!config.allow_injection);
+}
+
+#[test]
+fn defaults_unchanged_without_overrides() {
+    let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.socket_path, Config::default_paths().socket_path);
+    assert_eq!(
+        config.audit_log_path,
+        Config::default_paths().audit_log_path
+    );
+    assert!(!config.allow_injection);
+}
