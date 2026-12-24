@@ -20,6 +20,16 @@ use session::integration::{
     integration_script_path, zsh_script,
 };
 
+/// 写同一用户缓存脚本的测试互斥锁（进程级）。
+///
+/// [`integration_script_path`] 对同一 shell 返回固定共享路径
+/// （`$XDG_CACHE_HOME/tessera/integration.<ext>`）：并行测试同时写/读同一
+/// 文件会竞态（实测 12 次循环 1 次 `inject_into_zsh_writes_zsh_script` 失败，
+/// CI ubuntu 并行下亦触发）。锁覆盖"写盘+读回断言"全程。bash/zsh e2e 测试
+/// 各自独立 tmux/PTY 会话，不在此锁范围。
+static INTEGRATION_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// 记录 `send_input` 调用的 mock 后端：验证注入只经 `send_input` 这一
 /// 唯一合法输入路径，且引导命令内容正确。
 struct MockBackend {
@@ -197,6 +207,7 @@ fn detect_shell_classifies_bash_and_zsh() {
 async fn inject_into_writes_script_and_sends_bootstrap() {
     let (backend, inputs) = mock_backend(Ok(()));
     let pane = "pane-1".to_string();
+    let _guard = INTEGRATION_LOCK.lock().await;
 
     inject_into(&backend, &pane, Shell::Bash).await.unwrap();
 
@@ -230,6 +241,7 @@ async fn inject_into_writes_script_and_sends_bootstrap() {
 async fn inject_into_zsh_writes_zsh_script() {
     let (backend, _inputs) = mock_backend(Ok(()));
     let pane = "pane-1".to_string();
+    let _guard = INTEGRATION_LOCK.lock().await;
 
     inject_into(&backend, &pane, Shell::Zsh).await.unwrap();
 
@@ -246,6 +258,7 @@ async fn inject_into_zsh_writes_zsh_script() {
 async fn inject_into_unknown_shell_is_rejected() {
     let (backend, inputs) = mock_backend(Ok(()));
     let pane = "pane-1".to_string();
+    let _guard = INTEGRATION_LOCK.lock().await;
 
     let err = inject_into(&backend, &pane, Shell::Unknown)
         .await
@@ -259,6 +272,7 @@ async fn inject_into_unknown_shell_is_rejected() {
 async fn inject_into_propagates_send_input_error() {
     let (backend, _inputs) = mock_backend(Err("unknown pane: pane-9".to_string()));
     let pane = "pane-9".to_string();
+    let _guard = INTEGRATION_LOCK.lock().await;
 
     let err = inject_into(&backend, &pane, Shell::Zsh).await.unwrap_err();
     match err {
@@ -372,6 +386,9 @@ async fn bash_block_markers_reach_the_bus() {
         return;
     }
 
+    // 持锁全程：shell source integration.bash 期间并发 truncate 会损坏脚本。
+    let _guard = INTEGRATION_LOCK.lock().await;
+
     const NEEDLES: [&[u8]; 4] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;C", b"\x1b]133;D;1"];
 
     let bus = EventBus::new(64);
@@ -454,6 +471,9 @@ async fn zsh_block_markers_reach_the_bus() {
         eprintln!("skipping zsh e2e: /bin/zsh not present on this system");
         return;
     }
+
+    // 持锁全程：shell source integration.zsh 期间并发 truncate 会损坏脚本。
+    let _guard = INTEGRATION_LOCK.lock().await;
 
     const NEEDLES: [&[u8]; 4] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;C", b"\x1b]133;D;1"];
     // 带 BEL 终止符的完整标记：用于切出 A 与 B 之间的 prompt 文本。
