@@ -93,3 +93,88 @@ async fn pty_echoes_injected_input() {
         String::from_utf8_lossy(&received)
     );
 }
+
+/// Windows 门控回归测试（T9 e2e 演示暴露的缺陷）：注入的命令必须真正在
+/// cmd.exe 中**执行**（产生文件副作用），而非仅被 ConPTY 回显。
+///
+/// 背景：portable-pty 0.9 以 `PSEUDOCONSOLE_INHERIT_CURSOR` 创建 ConPTY，
+/// ConPTY 启动时发 DSR 查询（ESC [ 6 n）并在 host 应答 CPR 之前**暂停处理
+/// 输入**——host 不应答则注入字节被吞（命令永不执行）。`pty.rs` 读线程现
+/// 应答 DSR（写 CPR），本测试钉扎该修复：若回归（不应答），注入命令不执行、
+/// proof 文件缺失 → 测试失败。
+///
+/// 与 unix 回显测试的差异：回显（字节出现在 Output）在 stall 状态下也可能
+/// 发生（ConPTY 回显但不投递），故本测试以**执行副作用**（proof 文件）为判据，
+/// 而非回显。proof 路径用正斜杠绝对路径（cmd 接受；免反斜杠转义；cwd 无关——
+/// portable-pty Windows 后端 cwd 缺省回退 USERPROFILE）。
+#[tokio::test]
+#[cfg(windows)]
+async fn pty_injected_command_executes_on_windows() {
+    use std::time::{Duration, Instant};
+
+    use session::SessionEvent;
+
+    let bus = EventBus::new(16);
+    // 先订阅再 spawn：等待 cmd 启动输出（首个 Output 含启动 DSR），据此判定
+    // 读线程已应答 CPR、ConPTY 恢复输入处理。
+    let mut rx = bus.subscribe();
+    let backend = PtyBackend::spawn("cmd.exe", &[], bus.clone()).unwrap();
+    let pane = backend.list_panes().await.remove(0);
+
+    let proof = std::env::temp_dir().join(format!(
+        "tessera_pty_regression_{}_{}.txt",
+        std::process::id(),
+        rand_nonce()
+    ));
+    if proof.exists() {
+        std::fs::remove_file(&proof).ok();
+    }
+    let proof_fwd = proof.to_string_lossy().replace('\\', "/");
+
+    // 等待 cmd 启动输出（DSR + banner）；读线程在 publish 前已应答 DSR。
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(SessionEvent::Output { .. }) => break,
+                Ok(_) => {}
+                Err(e) => panic!("bus recv failed: {e:?}"),
+            }
+        }
+    })
+    .await;
+    // CPR 经管道送达 ConPTY 的短暂延迟（DSR 在 ConPTY 创建时即发，应答极快）。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    backend
+        .send_input(&pane, &format!("echo TESSERA_PTY_OK > {proof_fwd}\r"))
+        .await
+        .expect("send_input to live pane");
+
+    // 轮询 proof 文件（cmd 异步执行）；5 秒期限。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if proof.exists() {
+            let content = std::fs::read_to_string(&proof).unwrap_or_default();
+            std::fs::remove_file(&proof).ok();
+            assert!(
+                content.contains("TESSERA_PTY_OK"),
+                "proof file content unexpected: {content:?}"
+            );
+            return; // 注入命令已执行——修复生效。
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "injected command did not execute (proof file {proof:?} absent after 5s) — \
+         ConPTY input stall regression? (DSR/CPR handshake in pty.rs reader thread)"
+    );
+}
+
+/// 测试内唯一后缀（防同进程并行测试 / 残留文件冲突）：纳秒时间戳。
+#[cfg(windows)]
+fn rand_nonce() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}

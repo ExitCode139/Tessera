@@ -18,6 +18,29 @@ use crate::{PaneId, SessionBackend, SessionEvent};
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
 
+/// DSR 光标位置查询（CSI 6 n）：ConPTY（`PSEUDOCONSOLE_INHERIT_CURSOR`）启动时
+/// 经输出流发出；host 须以 CPR 应答，否则 ConPTY 暂停处理输入（见读线程注释）。
+#[cfg(windows)]
+const DSR_QUERY: &[u8] = b"\x1b[6n";
+
+/// 应答 ConPTY 的 DSR 查询：向 pane 输入通道写光标位置报告（CPR，行 1 列 1）。
+///
+/// headless 后端不追踪屏幕状态，1;1 为诚实的"未知 → 原点"应答；ConPTY 只需
+/// 合法 CPR 即恢复输入处理（上游 issue 的修复口径 = "host 应答查询"）。写失败
+/// （pane 已移除 / 管道关闭）静默跳过——读循环随即遇 EOF 收敛，不 panic。
+/// 经注册表锁串行化（与 [`SessionBackend::send_input`] 同一 writer，无并发写）。
+#[cfg(windows)]
+fn answer_dsr_query(inner: &Arc<Inner>, pane_id: &PaneId) {
+    let Ok(mut reg) = inner.registry.lock() else {
+        return;
+    };
+    let Some(pane) = reg.panes.iter_mut().find(|p| p.id == *pane_id) else {
+        return;
+    };
+    let _ = pane.writer.write_all(b"\x1b[1;1R");
+    let _ = pane.writer.flush();
+}
+
 /// [`PtyBackend::spawn`] 失败的错误类型。
 ///
 /// 包装底层 portable-pty（anyhow）错误；`Debug` 保留完整错误链，
@@ -127,10 +150,36 @@ impl PtyBackend {
         let shared = Arc::clone(&inner);
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            // Windows/ConPTY：portable-pty 以 PSEUDOCONSOLE_INHERIT_CURSOR 创建
+            // ConPTY，ConPTY 启动时向输出流发 DSR 查询（ESC [ 6 n），并在收到
+            // 光标位置报告（CPR）之前**暂停处理输入**——不应答则一切注入字节被
+            // 吞掉（T9 e2e 演示暴露；上游见 portable-pty 0.9 变更 +
+            // MicrosoftDocs/Console-Docs#146：该 flag 本意非公共消费者使用）。
+            // 应答 = 标准终端行为（真实终端亦应答 DSR）。carry 保留至多
+            // DSR_LEN-1 字节，容忍模式跨 read 分片。
+            #[cfg(windows)]
+            let mut dsr_carry: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF：shell 退出
                     Ok(n) => {
+                        #[cfg(windows)]
+                        {
+                            dsr_carry.extend_from_slice(&buf[..n]);
+                            // 应答每个 DSR 查询；drain 至匹配之后（保留余段继续扫描）。
+                            while let Some(pos) = dsr_carry
+                                .windows(DSR_QUERY.len())
+                                .position(|w| w == DSR_QUERY)
+                            {
+                                answer_dsr_query(&shared, &pane_id);
+                                dsr_carry.drain(..pos + DSR_QUERY.len());
+                            }
+                            // 仅可能构成部分 DSR 前缀的尾部字节需要跨 read 保留。
+                            if dsr_carry.len() >= DSR_QUERY.len() {
+                                let drain_to = dsr_carry.len() - (DSR_QUERY.len() - 1);
+                                dsr_carry.drain(..drain_to);
+                            }
+                        }
                         let _ = bus.publish(SessionEvent::Output {
                             pane: pane_id.clone(),
                             bytes: buf[..n].to_vec(),
