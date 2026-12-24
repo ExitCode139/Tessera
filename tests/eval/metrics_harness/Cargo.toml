@@ -1,0 +1,36 @@
+[package]
+name = "metrics-harness"
+description = "Phase 0 退出标准指标 harness（Task 10）：命令块识别准确率 / MCP 往返 P95 / tessd 内存 / 评测集 v0 自测"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "metrics_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "metrics-harness"
+path = "src/main.rs"
+
+[dependencies]
+# 准确率指标：与 corpus.rs 同一解析器/组装器（Osc133Parser + BlockAssembler）。
+context = { path = "../../../crates/context" }
+# 延迟指标：IpcServer/IpcClient + run_mcp_server_on（镜像 protocol/tests/mcp_tools.rs）。
+protocol = { path = "../../../crates/protocol" }
+# 延迟 harness 的 mock 后端（SessionBackend 契约）。
+session = { path = "../../../crates/session" }
+# 语料 JSON 解析（command_sequences/*.json；serde derive 已锁定——protocol 同用）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 全 MCP 链路：rmcp 测试客户端经 duplex 流驱动真实 run_mcp_server_on。
+# feature 并集与 protocol dev-dependencies 相同（client+server+transport-io）
+# ——Cargo.lock 无新增包（rmcp =3.17.0 已钉版，R13）。
+rmcp = { version = "=3.17.0", default-features = false, features = ["client", "server", "transport-io"] }
+# async 运行时 + 真实 socket（IPC）+ duplex（MCP 传输）。feature 为 workspace
+# 既有子集（tessd/protocol 同型）——无新增包。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+# CLI 子命令分发（与 tessd/tess 同版本同 feature——已锁定）。
+clap = { version = "4", features = ["derive"] }
