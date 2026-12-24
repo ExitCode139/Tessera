@@ -30,9 +30,11 @@ jobs:
       # zsh e2e 运行时验证：ubuntu 腿装 zsh（默认无），否则 zsh 契约只有字符串钉扎、
       # 无运行时证明——bash 3.2 缺口（run #7）正是这类静默跳过掩盖的问题。
       # macOS 腿本有 /bin/zsh，但 runner 排队 15min 取消模式使 macOS 验证不可靠（runs #8/#9）。
-      - name: Install zsh (ubuntu leg)
+      # tmux（T4 TmuxBackend 测试所需）：runner 预装状态未确认，随装确保可用
+      # （已预装则为 no-op）。macOS 腿不装——tmux 测试经 skip 守卫干净跳过（见 task-4 跟进）。
+      - name: Install zsh + tmux (ubuntu leg)
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh tmux
       - name: Format
         shell: bash
         run: |
