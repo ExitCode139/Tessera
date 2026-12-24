@@ -66,13 +66,16 @@ impl SessionBackend for MockBackend {
 // 临时资源（唯一命名 + Drop 清理）
 // ---------------------------------------------------------------------------
 
-/// 测试结束清理的临时文件（审计日志、unix socket 文件）。
+/// 测试结束清理的临时文件（审计日志、unix socket 文件 + 专属目录）。
 struct TempFiles(Vec<PathBuf>);
 
 impl Drop for TempFiles {
     fn drop(&mut self) {
         for path in &self.0 {
+            // 文件与目录各试一次（remove_file 对目录失败、remove_dir 对
+            // 文件失败——均忽略）：socket 文件 + 专属目录一次清完。
             let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir(path);
         }
     }
 }
@@ -88,11 +91,16 @@ fn unique_nonce() -> String {
     format!("{}-{}-{}", std::process::id(), nanos, n)
 }
 
-/// 测试 IPC 端点：unix socket 文件 / Windows 命名管道（唯一名）。
+/// 测试 IPC 端点：unix = temp_dir 下**专属子目录**（bind_unix 会对 socket
+/// 父目录做 0700 加固；直接放共享 /tmp 在非属主用户（CI runner）下 EPERM
+/// ——与 daemon_wiring/daemon_ui 同约定）+ 唯一 socket 文件；Windows = 命名
+/// 管道（唯一名）。
 fn test_socket_path(nonce: &str) -> PathBuf {
     #[cfg(unix)]
     {
-        std::env::temp_dir().join(format!("tessera-t8-{nonce}.sock"))
+        std::env::temp_dir()
+            .join(format!("tessera-t8-{nonce}"))
+            .join("tessd.sock")
     }
     #[cfg(windows)]
     {
@@ -163,6 +171,10 @@ async fn setup() -> Harness {
     let mut temp = vec![audit_path.clone()];
     if cfg!(unix) {
         temp.push(socket_path.clone());
+        // 专属 socket 子目录（bind_unix 0700 加固）一并清理（daemon_ui 同模式）。
+        if let Some(dir) = socket_path.parent() {
+            temp.push(dir.to_path_buf());
+        }
     }
     Harness {
         ipc,
