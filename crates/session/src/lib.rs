@@ -1,7 +1,7 @@
 //! 会话/多路复用层：`SessionBackend` 统一契约（设计文档 §4.3）。
 //!
 //! 三个实现：
-//! - `TmuxBackend`：持久化/无头会话（control mode、pipe-pane、wait-for）
+//! - `TmuxBackend`：持久化/无头会话（control mode，Task 4 已实现）
 //! - `ZellijBackend`：交互式编排（pipe IPC、WASM 插件生态），Phase 1 只读接入
 //! - `PtyBackend`：无多路复用器环境的最小默认后端；Windows 优先路径（ConPTY）
 //!
@@ -9,11 +9,14 @@
 //! 输入注入、布局查询），非共性能力放扩展接口。
 //!
 //! Phase 0 进展：`PtyBackend` 已实现（Task 2）；shell integration 注入
-//! 组件已实现（Task 3）；Tmux/Zellij 见后续任务。
+//! 组件已实现（Task 3）；`TmuxBackend` 已实现（Task 4，control mode）；
+//! Zellij 见后续任务。
 
 pub mod bus;
 pub mod integration;
 pub mod pty;
+#[cfg(unix)]
+pub mod tmux;
 
 use std::future::Future;
 use std::pin::Pin;
