@@ -10,4 +10,11 @@ publish = false
 [dependencies]
 anyhow = "1"
 portable-pty = "0.9"
+# T7（ZellijBackend 事件流解析）：`zellij events` JSONL 行 → serde_json::Value
+# （initial_state 快照 / pane 事件派发）。**R13：无新增包版本**——serde_json 1
+# 为 workspace lock 既有版本（1.0.157，protocol/context/tessd/tess/acp 同钉
+# `"1"`；crates.io API 2026-12-25 复核：MIT OR Apache-2.0，rust_version 1.71
+# ≤ workspace 1.88，非 yanked，checksum 与 lock 一致）；lock 仅 session 依赖边
+# 一行新增，无版本/checksum 变动。
+serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }

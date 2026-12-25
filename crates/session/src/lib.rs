@@ -9,14 +9,16 @@
 //! 输入注入、布局查询），非共性能力放扩展接口。
 //!
 //! Phase 0 进展：`PtyBackend` 已实现（Task 2）；shell integration 注入
-//! 组件已实现（Task 3）；`TmuxBackend` 已实现（Task 4，control mode）；
-//! Zellij 见后续任务。
+//! 组件已实现（Task 3）；`TmuxBackend` 已实现（Task 4，control mode）。
+//! Phase 1 进展：`ZellijBackend` 已实现（Task 7，**只读观测**——`zellij events`
+//! JSONL 事件流 + `list_panes`；`send_input` 诚实拒绝，注入属未来任务）。
 
 pub mod bus;
 pub mod integration;
 pub mod pty;
 #[cfg(unix)]
 pub mod tmux;
+pub mod zellij;
 
 use std::future::Future;
 use std::pin::Pin;
