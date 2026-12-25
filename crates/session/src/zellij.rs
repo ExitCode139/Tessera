@@ -124,7 +124,10 @@ fn session_exists(session: &str) -> Result<bool, ZellijError> {
         .output()
         .map_err(|source| ZellijError::Spawn { source })?;
     if !out.status.success() {
-        // 无会话时 rc=1 + "No active zellij sessions found."（探针实证）。
+        // 双 rc 约定（如实记录）：无会话时 T0 spike 记录 rc=0（长格式
+        // `list-sessions`，spike-results §5.2）；T7 探针记录 rc=1（`-s` 短
+        // 格式）——两次观察均 0.46.2，成因未定（疑 flag 形式差异）。对两种
+        // 约定均稳健：!success() → false + 下方精确文本匹配（皆不误判）。
         return Ok(false);
     }
     let text = String::from_utf8_lossy(&out.stdout);
