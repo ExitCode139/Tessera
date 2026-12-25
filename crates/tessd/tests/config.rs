@@ -64,18 +64,54 @@ fn allow_injection_defaults_to_false() {
 fn allow_injection_flag_overrides_to_true() {
     // 缺省：flag 不出现时为 false。
     let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
-    let Command::Daemon { allow_injection } = cli.command else {
+    let Command::Daemon {
+        allow_injection, ..
+    } = cli.command
+    else {
         panic!("expected daemon subcommand");
     };
     assert!(!allow_injection);
 
     // 覆盖：`--allow-injection` 出现时为 true，且被 Config 采纳。
     let cli = Cli::try_parse_from(["tessd", "daemon", "--allow-injection"]).unwrap();
-    let Command::Daemon { allow_injection } = cli.command else {
+    let Command::Daemon {
+        allow_injection, ..
+    } = cli.command
+    else {
         panic!("expected daemon subcommand");
     };
     assert!(allow_injection);
     assert!(Config::from_cli(&cli).allow_injection);
+}
+
+// ---------------------------------------------------------------------------
+// T3：`--workspace`（代码库索引根；daemon 子命令专属）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn workspace_defaults_to_none() {
+    // 默认：无 --workspace → workspace_root = None（索引/联合事件源不接线 →
+    // 请求结构化错误——诚实报告）。
+    assert!(Config::default_paths().workspace_root.is_none());
+    let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
+    assert!(Config::from_cli(&cli).workspace_root.is_none());
+}
+
+#[test]
+fn workspace_flag_overrides_config() {
+    let cli = Cli::try_parse_from(["tessd", "daemon", "--workspace", "/tmp/t3-ws"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.workspace_root, Some(PathBuf::from("/tmp/t3-ws")));
+    // 其余配置不受影响（默认）。
+    assert!(!config.allow_injection);
+    assert_eq!(config.socket_path, Config::default_paths().socket_path);
+}
+
+#[test]
+fn workspace_flag_is_daemon_only() {
+    // --workspace 属 daemon 子命令（索引接线唯一消费者）；mcp 代理无此
+    // flag（解析错误——无静默忽略）。
+    assert!(Cli::try_parse_from(["tessd", "mcp", "--workspace", "/tmp/t3-ws"]).is_err());
 }
 
 #[test]

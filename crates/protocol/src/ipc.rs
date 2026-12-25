@@ -495,7 +495,8 @@ pub struct RepoStateDto {
     pub branch: String,
     /// HEAD commit sha（空仓库 → 空串）。
     pub head: String,
-    /// dirty 文件（repo 根相对路径，含未跟踪）。
+    /// dirty 文件（**绝对路径**——`RepoState.dirty` = repo 根 join，含未跟踪；
+    /// 线形态 lossy String）。
     pub dirty: Vec<String>,
 }
 

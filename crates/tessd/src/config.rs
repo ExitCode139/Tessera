@@ -15,6 +15,10 @@
 //! （默认 8 MiB/pane）与 `--ring-global-bytes`（默认全局 64 MiB，超额按
 //! LRU pane 淘汰最旧字节）。环满淘汰的诚实性由 `read_scrollback` 的
 //! `truncated` 标记承载（见 `tessd::scrollback`）。
+//!
+//! 代码库索引工作区（T3）：`tessd daemon --workspace <PATH>`（daemon
+//! 子命令专属）——给出 → 索引 + 联合事件接线（`Config.workspace_root`）；
+//! 缺席 → 索引/联合事件请求结构化错误（诚实报告）。
 
 use std::path::PathBuf;
 
@@ -67,6 +71,12 @@ pub enum Command {
         /// 允许注册输入注入工具（§9.5 最小权限，默认关闭）。
         #[arg(long)]
         allow_injection: bool,
+        /// 代码库索引工作区根（T3；git 仓库）。给出 → daemon 启动索引 +
+        /// 联合事件接线（`index.*` / `context.joint_events` 工具可用）；
+        /// 缺席 → 索引/联合事件请求返回结构化错误（诚实报告）。非 git 目录
+        /// → fail-fast（不占端点）。
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
     },
     /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
     ///
@@ -99,11 +109,16 @@ pub struct Config {
     pub ring_per_pane_bytes: u64,
     /// 全局 scrollback 环帽（字节；T2/M5，默认 64 MiB）。
     pub ring_global_bytes: u64,
+    /// 代码库索引工作区根（T3；`--workspace`，默认 `None`）。`Some` →
+    /// daemon 接线 RepoIndex + JointStore（索引/联合事件工具与 CLI 可用）；
+    /// `None` → 对应请求结构化错误（诚实报告）。
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl Config {
     /// 平台特定默认路径；`allow_injection` 恒为 `false`；ring 帽为
-    /// [`DEFAULT_RING_PER_PANE_BYTES`] / [`DEFAULT_RING_GLOBAL_BYTES`]。
+    /// [`DEFAULT_RING_PER_PANE_BYTES`] / [`DEFAULT_RING_GLOBAL_BYTES`]；
+    /// `workspace_root` 恒为 `None`（T3：仅 `--workspace` 显式给出）。
     pub fn default_paths() -> Self {
         Self {
             socket_path: default_socket_path(),
@@ -111,6 +126,7 @@ impl Config {
             allow_injection: false,
             ring_per_pane_bytes: DEFAULT_RING_PER_PANE_BYTES,
             ring_global_bytes: DEFAULT_RING_GLOBAL_BYTES,
+            workspace_root: None,
         }
     }
 
@@ -142,8 +158,12 @@ impl Config {
             config.ring_global_bytes = bytes;
         }
         match &cli.command {
-            Command::Daemon { allow_injection } => {
+            Command::Daemon {
+                allow_injection,
+                workspace,
+            } => {
                 config.allow_injection = *allow_injection;
+                config.workspace_root = workspace.clone();
             }
             // MCP 代理：无 flag——allow_injection 以守护进程为准（IPC 握手）。
             Command::Mcp => {}

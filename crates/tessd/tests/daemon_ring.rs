@@ -151,7 +151,7 @@ async fn setup(per_pane_cap: u64, global_cap: u64) -> Harness {
 
     let bus = EventBus::new(16);
     let store = Arc::new(Mutex::new(ScrollbackStore::new(per_pane_cap, global_cap)));
-    let collector = spawn_collector(bus.clone(), Arc::clone(&store));
+    let collector = spawn_collector(bus.clone(), Arc::clone(&store), None);
 
     let server = IpcServer::bind(&socket_path).expect("bind IPC 端点");
     let scrollback =

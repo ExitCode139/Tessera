@@ -1,19 +1,23 @@
 //! `tessd daemon` 真实托管（T9 Step 0——T7 报告 §8.1 全量交接；T2 接线
-//! scrollback collector + ring store）。
+//! scrollback collector + ring store；T3 接线 workspace 索引 + 联合事件）。
 //!
-//! 占位 → 真实托管（brief 行 42-53 伪代码逐条 + T2 增补）：
+//! 占位 → 真实托管（brief 行 42-53 伪代码逐条 + T2/T3 增补）：
 //!
 //! ```text
 //! tessd daemon
 //!   → 构建事件总线（EventBus，容量 256）
 //!   → 构建 scrollback store（config ring 帽：8 MiB/pane + 64 MiB 全局）
-//!   → spawn_collector 订阅总线（同步订阅先于后端 spawn——无丢事件窗口）
+//!   → （T3）--workspace 给出 → init_workspace：RepoIndex::open（非 git →
+//!     fail-fast）+ 后台 full_scan（spawn_blocking）+ JointStore
+//!   → spawn_collector 订阅总线（同步订阅先于后端 spawn——无丢事件窗口；
+//!     T3：JointFeed 喂联合事件）
 //!   → 构建后端（Phase 0 Windows 先行：PtyBackend headless 会话）
 //!   → 打开审计链（config.audit sink：Dir = 轮转 / File = hermetic 单文件）
 //!   → IpcServer::bind(config.socket_path)     // unix 0600 / Windows 命名管道
 //!   → serve(backend, audit_chain_log,
 //!           ServeOptions { allow_injection, agent: DAEMON_AGENT_LABEL,
-//!                         scrollback: SharedScrollbackStore })
+//!                         scrollback: SharedScrollbackStore,
+//!                         index: RepoIndexSource, joint: JointStoreSource })
 //!   → 持有 JoinHandle；运行至进程终止（ctrl-c / SIGTERM）→ abort → 优雅退出
 //! ```
 //!
@@ -38,6 +42,12 @@
 //! 7. `read_scrollback` 真实读取（T2/R17 关闭）：collector 摄入 bus 事件 →
 //!    `ScrollbackStore`（ring buffer + 块索引）→ IPC 经
 //!    [`SharedScrollbackStore`]（`protocol::ipc::ScrollbackSource`）读取。
+//! 8. T3 workspace 接线：`--workspace` → [`init_workspace`]（RepoIndex::open
+//!    校验 git 仓库——非 git fail-fast 不占端点；后台 full_scan 经
+//!    `spawn_blocking`——不阻塞 daemon 启动）→ IPC 经 [`RepoIndexSource`] /
+//!    [`JointStoreSource`] 服务 `index.*` / `context.joint_events`；collector
+//!    完成块经 [`JointFeed`]（cwd workspace 前缀过滤 → compose → push）。
+//!    无 `--workspace` → index/joint 源 None → 请求结构化错误（诚实报告）。
 //!
 //! **安全不变量**：stdout 保留给 MCP stdio 通道（本模块运营日志一律经
 //! tracing → stderr，见 main.rs `init_tracing`）；无网络监听（仅 unix
@@ -54,15 +64,21 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use context::blocks::rfc3339;
+use context::index::{RepoIndex, RepoState, Symbol, SymbolKind};
+use context::joint::JointStore;
 use protocol::audit_v2::AuditChainLog;
-use protocol::ipc::{IpcServer, ScrollbackSource, ServeOptions};
+use protocol::ipc::{
+    CommandBlockDto, IndexSource, IndexStatusDto, IpcServer, JointEventDto, JointSource,
+    RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions, SymbolDto, SymbolKindDto,
+};
 use session::SessionBackend;
 use session::bus::EventBus;
 use session::pty::PtyBackend;
 
 use crate::config::{AuditSink, Config};
 use crate::host::DEFAULT_CHANNEL_CAPACITY;
-use crate::scrollback::{ScrollbackStore, SharedScrollbackStore, spawn_collector};
+use crate::scrollback::{JointFeed, ScrollbackStore, SharedScrollbackStore, spawn_collector};
 
 /// 守护进程实例级审计标签（[`ServeOptions::agent`]）。
 ///
@@ -86,6 +102,9 @@ pub enum DaemonError {
     },
     /// 审计链打开 / serve 失败（目录不可写、尾行损坏 fail-closed 等）。
     Serve(std::io::Error),
+    /// workspace 索引初始化失败（T3：`--workspace` 指向非 git 仓库 / git
+    /// 不可运行——fail-fast，不占端点；消息含根路径 + 底层原因）。
+    Workspace(String),
 }
 
 impl fmt::Display for DaemonError {
@@ -96,6 +115,7 @@ impl fmt::Display for DaemonError {
                 write!(f, "cannot bind IPC endpoint {}: {source}", path.display())
             }
             Self::Serve(e) => write!(f, "ipc serve failed: {e}"),
+            Self::Workspace(msg) => write!(f, "workspace index failed: {msg}"),
         }
     }
 }
@@ -106,27 +126,47 @@ impl std::error::Error for DaemonError {
             Self::Backend(e) => Some(e),
             Self::Bind { source, .. } => Some(source),
             Self::Serve(e) => Some(e),
+            Self::Workspace(_) => None,
         }
+    }
+}
+
+/// daemon 侧 IPC 源装配（T3）：scrollback / 索引 / 联合事件。[`serve_options`]
+/// 直通 [`ServeOptions`]；`None` 源 → 对应请求结构化错误（诚实报告）。
+///
+/// 注：trait object 字段（`dyn ScrollbackSource` 等）非 Debug → 不派生
+/// Debug（[`ServeOptions`] 同因）。
+#[derive(Default)]
+pub struct DaemonSources {
+    /// scrollback 源（T2；[`SharedScrollbackStore`] 适配器）。
+    pub scrollback: Option<Arc<dyn ScrollbackSource>>,
+    /// 索引源（T3；[`RepoIndexSource`] 适配器，`--workspace` 接线）。
+    pub index: Option<Arc<dyn IndexSource>>,
+    /// 联合事件源（T3；[`JointStoreSource`] 适配器，`--workspace` 接线）。
+    pub joint: Option<Arc<dyn JointSource>>,
+}
+
+impl DaemonSources {
+    /// 全部未接线（None → ReadScrollback / 索引 / 联合事件请求均结构化错误；
+    /// 测试/特殊部署入口）。
+    pub fn none() -> Self {
+        Self::default()
     }
 }
 
 /// 构造 [`ServeOptions`]（逻辑层可测单元）：
 /// - `allow_injection` 直通 config（§9.5 门控唯一来源 = daemon flag）；
 /// - `agent` = [`DAEMON_AGENT_LABEL`]（实例级审计标签）；
-/// - `scrollback` 直通调用方（[`spawn_hosting`] 注入共享 store 适配器；
-///   测试/特殊部署可注入 `None` → ReadScrollback 结构化错误）。
-pub fn serve_options(
-    config: &Config,
-    scrollback: Option<Arc<dyn ScrollbackSource>>,
-) -> ServeOptions {
+/// - `scrollback` / `index` / `joint` 直通 [`DaemonSources`]（[`spawn_hosting`]
+///   注入共享 store/索引/联合事件适配器；测试/特殊部署可注入 `None` →
+///   对应请求结构化错误）。
+pub fn serve_options(config: &Config, sources: DaemonSources) -> ServeOptions {
     ServeOptions {
         allow_injection: config.allow_injection,
         agent: DAEMON_AGENT_LABEL.to_owned(),
-        scrollback,
-        // T3 Step 5 接线（workspace_root → RepoIndex/JointStore 适配器）；
-        // 此处暂 None 保编译（index/joint 请求 → 结构化错误）。
-        index: None,
-        joint: None,
+        scrollback: sources.scrollback,
+        index: sources.index,
+        joint: sources.joint,
     }
 }
 
@@ -163,17 +203,72 @@ fn spawn_backend(bus: EventBus) -> Result<Box<dyn SessionBackend>, DaemonError> 
 /// 运行中的守护进程：owning task 句柄 + collector 句柄（停止机制 =
 /// [`JoinHandle::abort`]，§8.1 item 6；collector 亦随 bus 关闭自行退出——
 /// [`run`] 显式 abort + await 求确定性拆除）。
+#[derive(Debug)]
 pub struct RunningDaemon {
     /// IPC server owning task 句柄（持有 bridge + 审计 + 后端）。
     pub handle: tokio::task::JoinHandle<()>,
-    /// scrollback collector 句柄（T2；订阅 bus → store）。
+    /// scrollback collector 句柄（T2；订阅 bus → store；T3 兼喂联合事件）。
     pub collector: tokio::task::JoinHandle<()>,
 }
 
-/// 接线序列（逻辑层可测入口）：总线/store/collector → 后端 → 审计链 →
-/// bind → serve。
+/// workspace 源装配（T3）：索引 + 联合事件存储 + 根。
+pub struct WorkspaceSources {
+    /// 共享索引（IPC 查询/重建 + collector compose 共用同一把锁）。
+    pub index: Arc<Mutex<RepoIndex>>,
+    /// 共享联合事件存储（collector 写 / IPC 读）。
+    pub joint: Arc<Mutex<JointStore>>,
+    /// workspace 根（collector cwd 前缀过滤基准）。
+    pub root: PathBuf,
+}
+
+/// 初始化 workspace 源（T3）：[`RepoIndex::open`]（校验 git 仓库——非 git /
+/// git 不可运行 → [`DaemonError::Workspace`] fail-fast，不占端点）+ 后台
+/// full_scan（brief："启动时后台低优先级 full_scan"——`spawn_blocking`，
+/// 不阻塞 daemon 启动；扫描失败 → error 日志，索引保持空——诚实退化，
+/// 不阻塞服务）。
 ///
-/// 次序按 brief 伪代码 + T2 增补：collector **同步订阅**先于后端 spawn
+/// 扫描窗口语义：IPC 查询/重建阻塞在索引锁上（诚实等待；窗口长度 = 扫描
+/// 耗时——D17① 校准：tessera 仓库 52 文件 full_scan 373 ms）。后台任务
+/// fire-and-forget（daemon 拆除后进程退出即终止；无文件句柄长期持有）。
+///
+/// # Panics
+///
+/// `spawn_blocking` 要求 tokio runtime 上下文（[`spawn_hosting`] 为 async，
+/// 恒在 runtime 内）。
+fn init_workspace(root: &Path) -> Result<WorkspaceSources, DaemonError> {
+    let index = RepoIndex::open(root)
+        .map_err(|e| DaemonError::Workspace(format!("{}: {e}", root.display())))?;
+    let index = Arc::new(Mutex::new(index));
+    {
+        let idx = Arc::clone(&index);
+        tokio::task::spawn_blocking(move || {
+            let mut idx = idx.lock().unwrap_or_else(|e| e.into_inner());
+            match idx.full_scan() {
+                Ok(stats) => tracing::info!(
+                    files = stats.files,
+                    symbols = stats.symbols,
+                    elapsed_ms = stats.elapsed.as_millis() as u64,
+                    "workspace index scanned"
+                ),
+                Err(e) => tracing::error!(
+                    error = %e,
+                    "workspace full_scan failed; index stays empty (honest degradation)"
+                ),
+            }
+        });
+    }
+    Ok(WorkspaceSources {
+        index,
+        joint: Arc::new(Mutex::new(JointStore::new())),
+        root: root.to_path_buf(),
+    })
+}
+
+/// 接线序列（逻辑层可测入口）：总线/store/workspace → collector → 后端 →
+/// 审计链 → bind → serve。
+///
+/// 次序按 brief 伪代码 + T2/T3 增补：workspace 初始化（非 git fail-fast）
+/// 先于 collector spawn；collector **同步订阅**先于后端 spawn
 /// （[`spawn_collector`] 在 `tokio::spawn` 前注册订阅——无"后端已发布、
 /// 订阅未注册"丢事件窗口）；后端构建失败先报（不占端点）；审计链打开失败
 /// （目录不可写 / 尾行损坏 fail-closed 等）→ [`DaemonError::Serve`]（不占
@@ -190,8 +285,20 @@ pub async fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError
         config.ring_per_pane_bytes,
         config.ring_global_bytes,
     )));
-    let collector = spawn_collector(bus.clone(), Arc::clone(&store));
-    match hosting_inner(config, bus, store) {
+    // T3：workspace 源（--workspace）。None → 索引/联合事件请求结构化错误
+    // （"workspace not configured"——诚实报告）；初始化失败（非 git 仓库）→
+    // fail-fast（collector 尚未 spawn，无泄漏）。
+    let workspace = match &config.workspace_root {
+        Some(root) => Some(init_workspace(root)?),
+        None => None,
+    };
+    let joint_feed = workspace.as_ref().map(|w| JointFeed {
+        index: Arc::clone(&w.index),
+        joint: Arc::clone(&w.joint),
+        root: w.root.clone(),
+    });
+    let collector = spawn_collector(bus.clone(), Arc::clone(&store), joint_feed);
+    match hosting_inner(config, bus, store, workspace) {
         Ok(handle) => Ok(RunningDaemon { handle, collector }),
         Err(e) => {
             collector.abort();
@@ -208,6 +315,7 @@ fn hosting_inner(
     config: &Config,
     bus: EventBus,
     store: Arc<Mutex<ScrollbackStore>>,
+    workspace: Option<WorkspaceSources>,
 ) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
     let backend = spawn_backend(bus)?;
     let audit = open_audit_sink(&config.audit)?;
@@ -216,8 +324,27 @@ fn hosting_inner(
         source: classify_bind_failure(&config.socket_path, source),
     })?;
     let scrollback = Arc::new(SharedScrollbackStore::new(store)) as Arc<dyn ScrollbackSource>;
+    // T3：workspace 源 → IPC 适配器（无 --workspace → None → 结构化错误）。
+    let (index, joint) = match workspace {
+        Some(w) => (
+            Some(Arc::new(RepoIndexSource::new(Arc::clone(&w.index))) as Arc<dyn IndexSource>),
+            Some(Arc::new(JointStoreSource::new(w.joint)) as Arc<dyn JointSource>),
+        ),
+        None => (None, None),
+    };
     server
-        .serve(backend, audit, serve_options(config, Some(scrollback)))
+        .serve(
+            backend,
+            audit,
+            serve_options(
+                config,
+                DaemonSources {
+                    scrollback: Some(scrollback),
+                    index,
+                    joint,
+                },
+            ),
+        )
         .map_err(DaemonError::Serve)
 }
 
@@ -227,6 +354,176 @@ fn open_audit_sink(sink: &AuditSink) -> Result<AuditChainLog, DaemonError> {
     match sink {
         AuditSink::Dir(dir) => AuditChainLog::open(dir).map_err(DaemonError::Serve),
         AuditSink::File(path) => AuditChainLog::open_file(path).map_err(DaemonError::Serve),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T3：IPC 源适配器（context 类型 → protocol DTO；daemon 侧持有）
+// ---------------------------------------------------------------------------
+//
+// 架构注：protocol 生产依赖**不**含 context（线格式 = protocol 自有 DTO +
+// 源 trait，见 `protocol::ipc` 模块文档）；本处适配器为依赖方向 tessd →
+// context + tessd → protocol 的转换层。锁毒化恢复（`into_inner`）与
+// [`SharedScrollbackStore`] 同策略（守护进程可用性优先）。
+
+/// [`Symbol`] → [`SymbolDto`]（线形态转换；位置 0-based 原样）。
+fn symbol_dto(s: Symbol) -> SymbolDto {
+    SymbolDto {
+        name: s.name,
+        kind: match s.kind {
+            SymbolKind::Function => SymbolKindDto::Function,
+            SymbolKind::Struct => SymbolKindDto::Struct,
+            SymbolKind::Enum => SymbolKindDto::Enum,
+            SymbolKind::Trait => SymbolKindDto::Trait,
+            SymbolKind::Impl => SymbolKindDto::Impl,
+            SymbolKind::Const => SymbolKindDto::Const,
+            SymbolKind::Class => SymbolKindDto::Class,
+        },
+        start_line: s.start_line,
+        start_col: s.start_col,
+        end_line: s.end_line,
+    }
+}
+
+/// [`RepoState`] → [`RepoStateDto`]（路径 lossy——非 UTF-8 路径诚实降级为
+/// 替换符，不 panic）。
+fn repo_state_dto(s: RepoState) -> RepoStateDto {
+    RepoStateDto {
+        branch: s.branch,
+        head: s.head,
+        dirty: s
+            .dirty
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+    }
+}
+
+/// [`CommandBlock`] → [`CommandBlockDto`]（联合事件线形态）。
+fn command_block_dto(b: &context::CommandBlock) -> CommandBlockDto {
+    CommandBlockDto {
+        pane: b.pane.clone(),
+        command: b.command.clone(),
+        cwd: b.cwd.clone(),
+        exit_code: b.exit_code,
+        output: b.output.clone(),
+        duration_ms: b.duration_ms,
+        timestamp: b.timestamp.clone(),
+        structured: b.structured,
+    }
+}
+
+/// 索引源适配器（T3）：包装 `Arc<Mutex<RepoIndex>>`（daemon 后台扫描 /
+/// IPC 查询 / collector compose 共用同一把锁；临界区 = 查询/重建，无 await
+/// 持有）。经 [`ServeOptions::index`] 注入 IPC server。
+pub struct RepoIndexSource {
+    index: Arc<Mutex<RepoIndex>>,
+}
+
+impl RepoIndexSource {
+    /// 以共享索引句柄创建。
+    pub fn new(index: Arc<Mutex<RepoIndex>>) -> Self {
+        Self { index }
+    }
+}
+
+impl IndexSource for RepoIndexSource {
+    fn query_symbols(&self, q: &str, limit: usize) -> Vec<(String, SymbolDto)> {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .query_symbols(q)
+            .into_iter()
+            .take(limit)
+            .map(|h| (h.path.to_string_lossy().into_owned(), symbol_dto(h.symbol)))
+            .collect()
+    }
+    fn query_files(&self, glob: &str, limit: usize) -> Vec<String> {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .query_files(glob)
+            .into_iter()
+            .take(limit)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
+    fn grep(&self, q: &str, limit: usize) -> Vec<(String, u32, String)> {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .grep(q, limit)
+            .into_iter()
+            .map(|h| (h.path.to_string_lossy().into_owned(), h.line_no, h.text))
+            .collect()
+    }
+    fn repo_state(&self) -> RepoStateDto {
+        repo_state_dto(
+            self.index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .repo_state(),
+        )
+    }
+    fn status(&self) -> IndexStatusDto {
+        let (files, symbols, last_scan, root) = self
+            .index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status();
+        IndexStatusDto {
+            files,
+            symbols,
+            last_scan: last_scan.map(rfc3339),
+            root: root.to_string_lossy().into_owned(),
+        }
+    }
+    fn rebuild(&self) -> Result<ScanStatsDto, String> {
+        let stats = self
+            .index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .full_scan()
+            .map_err(|e| e.to_string())?;
+        Ok(ScanStatsDto {
+            files: stats.files,
+            symbols: stats.symbols,
+            elapsed_ms: stats.elapsed.as_millis() as u64,
+        })
+    }
+}
+
+/// 联合事件源适配器（T3）：包装 `Arc<Mutex<JointStore>>`（collector 写 /
+/// IPC 读，同一把锁）。经 [`ServeOptions::joint`] 注入 IPC server。
+pub struct JointStoreSource {
+    joint: Arc<Mutex<JointStore>>,
+}
+
+impl JointStoreSource {
+    /// 以共享联合事件存储句柄创建。
+    pub fn new(joint: Arc<Mutex<JointStore>>) -> Self {
+        Self { joint }
+    }
+}
+
+impl JointSource for JointStoreSource {
+    fn query(&self, pane: Option<&str>, since_ms: Option<u64>) -> Vec<JointEventDto> {
+        let since = since_ms.map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms));
+        self.joint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .query(pane, since)
+            .into_iter()
+            .map(|evt| JointEventDto {
+                block: command_block_dto(&evt.block),
+                repo: repo_state_dto(evt.repo.clone()),
+                dirty_under_cwd: evt
+                    .dirty_under_cwd
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            })
+            .collect()
     }
 }
 

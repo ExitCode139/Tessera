@@ -23,7 +23,7 @@ use std::time::UNIX_EPOCH;
 use clap::Parser;
 use protocol::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse};
 use tessd::config::{Cli, Config};
-use tessd::daemon::{DAEMON_AGENT_LABEL, serve_options, spawn_hosting};
+use tessd::daemon::{DAEMON_AGENT_LABEL, DaemonSources, serve_options, spawn_hosting};
 
 // ---------------------------------------------------------------------------
 // 临时资源（唯一命名 + Drop 清理；与 protocol/tests 同模式）
@@ -88,7 +88,7 @@ fn serve_options_pins_daemon_agent_label() {
     // T8 §7.1 交接：`ServeOptions.agent` = 全部 CLI 调用 + MCP 工具调用的
     // 审计标签（实例级）。钉扎决策值 "tessd"（brief 行 64 建议之一）。
     let config = Config::default_paths();
-    let opts = serve_options(&config, None);
+    let opts = serve_options(&config, DaemonSources::none());
     assert_eq!(opts.agent, DAEMON_AGENT_LABEL);
     assert_eq!(opts.agent, "tessd", "agent 标签钉扎（评审可见的决策值）");
     // §9.5：默认（无 --allow-injection）= false。
@@ -99,6 +99,10 @@ fn serve_options_pins_daemon_agent_label() {
     // T2：scrollback 源直通（None → ReadScrollback 结构化错误；daemon 接线
     // 注入 Some——真实读取面由 daemon_ring.rs / daemon_ipc.rs 钉扎）。
     assert!(opts.scrollback.is_none());
+    // T3：索引/联合事件源直通（None → 结构化错误；daemon 接线经
+    // --workspace 注入——daemon_workspace.rs 钉扎）。
+    assert!(opts.index.is_none());
+    assert!(opts.joint.is_none());
 }
 
 #[test]
@@ -106,7 +110,7 @@ fn serve_options_passes_through_allow_injection_flag() {
     // §9.5 门控唯一来源：`tessd daemon --allow-injection` → ServeOptions。
     let cli = Cli::try_parse_from(["tessd", "daemon", "--allow-injection"]).unwrap();
     let config = Config::from_cli(&cli);
-    assert!(serve_options(&config, None).allow_injection);
+    assert!(serve_options(&config, DaemonSources::none()).allow_injection);
 }
 
 // ---------------------------------------------------------------------------

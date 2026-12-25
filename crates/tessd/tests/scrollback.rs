@@ -595,7 +595,7 @@ fn utf8_eviction_mid_char_is_lossy_not_panic() {
 async fn collector_ingests_bus_events_and_exits_cleanly_on_bus_close() {
     let bus = EventBus::new(16);
     let store = Arc::new(std::sync::Mutex::new(ScrollbackStore::new(1024, 4096)));
-    let collector = spawn_collector(bus.clone(), Arc::clone(&store));
+    let collector = spawn_collector(bus.clone(), Arc::clone(&store), None);
 
     // 发布 → collector 摄入（有界轮询等待，非 sleep 竞态）。
     bus.publish(output("pane-1", b"via-bus\n"))

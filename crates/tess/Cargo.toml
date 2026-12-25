@@ -24,3 +24,7 @@ assert_cmd = "2"
 predicates = "3"
 # 进程内测试：mock 后端（SessionBackend）+ 审计文件 JSONL 断言。
 session = { path = "../session" }
+# T3：cli_bin.rs 的 `index status|rebuild` 成功路径用真实 fixture git 仓库 +
+# context::index::RepoIndex（测试目标专属——生产依赖图不变：tess 仍只依赖
+# protocol；CLI 经 IPC 线格式与守护进程通信）。
+context = { path = "../context" }

@@ -35,11 +35,15 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use assert_cmd::Command;
+use context::index::{RepoIndex, Symbol, SymbolKind};
 use predicates::prelude::*;
 use protocol::audit_v2::{
     AuditChainLog, AuditKind, AuditPayload, InjectionPayload, ToolCallPayload,
 };
-use protocol::ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, ServeOptions};
+use protocol::ipc::{
+    IndexSource, IndexStatusDto, IpcClient, IpcRequest, IpcResponse, IpcServer, RepoStateDto,
+    ScanStatsDto, ServeOptions, SymbolDto, SymbolKindDto,
+};
 use session::{PaneId, SessionBackend};
 
 const TEST_AGENT: &str = "test-agent";
@@ -156,6 +160,12 @@ impl Drop for Harness {
 
 /// 搭建：bind IPC server（mock 后端 + 审计，allow_injection=true）→ 连接。
 async fn setup() -> Harness {
+    setup_with_index(None).await
+}
+
+/// 同上 + 可选索引源（T3：`index status|rebuild` 成功路径——真实 fixture
+/// 仓库经 [`TestIndexSource`] 接线；`None` → "workspace not configured"）。
+async fn setup_with_index(index: Option<Arc<dyn IndexSource>>) -> Harness {
     let nonce = unique_nonce();
     let socket_path = test_socket_path(&nonce);
     let audit_path = std::env::temp_dir().join(format!("tessera-t8b-audit-{nonce}.jsonl"));
@@ -176,8 +186,8 @@ async fn setup() -> Harness {
                 agent: TEST_AGENT.to_owned(),
                 // T2：CLI 测试面不接线 scrollback 源。
                 scrollback: None,
-                // T3：索引/联合事件源不接线（None → 结构化错误）。
-                index: None,
+                // T3：索引源可注入（setup_with_index）；joint 不接线。
+                index,
                 joint: None,
             },
         )
@@ -688,4 +698,277 @@ async fn approve_unknown_id_fails_clearly() {
         stderr.contains("unknown approval id"),
         "stderr 应说明 unknown approval id：{stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T3：`tess index status|rebuild`（真实二进制；fixture git 仓库经 IPC）
+// ---------------------------------------------------------------------------
+
+/// fixture git 仓库（与 context/tests/index.rs / protocol/tests/index_tools.rs
+/// 同模式；每提交传 -c 身份）。
+struct FixtureRepo {
+    dir: PathBuf,
+}
+
+impl FixtureRepo {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("tessera-t8b-{tag}-{}", unique_nonce()));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        run_git(&dir, &["init", "-b", "main"]);
+        Self { dir }
+    }
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, content).expect("write fixture file");
+    }
+    fn commit(&self, msg: &str) {
+        run_git(&self.dir, &["add", "-A"]);
+        run_git(
+            &self.dir,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-m",
+                msg,
+            ],
+        );
+    }
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for FixtureRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git 二进制应可运行");
+    assert!(
+        out.status.success(),
+        "git {args:?} 失败：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 测试局部索引源适配器（tessd daemon 适配器的测试镜像——context 类型 →
+/// protocol DTO；tess 生产依赖不含 context，dev-dep 仅测试目标）。
+struct TestIndexSource {
+    index: Mutex<RepoIndex>,
+}
+
+fn symbol_dto(s: Symbol) -> SymbolDto {
+    SymbolDto {
+        name: s.name,
+        kind: match s.kind {
+            SymbolKind::Function => SymbolKindDto::Function,
+            SymbolKind::Struct => SymbolKindDto::Struct,
+            SymbolKind::Enum => SymbolKindDto::Enum,
+            SymbolKind::Trait => SymbolKindDto::Trait,
+            SymbolKind::Impl => SymbolKindDto::Impl,
+            SymbolKind::Const => SymbolKindDto::Const,
+            SymbolKind::Class => SymbolKindDto::Class,
+        },
+        start_line: s.start_line,
+        start_col: s.start_col,
+        end_line: s.end_line,
+    }
+}
+
+impl IndexSource for TestIndexSource {
+    fn query_symbols(&self, q: &str, limit: usize) -> Vec<(String, SymbolDto)> {
+        self.index
+            .lock()
+            .unwrap()
+            .query_symbols(q)
+            .into_iter()
+            .take(limit)
+            .map(|h| (h.path.to_string_lossy().into_owned(), symbol_dto(h.symbol)))
+            .collect()
+    }
+    fn query_files(&self, glob: &str, limit: usize) -> Vec<String> {
+        self.index
+            .lock()
+            .unwrap()
+            .query_files(glob)
+            .into_iter()
+            .take(limit)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
+    fn grep(&self, q: &str, limit: usize) -> Vec<(String, u32, String)> {
+        self.index
+            .lock()
+            .unwrap()
+            .grep(q, limit)
+            .into_iter()
+            .map(|h| (h.path.to_string_lossy().into_owned(), h.line_no, h.text))
+            .collect()
+    }
+    fn repo_state(&self) -> RepoStateDto {
+        let s = self.index.lock().unwrap().repo_state();
+        RepoStateDto {
+            branch: s.branch,
+            head: s.head,
+            dirty: s
+                .dirty
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        }
+    }
+    fn status(&self) -> IndexStatusDto {
+        let (files, symbols, last_scan, root) = self.index.lock().unwrap().status();
+        IndexStatusDto {
+            files,
+            symbols,
+            last_scan: last_scan.map(context::blocks::rfc3339),
+            root: root.to_string_lossy().into_owned(),
+        }
+    }
+    fn rebuild(&self) -> Result<ScanStatsDto, String> {
+        let stats = self
+            .index
+            .lock()
+            .unwrap()
+            .full_scan()
+            .map_err(|e| e.to_string())?;
+        Ok(ScanStatsDto {
+            files: stats.files,
+            symbols: stats.symbols,
+            elapsed_ms: stats.elapsed.as_millis() as u64,
+        })
+    }
+}
+
+/// fixture 仓库 + 已扫描索引源（`index status|rebuild` 成功路径共用）。
+fn fixture_with_index(tag: &str) -> (FixtureRepo, Arc<TestIndexSource>) {
+    let repo = FixtureRepo::new(tag);
+    repo.write(
+        "src/lib.rs",
+        "fn compute_delta(x: i32) -> i32 {\n    x * 2\n}\n\nstruct Ledger {\n    entries: Vec<u32>,\n}\n",
+    );
+    repo.write(
+        "scripts/tool.js",
+        "function runTool(args) {\n  return args;\n}\n",
+    );
+    repo.commit("seed");
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+    index.full_scan().expect("full_scan");
+    (
+        repo,
+        Arc::new(TestIndexSource {
+            index: Mutex::new(index),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn index_status_reports_files_symbols_scan_root() {
+    let (_repo, source) = fixture_with_index("idx-status");
+    let h = setup_with_index(Some(source)).await;
+
+    let args = args_with_socket(&h, &["index", "status"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "index status 应 exit 0：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 状态字段（brief：files/symbols/last_scan/root）。
+    assert!(stdout.contains("files: 2"), "应报告文件数：{stdout}");
+    assert!(stdout.contains("symbols: "), "应报告符号数：{stdout}");
+    assert!(
+        stdout.contains("last_scan: 2"),
+        "应报告扫描时刻（RFC 3339）：{stdout}"
+    );
+    assert!(stdout.contains("root: "), "应报告索引根：{stdout}");
+    // 符号总数 ≥ 4（lib.rs 2 + tool.js 1… 实际 ≥ 3；钉扎下界）。
+    let symbols_line = stdout
+        .lines()
+        .find(|l| l.starts_with("symbols: "))
+        .expect("symbols 行");
+    let count: usize = symbols_line["symbols: ".len()..]
+        .trim()
+        .parse()
+        .expect("symbols 数字");
+    assert!(count >= 3, "符号总数 ≥ 3：{count}");
+}
+
+#[tokio::test]
+async fn index_rebuild_reports_stats_and_exits_zero() {
+    let (_repo, source) = fixture_with_index("idx-rebuild");
+    let h = setup_with_index(Some(source)).await;
+
+    let args = args_with_socket(&h, &["index", "rebuild"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "index rebuild 应 exit 0（brief：触发重建 + 统计）：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("rebuilt:"), "应报告重建：{stdout}");
+    assert!(stdout.contains("files=2"), "应含文件数：{stdout}");
+    assert!(stdout.contains("elapsed="), "应含耗时：{stdout}");
+}
+
+#[tokio::test]
+async fn index_status_without_workspace_reports_unconfigured() {
+    // 守护进程存活但未配置 --workspace（index=None）→ 结构化错误 + exit 1
+    // （诚实报告，不伪造数据）。
+    let h = setup().await;
+    let args = args_with_socket(&h, &["index", "status"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "未配置 workspace 应 exit 1（runtime 错误）"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("workspace not configured"),
+        "stderr 应说明 workspace 未配置：{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "错误路径 stdout 应为空：{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[tokio::test]
+async fn index_status_without_daemon_fails_clearly() {
+    // 守护进程缺席 → connect 错误 + exit 1（与 status 同契约）。
+    let dead = unreachable_socket_path();
+    let dead_str = dead.to_str().expect("路径应为 UTF-8");
+    tess()
+        .args(["--socket", dead_str, "index", "status"])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("connect").and(predicate::str::contains("tessd")));
 }

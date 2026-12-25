@@ -7,6 +7,8 @@
 //!   → spawn_collector（订阅任务，逐事件 ingest）
 //!   → ScrollbackStore（per-pane 字节环 + 块索引 + 增量解析态）
 //!   → read_scrollback（IPC，经 [`SharedScrollbackStore`] → ScrollbackSource）
+//!   → （T3 `--workspace`）完成块经 [`JointFeed`] cwd 前缀过滤 →
+//!     context::joint::compose → JointStore → context.joint_events（IPC）
 //! ```
 //!
 //! # 环语义（D11/M5；淘汰语义 Review Focus——本文件钉扎）
@@ -61,11 +63,14 @@
 //! 环满场景的内存重测留 T8（D11 退出关联）；本模块只落实帽 + stats 观测面。
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use context::CommandBlock;
 use context::blocks::BlockAssembler;
+use context::index::RepoIndex;
+use context::joint::{JointStore, compose};
 use protocol::ipc::{ScrollbackLines, ScrollbackSource};
 use session::bus::EventBus;
 use session::{PaneId, SessionEvent};
@@ -182,13 +187,15 @@ impl ScrollbackStore {
         }
     }
 
-    /// 摄入一个会话事件（collector 逐事件调用）：
-    /// - `Output` → 原始字节入环 + 增量解析（完成块即时入索引）+ 帽淘汰；
+    /// 摄入一个会话事件（collector 逐事件调用），返回**本次摄入完成的命令块**
+    /// （T3：collector 经 [`JointFeed`] 喂联合事件——完成块携带解析出的
+    /// cwd/exit/output，仅本次新完成者入返回；无完成块 → 空集）：
+    /// - `Output` → 原始字节入环 + 增量解析（完成块即时入索引 + 返回）+ 帽淘汰；
     /// - `CommandBlock` → 块索引元数据条目（防御路径：当前树内无后端发布
     ///   该变体；事件不携字节/输出 → 零宽区间 + 空 output，诚实记录）；
     /// - `PaneDestroyed` → 移除该 pane 全部状态（环/索引/解析态；全局总量
     ///   同步扣减）。
-    pub fn ingest_event(&mut self, evt: &SessionEvent) {
+    pub fn ingest_event(&mut self, evt: &SessionEvent) -> Vec<CommandBlock> {
         match evt {
             SessionEvent::Output { pane, bytes } => self.ingest_output(pane, bytes),
             SessionEvent::CommandBlock {
@@ -196,11 +203,15 @@ impl ScrollbackStore {
                 command,
                 exit_code,
                 structured,
-            } => self.ingest_command_block(pane, command, *exit_code, *structured),
+            } => {
+                self.ingest_command_block(pane, command, *exit_code, *structured);
+                Vec::new()
+            }
             SessionEvent::PaneDestroyed { pane } => {
                 if let Some(ring) = self.panes.remove(pane) {
                     self.total_bytes -= ring.bytes.len() as u64;
                 }
+                Vec::new()
             }
         }
     }
@@ -288,7 +299,7 @@ impl ScrollbackStore {
 
     // -- 内部：摄入路径 ------------------------------------------------------
 
-    fn ingest_output(&mut self, pane: &PaneId, bytes: &[u8]) {
+    fn ingest_output(&mut self, pane: &PaneId, bytes: &[u8]) -> Vec<CommandBlock> {
         let ring = self.panes.entry(pane.clone()).or_insert_with(PaneRing::new);
         ring.last_ingest = Instant::now();
         ring.bytes.extend(bytes.iter().copied());
@@ -302,7 +313,7 @@ impl ScrollbackStore {
             pane: pane.clone(),
             bytes: bytes.to_vec(),
         });
-        for block in completed {
+        for block in &completed {
             // start_byte = 前一索引块 end；索引为空时 = **当前水位**（而非
             // 0）：索引被完全丢弃后（水位 > 0），新块 span 不得回退覆盖已
             // 淘汰字节区间（T3 联合事件消费者依赖 span 有效性；fix round
@@ -314,7 +325,7 @@ impl ScrollbackStore {
             ring.blocks.push(IndexedBlock {
                 start_byte,
                 end_byte: ring.stream_len,
-                block,
+                block: block.clone(),
             });
         }
 
@@ -332,6 +343,7 @@ impl ScrollbackStore {
 
         // 全局帽（M5）：LRU 循环淘汰。
         self.enforce_global_cap();
+        completed
     }
 
     /// `CommandBlock` 事件 → 元数据条目（防御路径，见 [`Self::ingest_event`]）。
@@ -438,7 +450,51 @@ impl ScrollbackSource for SharedScrollbackStore {
 // collector
 // ---------------------------------------------------------------------------
 
-/// 拉起 scrollback collector 任务：订阅 [`EventBus`]，逐事件摄入 `store`。
+/// 联合事件喂入器（T3）：collector 摄入完成的命令块 → cwd 在 workspace 下
+/// 前缀过滤 → [`context::joint::compose`]（× 现场 repo_state）→
+/// [`JointStore::push`]。
+///
+/// 过滤语义（brief Step 5："cwd 在 workspace 下"）：
+/// - `block.cwd = None`（退化块 / 无 shell integration）→ 跳过（诚实：
+///   无法归属，不猜）；
+/// - cwd 非 workspace 前缀（[`Path::starts_with`] 组件级）→ 跳过；
+/// - 其余 → compose + push（repo 状态为 compose 时刻现场——无缓存）。
+///
+/// 锁序：index 锁（compose 内 repo_state shell-out）→ joint 锁（push）；
+/// scrollback store 锁**不**跨 compose 持有（collector 在 ingest 锁释放后
+/// 喂入——git shell-out 临界区不阻塞 scrollback 摄入）。
+pub struct JointFeed {
+    /// 共享索引（daemon 接线 / IPC 查询同一把锁；compose 读）。
+    pub index: Arc<Mutex<RepoIndex>>,
+    /// 共享联合事件存储（collector 写 / IPC 读）。
+    pub joint: Arc<Mutex<JointStore>>,
+    /// workspace 根（cwd 前缀过滤基准）。
+    pub root: PathBuf,
+}
+
+impl JointFeed {
+    /// 喂入一个完成块（过滤 → compose → push；见类型文档过滤语义）。
+    pub fn feed(&self, block: CommandBlock) {
+        let Some(cwd) = block.cwd.as_deref() else {
+            return; // cwd=None → 无法归属（诚实跳过）。
+        };
+        if !PathBuf::from(cwd).starts_with(&self.root) {
+            return; // workspace 外 → 跳过。
+        }
+        let event = {
+            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            compose(&block, &index)
+        };
+        self.joint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+    }
+}
+
+/// 拉起 scrollback collector 任务：订阅 [`EventBus`]，逐事件摄入 `store`；
+/// `joint` 给出（T3 `--workspace`）时，摄入完成的命令块经 cwd 前缀过滤喂
+/// [`JointFeed`]（见 [`ScrollbackStore::ingest_event`] 返回语义）。
 ///
 /// **订阅在任务调度前同步完成**（[`EventBus::subscribe`] 于 `tokio::spawn`
 /// 之前调用）：daemon 接线在后端 spawn **之前**调用本函数 → 无"后端已发布、
@@ -455,15 +511,28 @@ impl ScrollbackSource for SharedScrollbackStore {
 /// # Panics
 ///
 /// 必须在 tokio runtime 上下文内调用（`tokio::spawn`）。
-pub fn spawn_collector(bus: EventBus, store: Arc<Mutex<ScrollbackStore>>) -> JoinHandle<()> {
+pub fn spawn_collector(
+    bus: EventBus,
+    store: Arc<Mutex<ScrollbackStore>>,
+    joint: Option<JointFeed>,
+) -> JoinHandle<()> {
     // 同步订阅（先于任务调度）：见函数文档。
     let mut rx = bus.subscribe();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(evt) => {
-                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.ingest_event(&evt);
+                    // 摄入（store 锁内）→ 锁释放后再喂联合事件（compose 含
+                    // git shell-out——不持 scrollback 锁，见 JointFeed 文档锁序）。
+                    let completed = {
+                        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.ingest_event(&evt)
+                    };
+                    if let Some(feed) = joint.as_ref() {
+                        for block in completed {
+                            feed.feed(block);
+                        }
+                    }
                 }
                 Err(RecvError::Lagged(n)) => {
                     tracing::warn!(lagged = n, "scrollback collector lagged; dropped events");

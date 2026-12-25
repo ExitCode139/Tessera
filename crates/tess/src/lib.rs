@@ -1,12 +1,14 @@
 //! `tess` — CLI 控制面板（设计文档 §3.1 Control Surface）。
 //!
-//! 职责（brief Task 8 接口 + Task 1 审计工具）：
+//! 职责（brief Task 8 接口 + Task 1 审计工具 + T3 索引工具）：
 //! - `tess status`：守护进程存活 + 会话（pane）数；
 //! - `tess approve list`：pending 审批表（id/agent/pane/命令）；
 //! - `tess approve <id> yes|no`：对 pending 审批作出决策；
 //! - `tess sessions`：pane 列表；
 //! - `tess audit verify|tail`：审计链验证 / 只读展示（Task 1——本地文件
-//!   工具，**不经 IPC**：verify 重算哈希链，tail 展示最后 N 条记录）。
+//!   工具，**不经 IPC**：verify 重算哈希链，tail 展示最后 N 条记录）；
+//! - `tess index status|rebuild`：代码库索引状态 / 触发全量重建（T3——
+//!   经 IPC，守护进程需存活且配置 `--workspace`；缺席 → 结构化错误）。
 //!
 //! 全部 IPC 命令经 [`protocol::ipc::IpcClient`] 与 tessd 守护进程通信——
 //! CLI 是**用户工具**，不是 agent。
@@ -45,7 +47,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use protocol::ApprovalDecision;
 use protocol::bridge::PendingApprovalSummary;
-use protocol::ipc::{IpcClient, IpcError, IpcRequest, IpcResponse};
+use protocol::ipc::{IndexStatusDto, IpcClient, IpcError, IpcRequest, IpcResponse, ScanStatsDto};
 
 /// tess 命令行接口。
 #[derive(Debug, Parser)]
@@ -80,6 +82,22 @@ pub enum Command {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// 代码库索引工具（T3）：`index status` 状态 / `index rebuild` 全量重建。
+    /// 经 IPC——守护进程需存活且配置 `--workspace`（缺席 → 结构化错误）。
+    Index {
+        /// status / rebuild 子命令。
+        #[command(subcommand)]
+        action: IndexAction,
+    },
+}
+
+/// `tess index` 子命令（T3）。
+#[derive(Debug, Subcommand)]
+pub enum IndexAction {
+    /// 索引状态：files/symbols/last_scan/root（守护进程现场索引）。
+    Status,
+    /// 触发守护进程侧全量索引重建 → 打印统计（成功 exit 0）。
+    Rebuild,
 }
 
 /// `tess audit` 子命令（Task 1）。
@@ -256,6 +274,28 @@ pub async fn run(socket: &Path, command: Command) -> Result<(), CliError> {
                 tail_audit(&path, count)
             }
         },
+        Command::Index { action } => match action {
+            IndexAction::Status => {
+                let client = connect(socket).await?;
+                match client.request(IpcRequest::IndexStatus).await? {
+                    IpcResponse::IndexStatusResponse { status } => {
+                        print!("{}", render_index_status(&status));
+                        Ok(())
+                    }
+                    other => Err(unexpected_response("index_status", other)),
+                }
+            }
+            IndexAction::Rebuild => {
+                let client = connect(socket).await?;
+                match client.request(IpcRequest::IndexRebuild).await? {
+                    IpcResponse::IndexRebuildResponse { stats } => {
+                        print!("{}", render_rebuild_stats(&stats));
+                        Ok(())
+                    }
+                    other => Err(unexpected_response("index_rebuild", other)),
+                }
+            }
+        },
     }
 }
 
@@ -311,6 +351,26 @@ fn tail_audit(path: &Path, count: usize) -> Result<(), CliError> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// 索引状态 → 输出（T3：files/symbols/last_scan/root；`last_scan` None →
+/// `never`——诚实：尚未扫描，不伪造时刻）。
+fn render_index_status(status: &IndexStatusDto) -> String {
+    format!(
+        "files: {}\nsymbols: {}\nlast_scan: {}\nroot: {}\n",
+        status.files,
+        status.symbols,
+        status.last_scan.as_deref().unwrap_or("never"),
+        status.root,
+    )
+}
+
+/// 重建统计 → 输出（T3：单行；elapsed 毫秒）。
+fn render_rebuild_stats(stats: &ScanStatsDto) -> String {
+    format!(
+        "rebuilt: files={} symbols={} elapsed={}ms\n",
+        stats.files, stats.symbols, stats.elapsed_ms
+    )
 }
 
 /// `approve` 子命令解析结果（内部类型）。
@@ -533,6 +593,40 @@ mod tests {
     fn sanitize_for_table_escapes_control_chars() {
         assert_eq!(sanitize_for_table("a\nb\rc\td"), "a\\nb\\rc\\td");
         assert_eq!(sanitize_for_table("plain"), "plain");
+    }
+
+    #[test]
+    fn render_index_status_fields() {
+        // T3：files/symbols/last_scan/root 四字段（brief CLI 契约）。
+        let status = IndexStatusDto {
+            files: 2,
+            symbols: 5,
+            last_scan: Some("2026-12-25T00:00:00Z".to_owned()),
+            root: "/repo".to_owned(),
+        };
+        assert_eq!(
+            render_index_status(&status),
+            "files: 2\nsymbols: 5\nlast_scan: 2026-12-25T00:00:00Z\nroot: /repo\n"
+        );
+        // last_scan None → "never"（诚实：尚未扫描）。
+        let never = IndexStatusDto {
+            last_scan: None,
+            ..status
+        };
+        assert!(render_index_status(&never).contains("last_scan: never"));
+    }
+
+    #[test]
+    fn render_rebuild_stats_single_line() {
+        let stats = ScanStatsDto {
+            files: 2,
+            symbols: 5,
+            elapsed_ms: 373,
+        };
+        assert_eq!(
+            render_rebuild_stats(&stats),
+            "rebuilt: files=2 symbols=5 elapsed=373ms\n"
+        );
     }
 
     #[test]
