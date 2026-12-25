@@ -142,6 +142,10 @@ impl AgentCli {
     /// - `PiAcp` → `npx -y --package=pi-acp --package=@earendil-works/pi-coding-agent pi-acp`
     ///   （T0 spike §启动命令钉扎；npx 冷启动首次下载包——initialize 30s
     ///   超时覆盖；e2e 脚本预热 npx 缓存）。
+    ///   **Windows 平台注记（e2e 实证）**：命令名 = `npx.cmd`——npm 的
+    ///   `npx` 在 Windows 是批处理文件，`CreateProcess` 不按 PATHEXT 解析
+    ///   裸名 `npx`（spawn 报 "program not found"；e2e_phase1_smoke 首跑
+    ///   钉扎）。unix：`npx`（shell 包装脚本，execvp 直接可用）。
     /// - `OpenCode` → Windows：`%LOCALAPPDATA%\Programs\ai.opencode.desktop\
     ///   opencode-cli.exe acp`（T0 handoff：bundled CLI 不在 PATH；
     ///   LOCALAPPDATA 缺失 → 裸名 spawn 失败诚实报 IO 错误）；
@@ -150,15 +154,23 @@ impl AgentCli {
     #[must_use]
     pub fn resolve(&self) -> (String, Vec<String>) {
         match self {
-            Self::PiAcp => (
-                "npx".to_owned(),
-                vec![
-                    "-y".to_owned(),
-                    "--package=pi-acp".to_owned(),
-                    "--package=@earendil-works/pi-coding-agent".to_owned(),
-                    "pi-acp".to_owned(),
-                ],
-            ),
+            Self::PiAcp => {
+                // Windows：`npx.cmd`（批处理；CreateProcess 不解析 PATHEXT
+                // 裸名——e2e 实证，见 resolve 文档）。unix：`npx`。
+                #[cfg(windows)]
+                let command = "npx.cmd";
+                #[cfg(not(windows))]
+                let command = "npx";
+                (
+                    command.to_owned(),
+                    vec![
+                        "-y".to_owned(),
+                        "--package=pi-acp".to_owned(),
+                        "--package=@earendil-works/pi-coding-agent".to_owned(),
+                        "pi-acp".to_owned(),
+                    ],
+                )
+            }
             Self::OpenCode => {
                 #[cfg(windows)]
                 {
@@ -1127,6 +1139,11 @@ mod tests {
     #[test]
     fn pi_acp_resolves_to_npx_spike_command() {
         let (command, args) = AgentCli::PiAcp.resolve();
+        // Windows：`npx.cmd`（批处理文件；CreateProcess 不解析 PATHEXT 裸名
+        // ——e2e_phase1_smoke 首跑 "program not found" 实证）。unix：`npx`。
+        #[cfg(windows)]
+        assert_eq!(command, "npx.cmd");
+        #[cfg(not(windows))]
         assert_eq!(command, "npx");
         assert_eq!(
             args,
