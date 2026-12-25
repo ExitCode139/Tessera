@@ -476,7 +476,24 @@ impl ApprovalBridge {
                     .clone()
                     .expect("队首执行前必已决策（Phase 2/级联检查保证）");
                 let PermissionAction::Inject { pane, text } = &record.action else {
-                    unreachable!("队首仅 Inject 入队（request_permission 保证）")
+                    // 防御分支（fix round Minor 1）：结构上不可达（仅 Inject 入队
+                    // + 级联仅推进已决策队首），但产品代码不留 panic 路径——
+                    // 诚实日志 + 消费损坏记录 + 出队（保持「队首 ∈ pending」
+                    // 不变量，否则下次 resolve 在 `expect` 处 panic——不变量
+                    // 只是被推迟而非消除）+ 级联终止（损坏记录无可执行文本；
+                    // 后继已决策队首待下次该 pane resolve 推进）。
+                    tracing::error!(
+                        approval = ?cursor,
+                        "pending record is not Inject-class at queue head (structurally unreachable); consuming to preserve queue invariant"
+                    );
+                    self.pending.remove(&cursor);
+                    for queue in self.queues.values_mut() {
+                        if let Some(pos) = queue.iter().position(|queued| *queued == cursor) {
+                            queue.remove(pos);
+                        }
+                    }
+                    self.queues.retain(|_, queue| !queue.is_empty());
+                    break;
                 };
                 (pane.clone(), text.clone(), decision)
             };
@@ -515,5 +532,132 @@ impl ApprovalBridge {
         } else {
             Err(failures.join("; "))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (fix round Minor 1): cascade defensive branch
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// 记录注入的 mock 后端（tests/bridge.rs 同模式）。
+    #[derive(Default)]
+    struct MockBackend {
+        inputs: Arc<Mutex<Vec<(PaneId, String)>>>,
+        calls: AtomicUsize,
+    }
+
+    impl SessionBackend for MockBackend {
+        fn list_panes(&self) -> Pin<Box<dyn Future<Output = Vec<PaneId>> + Send + '_>> {
+            Box::pin(async move { Vec::new() })
+        }
+
+        fn send_input(
+            &self,
+            pane: &PaneId,
+            text: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            let pane = pane.clone();
+            let text = text.to_owned();
+            let inputs = Arc::clone(&self.inputs);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                inputs.lock().unwrap().push((pane, text));
+                Ok(())
+            })
+        }
+    }
+
+    /// Minor 1（fix round）：级联队首的**损坏 pending 记录**（非 Inject）——
+    /// 结构上不可达（仅 Inject 入队 + 级联仅推进已决策队首），但产品代码
+    /// 不得留 panic 路径：防御性 consume + 出队 + 日志，队列不变量保持
+    /// （否则下次 resolve 在 `expect` 处 panic——不变量只是被推迟而非消除）。
+    /// 构造：id2 先决策（非队首 → 等待）→ 白盒改写其 action 为 FsWrite →
+    /// resolve(id1) 级联推进到 id2 → 解构命中损坏记录。
+    /// RED（修复前）：`unreachable!()` panic。
+    #[tokio::test]
+    async fn cascade_defensive_consume_on_non_inject_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let inputs: Arc<Mutex<Vec<(PaneId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut bridge = ApprovalBridge::new(
+            Box::new(MockBackend {
+                inputs: Arc::clone(&inputs),
+                calls: AtomicUsize::new(0),
+            }),
+            AuditChainLog::open_file(dir.join("audit.jsonl")).expect("open audit"),
+        );
+        let source = AgentSource {
+            agent: "unit-test".to_owned(),
+            session: None,
+        };
+
+        // 两条 Inject 审批（同 pane 队列 [id1, id2]）。
+        let id1 = bridge
+            .request_permission(
+                PermissionAction::Inject {
+                    pane: "pane-1".to_owned(),
+                    text: "cmd1".to_owned(),
+                },
+                source.clone(),
+            )
+            .expect("request id1");
+        let id2 = bridge
+            .request_permission(
+                PermissionAction::Inject {
+                    pane: "pane-1".to_owned(),
+                    text: "cmd2".to_owned(),
+                },
+                source,
+            )
+            .expect("request id2");
+
+        // id2 先决策（非队首 → 决策记录、等待）。
+        bridge
+            .resolve(id2, ApprovalDecision::Approve)
+            .await
+            .expect("resolve id2");
+        // 损坏构造：id2 的 action → FsWrite（生产代码不可达——仅白盒）。
+        bridge.pending.get_mut(&id2).expect("id2 pending").action = PermissionAction::FsWrite {
+            path: PathBuf::from("/tmp/x"),
+        };
+
+        // resolve(id1) → 级联执行 id1 → 队首推进到 id2（已决策）→ 解构命中
+        // 损坏记录 → 防御分支（修复前：panic）。
+        bridge
+            .resolve(id1, ApprovalDecision::Approve)
+            .await
+            .expect("resolve id1 must not panic");
+
+        // 防御性消费：pending 空 + 队列排空（不变量保持）。
+        assert!(
+            bridge.pending.is_empty(),
+            "corrupted record must be consumed"
+        );
+        assert!(bridge.queues.is_empty(), "queue must be drained");
+        // id1 正常执行（cmd1 注入落 mock 后端）。
+        let seen = inputs.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|(p, t)| p == "pane-1" && t == "cmd1"),
+            "id1 must execute: {seen:?}"
+        );
+        // 不变量后续验证：再次 resolve 不 panic（未知 id → Err 路径）。
+        let _ = bridge.resolve(id1, ApprovalDecision::Approve).await;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
