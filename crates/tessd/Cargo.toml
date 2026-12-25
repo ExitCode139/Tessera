@@ -7,6 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+# 测试用脚本化 ACP server 二进制（T4B：daemon_agent.rs 宿主集成测试；与
+# `crates/acp/tests/common/fake_agent_bin` 同源 + T4B 标记文件增量）。显式
+# [[bin]] 指向 tests/ 下路径（cargo 自动发现只扫 tests/*/main.rs 一层，
+# 本路径两层不会被误认为测试目标）。
+[[bin]]
+name = "fake-agent"
+path = "tests/common/fake_agent_bin/main.rs"
+
 [dependencies]
 # ACP v1 客户端（T4B brief：`crates/tessd/Cargo.toml` + acp 依赖）——
 # `agent_host` 消费（spawn/initialize/new_session/prompt_owned/
@@ -23,6 +31,11 @@ session = { path = "../session" }
 # `net`：Windows 命名管道 bind 失败分类探针（ClientOptions，见 `daemon`）。
 # `fs`：T4B agent_host FsWrite 审批后宿主履约写盘（tokio::fs::write）。
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net", "fs"] }
+# `fake-agent` [[bin]] 目标（tests/common/fake_agent_bin——T4B 宿主集成测试）
+# 需要 serde_json；dev-dependencies **不**适用于 bin 目标（仅 test/example/
+# bench）——acp 侧同一原因列于 [dependencies]（先例）。workspace lock 既有
+# 版本，无新增包。
+serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -33,8 +46,8 @@ clap = { version = "4", features = ["derive"] }
 assert_cmd = "2"
 predicates = "3"
 # MCP 握手 JSON-RPC 断言 + 审计 JSONL 解析（T9 Step 0 测试；T7 报告 §8#7
-# "无消费者不预声明"——现有消费者，按约添加）。
-serde_json = "1"
+# "无消费者不预声明"——现有消费者，按约添加）。serde_json 已升 [dependencies]
+# （fake-agent [[bin]] 目标需要；dev 目标自动继承）。
 session = { path = "../session" }
 # `default_socket_path` 同步核验（T8 §7.1）：仅测试目标，无运行时耦合
 # （依赖方向 tessd ← tess 不构成环：tess 只依赖 protocol）。
