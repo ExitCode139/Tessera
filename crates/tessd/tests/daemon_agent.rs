@@ -271,6 +271,84 @@ async fn permission_during_prompt_reject_no_injection() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b/1c. fix round：approve 无 allow 类选项的诚实分离 + prompt 状态守卫
+// ---------------------------------------------------------------------------
+
+/// Important 1（fix round）：用户 **approve** + agent 仅提供 reject 类选项
+/// → agent 收到**诚实错误应答**（不是被选中的 reject 选项——用户意图不得
+/// 在 agent 侧反转为拒绝）；审计仍记录用户的 approve（决策与 agent 侧结果
+/// 诚实分离）；无崩溃（prompt 正常收尾）。
+/// RED（修复前）：`options.first()` 兜底 → agent 收到 reject_once **选中**
+/// （标记文件含 outcome.optionId）。
+#[tokio::test]
+async fn approve_with_only_reject_options_yields_honest_error() {
+    let h = Harness::new(true).await;
+    let id = h.spawn("perm_reject_only").await;
+    h.host.prompt(&id, "go").expect("prompt dispatch");
+    let approval = h
+        .wait_for_approval(TIMEOUT)
+        .await
+        .expect("permission approval should appear");
+    // Inject 类（execute → pane-1）：审批创建不受选项类别影响。
+    assert_eq!(approval.pane, "pane-1");
+
+    h.resolve(approval.id, ApprovalDecision::Approve).await;
+
+    // agent 收到 error 应答帧（标记文件 = 原始应答行）——非选项选中。
+    let marker = h.wait_for_marker(907, TIMEOUT).await;
+    assert!(
+        marker.contains("\"error\""),
+        "agent must receive an error response: {marker}"
+    );
+    assert!(
+        !marker.contains("outcome"),
+        "must NOT select any option (user intent must not invert): {marker}"
+    );
+    // 审计记录用户的实际决策（approve）——与 agent 侧结果诚实分离。
+    let decided = h.audit_lines().iter().any(|v| {
+        v["kind"] == "permission_decision"
+            && v["payload"]["permission_decision"]["decision"] == "approve"
+    });
+    assert!(decided, "audit must record the user's approve decision");
+    // 无崩溃：审批已消费（pending 清空）。
+    assert!(
+        h.wait_for_approval(Duration::from_millis(500))
+            .await
+            .is_none(),
+        "approval must be consumed after resolve"
+    );
+
+    h.host.stop_all().await;
+}
+
+/// Minor 7（fix round）：prompt 投递给 **Stopping** 状态 agent → 诚实错误
+/// （修复前无条件翻回 Running + Ok——CLI 会对已在关停的 agent 报告
+/// "prompt accepted"，cosmetic race）。竞态窗口：常驻任务可能已退出并自
+/// 移除 → `UnknownAgent` 同为诚实错误；两者皆可接受，唯 `Ok` 不可接受。
+#[tokio::test]
+async fn prompt_to_stopping_agent_is_rejected() {
+    let h = Harness::new(true).await;
+    let id = h.spawn("full").await;
+    h.host.stop(&id).expect("stop dispatch");
+
+    let result = h.host.prompt(&id, "too late");
+    assert!(
+        result.is_err(),
+        "prompt to a stopping agent must be rejected, got {result:?}"
+    );
+    // 条目若仍在（常驻任务尚未退出），状态必须保持 Stopping（不得翻回）。
+    if let Some(agent) = h.host.list().into_iter().find(|a| a.id == id) {
+        assert!(
+            matches!(agent.state, protocol::ipc::AgentStateDto::Stopping),
+            "state must not flip back to Running: {:?}",
+            agent.state
+        );
+    }
+
+    h.host.stop_all().await;
+}
+
+// ---------------------------------------------------------------------------
 // 3. FsWrite hold 回路
 // ---------------------------------------------------------------------------
 

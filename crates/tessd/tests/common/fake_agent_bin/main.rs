@@ -12,6 +12,14 @@
 //! 复用契约（场景表、flags、退出码）见 `crates/acp/src/lib.rs` 模块文档与
 //! task-4A-report.md。
 //!
+//! **漂移警告（fix round Minor 5）**：本副本与 `crates/acp/tests/common/
+//! fake_agent_bin` 为**双份拷贝**（无共享源——全量共享重构 = 已记录的已知
+//! 成本 / T8 候选）。新增场景须**同步两份**，否则消费方测试会跑到错包
+//! fixture（T4B e2e run 3 实证：workspace [[bin]] 同名冲突即此形态的极端
+//! 版本）。当前已知差异：本副本带 `await_result_marked` 标记文件增量
+//! （tessd 宿主集成测试消费）；acp 副本带 `fs_scope`（lib scope 判别测试
+//! 消费）。
+//!
 //! 用法：`fake-agent <scenario> [--pid-file <path>] [--fs-dir <path>]`
 //!
 //! 退出码：0 = stdin EOF 干净退出；2 = 用法错误；3 = `exit_mid` 场景中途退出。
@@ -163,9 +171,11 @@ impl Agent {
                 "session/new" => {
                     self.on_new_session(id, &mut out, &mut session_id);
                     if self.scenario == "permission" {
-                        // 主动 permission 请求（session/new 之后、prompt 之前）：
-                        // 库 API 为 `&mut self`，prompt await 期间无法并发调用
-                        // respond_permission，故测试经此顺序路径钉扎往返。
+                        // 主动 permission 请求（session/new 之后、prompt 之前）。
+                        // 历史注记：T4A 时库 API 为 `&mut self`（prompt await
+                        // 期间无法并发应答，故走此顺序路径）；fix round 更正——
+                        // 裁决 #1 后 respond_permission 为 `&self`，并发形态由
+                        // `prompt_permission` 场景钉扎（prompt 期间发射 + 并发应答）。
                         let perm_id = self.request(
                             &mut out,
                             900,
@@ -238,7 +248,7 @@ impl Agent {
         }
         *session_id = "sess-1".to_string();
         let mut result = json!({"sessionId": *session_id});
-        if self.scenario == "startup_info" {
+        if self.scenario == "startup_info" || self.scenario == "startup_meta" {
             result["_meta"] = json!({"piAcp": {"startupInfo": STARTUP_INFO}});
         }
         write_frame(out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -285,6 +295,12 @@ impl Agent {
             "startup_info" => {
                 // 首块 = startupInfo 逐字（client 应过滤），次块为真实回答。
                 self.chunk(out, &session_id, STARTUP_INFO);
+                self.chunk(out, &session_id, "real answer");
+            }
+            "startup_meta" => {
+                // T4B accessor 测试用：session/new 响应携带 _meta.piAcp.startupInfo
+                // 但**不发** startup chunk——lib 过滤 map 永不被 match 移除，
+                // match-only 约定读取确定性（绕开 chunk/响应处理时序竞态）。
                 self.chunk(out, &session_id, "real answer");
             }
             "fs" => {
@@ -396,6 +412,35 @@ impl Agent {
                     }),
                 );
                 std::process::exit(3);
+            }
+            "perm_reject_only" => {
+                // fix round Important 1 钉扎：agent 仅提供 **reject 类**选项
+                // （无 allow_once/allow_once）。用户 approve → 宿主不得选中
+                // reject 选项（用户意图反转）——诚实错误应答（标记文件 =
+                // 原始应答行，含 error 帧）。execute 类 toolCall → 宿主分类
+                // Inject（审批创建不受选项类别影响）。
+                let perm_id = self.request(
+                    out,
+                    907,
+                    "session/request_permission",
+                    json!({
+                        "sessionId": session_id,
+                        "toolCall": {
+                            "toolCallId": "tc-reject-only-1",
+                            "kind": "execute",
+                            "title": "run command",
+                            "rawInput": {"command": "echo T4B_REJECT_ONLY_PROBE"}
+                        },
+                        "options": [
+                            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                            {"optionId": "reject_always", "name": "Reject always", "kind": "reject_always"}
+                        ]
+                    }),
+                );
+                // 原始应答行落标记文件（error 帧亦写入——await_result_marked
+                // 语义）；结果帧无 outcome.optionId（宿主错误应答路径）。
+                let _ = self.await_result_marked(lines, perm_id, &self.fs_dir);
+                self.chunk(out, &session_id, "permission handled");
             }
             "full" => {
                 self.chunk(out, &session_id, "Hello");

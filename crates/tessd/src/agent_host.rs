@@ -224,6 +224,13 @@ pub enum AgentHostError {
     },
     /// 未知 agent id（stop / prompt；CLI exit 1 路径）。
     UnknownAgent(String),
+    /// agent 正在停止（fix round Minor 7：prompt 投递给 Stopping 状态 agent
+    /// → 诚实错误——修复前无条件翻回 Running，CLI 会对已在关停的 agent
+    /// 报告 "prompt accepted"，cosmetic race）。
+    AgentStopping {
+        /// agent id。
+        id: String,
+    },
 }
 
 impl fmt::Display for AgentHostError {
@@ -232,6 +239,9 @@ impl fmt::Display for AgentHostError {
             Self::Spec(msg) => write!(f, "{msg}"),
             Self::Startup { id, cause } => write!(f, "agent {id} startup failed: {cause}"),
             Self::UnknownAgent(id) => write!(f, "unknown agent: {id}"),
+            Self::AgentStopping { id } => {
+                write!(f, "agent {id} is stopping; prompt rejected")
+            }
         }
     }
 }
@@ -325,6 +335,26 @@ impl AgentRegistry {
         Ok(())
     }
 
+    /// Prompt 投递（fix round Minor 7）：**Stopping** 状态 agent → 诚实错误
+    /// （常驻任务已在退出路径；翻回 Running 是 cosmetic race）。竞态窗口：
+    /// 常驻任务可能已退出并自移除 → `UnknownAgent`（同为诚实错误）。
+    fn send_prompt(&self, id: &str, text: String) -> Result<(), AgentHostError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .agents
+            .get_mut(id)
+            .ok_or_else(|| AgentHostError::UnknownAgent(id.to_owned()))?;
+        if matches!(entry.info.state, AgentStateDto::Stopping) {
+            return Err(AgentHostError::AgentStopping { id: id.to_owned() });
+        }
+        if entry.cmd_tx.send(AgentCommand::Prompt { text }).is_err() {
+            guard.agents.remove(id);
+            return Err(AgentHostError::UnknownAgent(id.to_owned()));
+        }
+        entry.info.state = AgentStateDto::Running;
+        Ok(())
+    }
+
     /// 常驻任务自移除（退出清理）。
     fn remove(&self, id: &str) {
         self.state
@@ -400,9 +430,17 @@ impl AgentHost {
 
         // 启动三联（继承项 #2：宿主侧 30s 超时；npx 冷启动下载覆盖于
         // initialize）。失败 → client drop（树 kill）+ Startup（fail-fast）。
+        // fs_read_root = agent cwd（fix round Important 2：lib scope 强制——
+        // 越界 FsRead → 诚实错误应答、不读盘；生产恒 scoped）。
         let mut client = timeout_or(
             STARTUP_TIMEOUT,
-            AcpClient::spawn(&command, &arg_refs, Some(&cwd), caps),
+            AcpClient::spawn_with_fs_read_root(
+                &command,
+                &arg_refs,
+                Some(&cwd),
+                caps,
+                Some(cwd.clone()),
+            ),
             &id,
             "spawn",
         )
@@ -479,14 +517,10 @@ impl AgentHost {
 
     /// 发送 prompt（投递语义——e2e / `tess agent prompt` 驱动）。prompt
     /// 在途 → 常驻任务 warn + 忽略（单 prompt 不变量，v1 无排队）。
+    /// **Stopping** 状态 → [`AgentHostError::AgentStopping`]（fix round
+    /// Minor 7：诚实错误，不翻状态）。
     pub fn prompt(&self, id: &str, text: &str) -> Result<(), AgentHostError> {
-        self.registry.send_command(
-            id,
-            AgentCommand::Prompt {
-                text: text.to_owned(),
-            },
-            AgentStateDto::Running,
-        )
+        self.registry.send_prompt(id, text.to_owned())
     }
 
     /// daemon 关停：全部 agent 投递 Stop + await 常驻任务退出（确定性拆除；
@@ -638,11 +672,18 @@ async fn run_agent(args: RunArgs) {
                         .route(request_id, params)
                         .await;
                     }
-                    Some(AgentRequest::FsRead(_, params)) => {
-                        // T4A：lib 自动读取 + 应答（fs_read 能力通告）；宿主
-                        // 审计 = 尽力观测（应答已发生，无法追溯拒绝——诚实
-                        // 日志；scope 强制未实施见模块文档）。
-                        let summary = format!("path={}", params.path.display());
+                    Some(AgentRequest::FsRead(_, params, scope_denial)) => {
+                        // T4A：lib 自动读取 + 应答（fs_read 能力通告）。
+                        // fix round Important 2：lib 按 fs_read_root scope 门控
+                        // （越界 → 错误应答、不读盘）；宿主审计**诚实记录
+                        // scope 结果**（allow：path / deny：path + 原因）。
+                        let summary = match scope_denial {
+                            Some(reason) => format!(
+                                "path={} (scope DENIED: {reason})",
+                                params.path.display()
+                            ),
+                            None => format!("path={}", params.path.display()),
+                        };
                         if let Err(e) =
                             bridge.lock().await.log_tool_call(&id, "fs.read_text_file", &summary, None)
                         {
@@ -731,13 +772,10 @@ async fn run_agent(args: RunArgs) {
                                     // 处理时序竞态（startup 块先于 new_session meta
                                     // 落存到达 → 穿透）。宿主侧第二道防线：宿主消费
                                     // updates 在 new_session 返回之后（确定性）——
-                                    // 逐字比对 take-on-read 抑制（继承裁决 #5：
-                                    // startup-info 零泄漏用户面）。
-                                    if client
-                                        .take_startup_info(&n.session_id)
-                                        .as_deref()
-                                        == Some(text.text.as_str())
-                                    {
+                                    // match-only 抑制（fix round Minor 2：仅逐字
+                                    // match 移除条目，前置非 match 块不解除防线；
+                                    // 继承裁决 #5：startup-info 零泄漏用户面）。
+                                    if client.match_startup_info(&n.session_id, &text.text) {
                                         tracing::debug!(
                                             agent = %id,
                                             "startup-info chunk suppressed (host-side race guard)"
@@ -1023,7 +1061,11 @@ async fn handle_decision(client: &AcpClient, item: PendingItem, decision: Approv
     match item.kind {
         PendingKind::Permission { options } => {
             let option_id = match decision {
-                // approve：AllowOnce > AllowAlways > 首选项（兜底记录）。
+                // approve：AllowOnce > AllowAlways。**无 allow 类选项 → None**
+                // （Important 1 / fix round：修复前 `options.first()` 兜底会在
+                // agent 仅提供 reject 类选项时选中 reject——用户 approve 在
+                // agent 侧变成拒绝，而审计记录 approve（意图反转）。现在落入
+                // 下方诚实错误应答；审计仍记录用户实际决策）。
                 ApprovalDecision::Approve => options
                     .iter()
                     .find(|(_, kind)| *kind == PermissionOptionKind::AllowOnce)
@@ -1031,8 +1073,7 @@ async fn handle_decision(client: &AcpClient, item: PendingItem, decision: Approv
                         options
                             .iter()
                             .find(|(_, kind)| *kind == PermissionOptionKind::AllowAlways)
-                    })
-                    .or_else(|| options.first()),
+                    }),
                 // reject：RejectOnce > RejectAlways；无 reject 选项 →
                 // None（错误应答——schema Cancelled 语义专用于 prompt
                 // 取消，记录于 report）。
@@ -1052,17 +1093,17 @@ async fn handle_decision(client: &AcpClient, item: PendingItem, decision: Approv
                     }
                 }
                 None => {
-                    // agent 未提供对应选项 → 诚实错误应答（记录于 report）。
-                    tracing::warn!(
-                        decision = ?decision,
-                        "agent offered no matching permission option; rejecting via error response"
-                    );
-                    let _ = client
-                        .reject_permission(
-                            item.request_id,
-                            "agent offered no matching permission option",
-                        )
-                        .await;
+                    // agent 未提供对应类别选项 → 诚实错误应答（记录于 report）。
+                    // approve 无 allow 类（Important 1）与 reject 无 reject 类
+                    // 同一机制：错误帧送达 agent，不伪造选项选中。
+                    let reason = match decision {
+                        ApprovalDecision::Approve => {
+                            "agent offered no allow-class permission option (user approved; honest error to agent)"
+                        }
+                        ApprovalDecision::Reject => "agent offered no matching permission option",
+                    };
+                    tracing::warn!(decision = ?decision, "{reason}");
+                    let _ = client.reject_permission(item.request_id, reason).await;
                 }
             }
         }
