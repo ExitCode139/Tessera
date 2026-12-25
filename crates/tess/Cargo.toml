@@ -16,7 +16,9 @@ protocol = { path = "../protocol" }
 serde_json = "1"
 # 单线程运行时足够（CLI 单连接顺序请求）；`#[tokio::main(flavor =
 # "current_thread")]`。tokio net/sync 等特性由 protocol 的 tokio 依赖提供。
-tokio = { version = "1", features = ["rt", "macros"] }
+# `time`：T4B `agent stop` 客户端侧轮询（deadline + sleep——投递语义的
+# 确定性输出求法）。
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 
 [dev-dependencies]
 # UI 层测试（R7 红线）：启动真实 tess 二进制。

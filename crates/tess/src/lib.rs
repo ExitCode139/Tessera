@@ -9,6 +9,9 @@
 //!   工具，**不经 IPC**：verify 重算哈希链，tail 展示最后 N 条记录）；
 //! - `tess index status|rebuild`：代码库索引状态 / 触发全量重建（T3——
 //!   经 IPC，守护进程需存活且配置 `--workspace`；缺席 → 结构化错误）。
+//! - `tess agent list|stop|prompt`：ACP agent 管理（T4B——经 IPC
+//!   `AgentList`/`AgentStop`/`AgentPrompt`；stop 为投递语义，CLI 客户端侧
+//!   轮询 list ~5s 帽求确定性输出；prompt 接受即返回——执行归宿主）。
 //!
 //! 全部 IPC 命令经 [`protocol::ipc::IpcClient`] 与 tessd 守护进程通信——
 //! CLI 是**用户工具**，不是 agent。
@@ -47,7 +50,10 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use protocol::ApprovalDecision;
 use protocol::bridge::PendingApprovalSummary;
-use protocol::ipc::{IndexStatusDto, IpcClient, IpcError, IpcRequest, IpcResponse, ScanStatsDto};
+use protocol::ipc::{
+    AgentInfoDto, AgentStateDto, IndexStatusDto, IpcClient, IpcError, IpcRequest, IpcResponse,
+    ScanStatsDto,
+};
 
 /// tess 命令行接口。
 #[derive(Debug, Parser)]
@@ -88,6 +94,39 @@ pub enum Command {
         /// status / rebuild 子命令。
         #[command(subcommand)]
         action: IndexAction,
+    },
+    /// ACP agent 管理（T4B）：`agent list` / `agent stop <id>` /
+    /// `agent prompt <id> <text>`。经 IPC——守护进程需存活（agent 宿主
+    /// 恒接线：零 `--agent` 亦 `agent list` = 空表）。
+    Agent {
+        /// list / stop / prompt 子命令。
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+}
+
+/// `tess agent` 子命令（T4B）。
+#[derive(Debug, Subcommand)]
+pub enum AgentAction {
+    /// 列出运行中 agent（daemon 注册表快照；空 → `no agents`——合法查询，
+    /// 非错误）。
+    List,
+    /// 停止 agent `<id>`。停止为**投递语义**（宿主异步执行优雅关闭）；
+    /// CLI 客户端侧轮询 list（~5s 帽）求确定性输出：消失 → `stopped`；
+    /// 超时仍列 → `stopping`（诚实报告，不伪造完成）。未知 id → daemon
+    /// 错误 → exit 1。
+    Stop {
+        /// agent id（`tess agent list` 的 ID 列）。
+        id: String,
+    },
+    /// 向 agent `<id>` 发送 prompt（**异步**：接受即返回——执行归宿主常驻
+    /// 任务；本命令不等待 prompt 完成）。prompt 文本不进工具调用审计
+    /// （args 只携带 id——内容边界 §9.2 保守）。
+    Prompt {
+        /// agent id。
+        id: String,
+        /// prompt 文本。
+        text: String,
     },
 }
 
@@ -296,6 +335,15 @@ pub async fn run(socket: &Path, command: Command) -> Result<(), CliError> {
                 }
             }
         },
+        Command::Agent { action } => match action {
+            AgentAction::List => {
+                let agents = list_agents(socket).await?;
+                print!("{}", render_agents(&agents));
+                Ok(())
+            }
+            AgentAction::Stop { id } => stop_agent(socket, &id).await,
+            AgentAction::Prompt { id, text } => prompt_agent(socket, &id, &text).await,
+        },
     }
 }
 
@@ -461,6 +509,70 @@ async fn resolve_approval(
     }
 }
 
+/// `AgentList` → agent 摘要（T4B；daemon 注册表快照，id 升序由源保证）。
+async fn list_agents(socket: &Path) -> Result<Vec<AgentInfoDto>, CliError> {
+    let client = connect(socket).await?;
+    match client.request(IpcRequest::AgentList).await? {
+        IpcResponse::AgentList { agents } => Ok(agents),
+        other => Err(unexpected_response("agent_list", other)),
+    }
+}
+
+/// `AgentStop` → 宿主投递停止请求（T4B）；CLI 客户端侧轮询 list（同一连接
+/// 顺序请求——[`IpcClient::request`] `&self`）~5s 帽求确定性输出：
+/// agent 消失 → `stopped`；超时仍列 → `stopping`（诚实报告——宿主优雅
+/// 关闭可能慢于帽，不伪造完成）。
+///
+/// 审计注记：每次轮询 = 一次 `agent.list` ToolCall 记录（只读臂约定，
+/// fail-closed）——5s 帽 × 500ms 间隔 ≤ ~10 条；审计噪声可接受（追加日志，
+/// 非正确性影响；记录于 task-4B-report.md）。
+async fn stop_agent(socket: &Path, id: &str) -> Result<(), CliError> {
+    let client = connect(socket).await?;
+    match client
+        .request(IpcRequest::AgentStop { id: id.to_owned() })
+        .await?
+    {
+        IpcResponse::AgentStopped => {}
+        other => return Err(unexpected_response("agent_stopped", other)),
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match client.request(IpcRequest::AgentList).await? {
+            IpcResponse::AgentList { agents } => {
+                if !agents.iter().any(|a| a.id == id) {
+                    println!("agent {id}: stopped");
+                    return Ok(());
+                }
+            }
+            other => return Err(unexpected_response("agent_list", other)),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            println!("agent {id}: stopping (still listed after 5s)");
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// `AgentPrompt` → 宿主接受 prompt 投递（T4B；异步——执行归宿主常驻任务，
+/// 本响应不等待 prompt 完成）。
+async fn prompt_agent(socket: &Path, id: &str, text: &str) -> Result<(), CliError> {
+    let client = connect(socket).await?;
+    match client
+        .request(IpcRequest::AgentPrompt {
+            id: id.to_owned(),
+            text: text.to_owned(),
+        })
+        .await?
+    {
+        IpcResponse::AgentPromptAccepted => {
+            println!("agent {id}: prompt accepted");
+            Ok(())
+        }
+        other => Err(unexpected_response("agent_prompt_accepted", other)),
+    }
+}
+
 fn unexpected_response(expected: &str, got: IpcResponse) -> CliError {
     CliError::Ipc(IpcError::Protocol(format!(
         "expected {expected} response, got {got:?}"
@@ -536,6 +648,67 @@ fn sanitize_for_table(text: &str) -> String {
     text.replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+}
+
+/// agent 状态标签（[`AgentStateDto`] → 展示词）。
+fn agent_state_label(state: AgentStateDto) -> &'static str {
+    match state {
+        AgentStateDto::Running => "running",
+        AgentStateDto::Stopping => "stopping",
+    }
+}
+
+/// agent 摘要 → 表格（`ID`/`CLI`/`SESSION`/`STATE`/`COMMAND`，列宽按字符数
+/// 对齐，COMMAND 为末列——与 [`render_approvals`] 同一约定）。空 →
+/// `no agents`（合法查询——零 agent，非错误；CLI exit 0）。
+fn render_agents(agents: &[AgentInfoDto]) -> String {
+    if agents.is_empty() {
+        return "no agents\n".to_owned();
+    }
+    let id_w = "ID".len().max(
+        agents
+            .iter()
+            .map(|a| a.id.chars().count())
+            .max()
+            .unwrap_or(0),
+    );
+    let cli_w = "CLI".len().max(
+        agents
+            .iter()
+            .map(|a| a.cli.chars().count())
+            .max()
+            .unwrap_or(0),
+    );
+    let session_w = "SESSION".len().max(
+        agents
+            .iter()
+            .map(|a| a.session.as_deref().unwrap_or("-").chars().count())
+            .max()
+            .unwrap_or(0),
+    );
+    let state_w = "STATE".len().max(
+        agents
+            .iter()
+            .map(|a| agent_state_label(a.state).chars().count())
+            .max()
+            .unwrap_or(0),
+    );
+
+    let mut out = format!(
+        "{:<id_w$}  {:<cli_w$}  {:<session_w$}  {:<state_w$}  COMMAND\n",
+        "ID", "CLI", "SESSION", "STATE"
+    );
+    for a in agents {
+        out.push_str(&format!(
+            "{:<id_w$}  {:<cli_w$}  {:<session_w$}  {:<state_w$}  {}\n",
+            a.id,
+            a.cli,
+            a.session.as_deref().unwrap_or("-"),
+            agent_state_label(a.state),
+            sanitize_for_table(&a.command)
+        ));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -664,5 +837,64 @@ mod tests {
             parse_approve("1", Some("maybe")),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn render_agents_table_empty() {
+        // 零 agent = 合法查询（"no agents"——CLI exit 0，非错误）。
+        assert_eq!(render_agents(&[]), "no agents\n");
+    }
+
+    #[test]
+    fn render_agents_table_fields_and_order() {
+        let agents = vec![
+            AgentInfoDto {
+                id: "pi-acp-1".to_owned(),
+                cli: "pi-acp".to_owned(),
+                command: "npx -y pi-acp".to_owned(),
+                session: Some("sess-1".to_owned()),
+                state: AgentStateDto::Running,
+            },
+            AgentInfoDto {
+                id: "custom-2".to_owned(),
+                cli: "custom".to_owned(),
+                command: "agent --flag".to_owned(),
+                session: None,
+                state: AgentStateDto::Stopping,
+            },
+        ];
+        let out = render_agents(&agents);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        // 表头：ID/CLI/SESSION/STATE/COMMAND（COMMAND 末列）。
+        assert!(lines[0].starts_with("ID"));
+        assert!(lines[0].contains("CLI"));
+        assert!(lines[0].contains("SESSION"));
+        assert!(lines[0].contains("STATE"));
+        assert!(lines[0].ends_with("COMMAND"));
+        // 行：session None → "-"；stopping 标签。
+        assert!(lines[1].contains("pi-acp-1"));
+        assert!(lines[1].contains("sess-1"));
+        assert!(lines[1].contains("running"));
+        assert!(lines[2].contains("-"));
+        assert!(lines[2].contains("stopping"));
+        // COMMAND 末列原样（换行消毒）。
+        assert!(lines[1].ends_with("npx -y pi-acp"));
+    }
+
+    #[test]
+    fn render_agents_command_newlines_sanitized() {
+        let agents = vec![AgentInfoDto {
+            id: "custom-1".to_owned(),
+            cli: "custom".to_owned(),
+            command: "agent\n--flag\tx".to_owned(),
+            session: None,
+            state: AgentStateDto::Running,
+        }];
+        let out = render_agents(&agents);
+        // 表格行稳定性：换行/制表符 → 字面序列（一行一 agent）。
+        assert_eq!(out.lines().count(), 2);
+        assert!(out.contains(r"\n"));
+        assert!(out.contains(r"\t"));
     }
 }

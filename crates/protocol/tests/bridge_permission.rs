@@ -154,8 +154,7 @@ async fn request_permission_inject_uses_injection_audit_and_fifo() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["kind"], "injection");
     assert_eq!(
-        entries[0]["payload"]["injection"]["command"],
-        "echo hi\n",
+        entries[0]["payload"]["injection"]["command"], "echo hi\n",
         "Inject action audits as Injection payload"
     );
     assert_eq!(
@@ -168,10 +167,7 @@ async fn request_permission_inject_uses_injection_audit_and_fifo() {
     assert_eq!(entries[0]["pane_id"], "pane-1");
 
     // resolve(approve)：队首执行 → send_input；决策审计 PermissionDecision{approve}。
-    bridge
-        .resolve(id, ApprovalDecision::Approve)
-        .await
-        .unwrap();
+    bridge.resolve(id, ApprovalDecision::Approve).await.unwrap();
     assert_eq!(
         *inputs.lock().unwrap(),
         vec![("pane-1".to_owned(), "echo hi\n".to_owned())],
@@ -180,7 +176,10 @@ async fn request_permission_inject_uses_injection_audit_and_fifo() {
     let entries = read_jsonl(&path);
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[1]["kind"], "permission_decision");
-    assert_eq!(entries[1]["payload"]["permission_decision"]["decision"], "approve");
+    assert_eq!(
+        entries[1]["payload"]["permission_decision"]["decision"],
+        "approve"
+    );
 
     let _ = std::fs::remove_file(&path);
 }
@@ -263,10 +262,7 @@ async fn request_permission_fs_write_pending_then_resolve() {
     assert_eq!(entries[0]["pane_id"], Value::Null, "no pane for FsWrite");
 
     // resolve(approve)：决策审计 + 消费（无 pane 队列——二次 resolve = unknown id）。
-    bridge
-        .resolve(id, ApprovalDecision::Approve)
-        .await
-        .unwrap();
+    bridge.resolve(id, ApprovalDecision::Approve).await.unwrap();
     let entries = read_jsonl(&path);
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[1]["kind"], "permission_decision");
@@ -284,7 +280,10 @@ async fn request_permission_fs_write_pending_then_resolve() {
         !target.exists(),
         "bridge must not write the file itself (host fulfills on decision)"
     );
-    let err = bridge.resolve(id, ApprovalDecision::Approve).await.unwrap_err();
+    let err = bridge
+        .resolve(id, ApprovalDecision::Approve)
+        .await
+        .unwrap_err();
     assert!(
         err.contains("unknown approval id"),
         "FsWrite approval consumed on decision (no queue): {err}"
@@ -362,10 +361,11 @@ async fn decision_broadcast_fires_for_inject_and_non_inject() {
         .resolve(inject_id, ApprovalDecision::Approve)
         .await
         .unwrap();
-    let (got_id, got_decision) = tokio::time::timeout(std::time::Duration::from_secs(2), decisions.recv())
-        .await
-        .expect("decision broadcast must arrive")
-        .expect("channel open");
+    let (got_id, got_decision) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), decisions.recv())
+            .await
+            .expect("decision broadcast must arrive")
+            .expect("channel open");
     assert_eq!(got_id, inject_id);
     assert_eq!(got_decision, ApprovalDecision::Approve);
 
@@ -373,10 +373,11 @@ async fn decision_broadcast_fires_for_inject_and_non_inject() {
         .resolve(fs_id, ApprovalDecision::Reject)
         .await
         .unwrap();
-    let (got_id, got_decision) = tokio::time::timeout(std::time::Duration::from_secs(2), decisions.recv())
-        .await
-        .expect("decision broadcast must arrive")
-        .expect("channel open");
+    let (got_id, got_decision) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), decisions.recv())
+            .await
+            .expect("decision broadcast must arrive")
+            .expect("channel open");
     assert_eq!(got_id, fs_id);
     assert_eq!(got_decision, ApprovalDecision::Reject);
 

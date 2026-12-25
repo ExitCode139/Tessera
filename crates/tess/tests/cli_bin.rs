@@ -19,6 +19,12 @@
 //!   （报告 broken seq）/ 源缺失 exit 1（IO 错）；`audit tail -n N` 输出
 //!   最后 N 条记录（JSON 行，时间序）。审计命令为本地文件工具——不经
 //!   IPC，无需守护进程（plain `#[test]`，无 tokio runtime）。
+//! - **agent 管理（T4B）**：`agent list`（无源 → "no agents" exit 0；有源
+//!   → 表格）/ `agent stop`（已知 id → "stopped" exit 0；未知 id / 无源 →
+//!   exit 1）/ `agent prompt`（accepted exit 0；缺参数 → usage exit 2）。
+//!   控制源 = [`MockAgentSource`]（stop 即移除——轮询快速收敛）；真实
+//!   agent 停止流程由 tessd/tests/daemon_agent.rs + e2e 覆盖（记录于
+//!   task-4B-report.md）。
 //!
 //! 进程内层（CLI 函数直调）见 `tests/cli.rs`。
 //!
@@ -41,8 +47,9 @@ use protocol::audit_v2::{
     AuditChainLog, AuditKind, AuditPayload, InjectionPayload, ToolCallPayload,
 };
 use protocol::ipc::{
-    IndexSource, IndexStatusDto, IpcClient, IpcRequest, IpcResponse, IpcServer, RepoStateDto,
-    ScanStatsDto, ServeOptions, SymbolDto, SymbolKindDto,
+    AgentControlSource, AgentInfoDto, AgentStateDto, IndexSource, IndexStatusDto, IpcClient,
+    IpcRequest, IpcResponse, IpcServer, RepoStateDto, ScanStatsDto, ServeOptions, SymbolDto,
+    SymbolKindDto,
 };
 use session::{PaneId, SessionBackend};
 
@@ -166,6 +173,19 @@ async fn setup() -> Harness {
 /// 同上 + 可选索引源（T3：`index status|rebuild` 成功路径——真实 fixture
 /// 仓库经 [`TestIndexSource`] 接线；`None` → "workspace not configured"）。
 async fn setup_with_index(index: Option<Arc<dyn IndexSource>>) -> Harness {
+    setup_inner(index, None).await
+}
+
+/// 同上 + 可选 agent 控制源（T4B：`agent list|stop|prompt` 成功路径——
+/// [`MockAgentSource`]；`None` → AgentList 空表 / stop+prompt 结构化错误）。
+async fn setup_with_agents(agents: Option<Arc<dyn AgentControlSource>>) -> Harness {
+    setup_inner(None, agents).await
+}
+
+async fn setup_inner(
+    index: Option<Arc<dyn IndexSource>>,
+    agents: Option<Arc<dyn AgentControlSource>>,
+) -> Harness {
     let nonce = unique_nonce();
     let socket_path = test_socket_path(&nonce);
     let audit_path = std::env::temp_dir().join(format!("tessera-t8b-audit-{nonce}.jsonl"));
@@ -189,7 +209,8 @@ async fn setup_with_index(index: Option<Arc<dyn IndexSource>>) -> Harness {
                 // T3：索引源可注入（setup_with_index）；joint 不接线。
                 index,
                 joint: None,
-                agents: None,
+                // T4B：agent 控制源可注入（setup_with_agents）。
+                agents,
             },
         )
         .expect("serve IPC server");
@@ -983,4 +1004,178 @@ async fn index_status_without_daemon_fails_clearly() {
         .code(1)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("connect").and(predicate::str::contains("tessd")));
+}
+
+// ---------------------------------------------------------------------------
+// T4B：`agent list|stop|prompt`（真实二进制 + 测试 IPC server；退出码契约
+// 钉扎：成功=0 / 对端拒绝=1 / usage=2）
+// ---------------------------------------------------------------------------
+
+/// agent 控制源 mock（T4B）：`stop` 从列表**移除**（CLI 客户端侧轮询快速
+/// 收敛——首次轮询即消失 → "stopped"，无 5s 帽等待）；未知 id → Err
+/// （→ [`IpcResponse::Error`] → exit 1）。
+struct MockAgentSource {
+    agents: Mutex<Vec<AgentInfoDto>>,
+}
+
+impl MockAgentSource {
+    fn new() -> Self {
+        Self {
+            agents: Mutex::new(vec![AgentInfoDto {
+                id: "pi-acp-1".to_owned(),
+                cli: "pi-acp".to_owned(),
+                command: "npx -y --package=pi-acp pi-acp".to_owned(),
+                session: Some("sess-1".to_owned()),
+                state: AgentStateDto::Running,
+            }]),
+        }
+    }
+}
+
+impl AgentControlSource for MockAgentSource {
+    fn list(&self) -> Vec<AgentInfoDto> {
+        self.agents.lock().unwrap().clone()
+    }
+
+    fn stop(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.agents.lock().unwrap();
+        let pos = guard
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| format!("unknown agent: {id}"))?;
+        guard.remove(pos);
+        Ok(())
+    }
+
+    fn prompt(&self, _id: &str, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn agent_list_without_source_renders_no_agents() {
+    // 无源（agents: None）→ 空表（合法查询——exit 0，非错误）。
+    let h = setup().await;
+    let args = args_with_socket(&h, &["agent", "list"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(out.status.success(), "agent list 应 exit 0：{:?}", out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "no agents",
+        "无源 → no agents"
+    );
+}
+
+#[tokio::test]
+async fn agent_list_renders_table() {
+    let source = Arc::new(MockAgentSource::new());
+    let h = setup_with_agents(Some(source)).await;
+    let args = args_with_socket(&h, &["agent", "list"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for field in ["ID", "CLI", "SESSION", "STATE", "COMMAND"] {
+        assert!(stdout.contains(field), "表头应含 {field}：{stdout}");
+    }
+    assert!(stdout.contains("pi-acp-1"), "应含 agent id：{stdout}");
+    assert!(stdout.contains("running"), "应含状态：{stdout}");
+    assert!(stdout.contains("sess-1"), "应含会话：{stdout}");
+}
+
+#[tokio::test]
+async fn agent_stop_known_id_reports_stopped() {
+    // stop 投递成功 + 轮询收敛（mock 源 stop 即移除）→ "stopped"，exit 0。
+    let source = Arc::new(MockAgentSource::new());
+    let h = setup_with_agents(Some(source)).await;
+    let args = args_with_socket(&h, &["agent", "stop", "pi-acp-1"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "agent stop 应 exit 0：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("agent pi-acp-1: stopped"),
+        "应报告 stopped"
+    );
+}
+
+#[tokio::test]
+async fn agent_stop_unknown_id_exit_1() {
+    // 源拒绝（未知 id）→ IpcResponse::Error → CliError::Ipc → exit 1。
+    let source = Arc::new(MockAgentSource::new());
+    let h = setup_with_agents(Some(source)).await;
+    let args = args_with_socket(&h, &["agent", "stop", "nope-9"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(
+        !out.status.success(),
+        "未知 id 应失败：{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.status.code(), Some(1), "对端拒绝 → exit 1");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nope-9"),
+        "错误应含 id"
+    );
+}
+
+#[tokio::test]
+async fn agent_stop_without_source_exit_1() {
+    // 无源（daemon 无 agent 宿主）→ 结构化错误 → exit 1。
+    let h = setup().await;
+    let args = args_with_socket(&h, &["agent", "stop", "x-1"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no agent control"),
+        "错误应说明无 agent 宿主"
+    );
+}
+
+#[tokio::test]
+async fn agent_prompt_accepted_exit_0() {
+    let source = Arc::new(MockAgentSource::new());
+    let h = setup_with_agents(Some(source)).await;
+    let args = args_with_socket(&h, &["agent", "prompt", "pi-acp-1", "hello"]);
+    let out = tokio::task::spawn_blocking(move || run_binary(&args))
+        .await
+        .expect("spawn_blocking")
+        .expect("二进制应可启动");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("agent pi-acp-1: prompt accepted"),
+        "应报告 accepted"
+    );
+}
+
+#[tokio::test]
+async fn agent_prompt_usage_exit_2() {
+    // 缺参数 → clap usage 错误 → exit 2（R7 退出码契约）。
+    let h = setup().await;
+    tess()
+        .args(args_with_socket(&h, &["agent", "prompt"]))
+        .assert()
+        .failure()
+        .code(2);
+    tess()
+        .args(args_with_socket(&h, &["agent", "prompt", "pi-acp-1"]))
+        .assert()
+        .failure()
+        .code(2);
 }

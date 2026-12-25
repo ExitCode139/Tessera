@@ -1518,6 +1518,7 @@ dependencies = [
 name = "tessd"
 version = "0.0.0"
 dependencies = [
+ "acp",
  "assert_cmd",
  "clap",
  "context",

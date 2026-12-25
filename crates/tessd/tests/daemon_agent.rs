@@ -219,7 +219,10 @@ async fn permission_during_prompt_approve_injects_and_responds() {
     // 注入落 mock 后端（bridge resolve 执行）。
     assert!(
         common::wait_until(
-            || h.inputs.lock().unwrap().contains(&("pane-1".to_owned(), "echo T4B_PROBE".to_owned())),
+            || h.inputs
+                .lock()
+                .unwrap()
+                .contains(&("pane-1".to_owned(), "echo T4B_PROBE".to_owned())),
             TIMEOUT
         )
         .await,
@@ -364,12 +367,16 @@ async fn agent_death_auto_rejects_pending_and_cleans_registry() {
         "pending record decision = null"
     );
     assert_eq!(
-        pending["payload"]["injection"]["command"], "echo T4B_EXIT_PROBE"
+        pending["payload"]["injection"]["command"],
+        "echo T4B_EXIT_PROBE"
     );
     // auto-reject 决策记录携带被决策动作文本（action = 注入命令）。
     let reject = lines
         .iter()
-        .find(|v| v["kind"] == "permission_decision" && v["payload"]["permission_decision"]["decision"] == "reject")
+        .find(|v| {
+            v["kind"] == "permission_decision"
+                && v["payload"]["permission_decision"]["decision"] == "reject"
+        })
         .expect("auto-reject decision record");
     assert_eq!(
         reject["payload"]["permission_decision"]["action"],
@@ -451,7 +458,10 @@ async fn allow_injection_gate_refuses_execute_permission() {
         marker.contains("injection disabled"),
         "gate refusal must reach agent: {marker}"
     );
-    assert!(marker.contains("error"), "gate refusal is an error response: {marker}");
+    assert!(
+        marker.contains("error"),
+        "gate refusal is an error response: {marker}"
+    );
     // 无审批创建（门在 bridge 之前——fail-closed 次序）。
     assert!(
         h.bridge.lock().await.list_pending().is_empty(),

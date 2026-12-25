@@ -260,7 +260,8 @@ async fn permission_round_trip() {
         vec!["allow_once".to_string(), "reject_once".to_string()]
     );
 
-    client.respond_permission(request_id, "allow_once")
+    client
+        .respond_permission(request_id, "allow_once")
         .await
         .expect("respond_permission");
 
@@ -394,9 +395,8 @@ async fn fs_write_held_for_approval_when_fs_write_approval() {
         tokio::pin!(prompt_fut);
 
         // 驱动 prompt 并等待被 hold 的 FsWrite（读自动履约，观测副本跳过）。
-        let (write_id, write_params) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            async {
+        let (write_id, write_params) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     tokio::select! {
                         req = requests.recv() => {
@@ -412,10 +412,9 @@ async fn fs_write_held_for_approval_when_fs_write_approval() {
                         }
                     }
                 }
-            },
-        )
-        .await
-        .expect("FsWrite must arrive during prompt");
+            })
+            .await
+            .expect("FsWrite must arrive during prompt");
         assert!(write_params.path.ends_with("out.txt"));
         assert_eq!(write_params.content, "fake wrote this");
 

@@ -707,9 +707,7 @@ impl AcpClient {
             Some(responder) => {
                 let result = match write_result {
                     Ok(()) => Ok(json!({})),
-                    Err(msg) => {
-                        Err(agent_client_protocol::Error::internal_error().data(msg))
-                    }
+                    Err(msg) => Err(agent_client_protocol::Error::internal_error().data(msg)),
                 };
                 send_result_or_error(responder, result).map_err(AcpError::from_sdk)
             }

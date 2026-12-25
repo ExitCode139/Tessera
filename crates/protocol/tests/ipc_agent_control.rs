@@ -368,7 +368,10 @@ async fn agent_prompt_text_never_enters_audit() {
         entries[0]["payload"]["tool_call"]["tool"],
         json!("agent.prompt")
     );
-    assert_eq!(entries[0]["payload"]["tool_call"]["args"], json!("id=pi-acp-1"));
+    assert_eq!(
+        entries[0]["payload"]["tool_call"]["args"],
+        json!("id=pi-acp-1")
+    );
     let raw = entries[0].to_string();
     assert!(
         !raw.contains("SECRET_PROMPT_TEXT"),

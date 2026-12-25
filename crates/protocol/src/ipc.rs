@@ -709,10 +709,7 @@ impl IpcServer {
         audit: AuditChainLog,
         opts: ServeOptions,
     ) -> io::Result<JoinHandle<()>> {
-        let bridge = Arc::new(tokio::sync::Mutex::new(ApprovalBridge::new(
-            backend,
-            audit,
-        )));
+        let bridge = Arc::new(tokio::sync::Mutex::new(ApprovalBridge::new(backend, audit)));
         self.serve_with_bridge(bridge, opts)
     }
 
@@ -1140,9 +1137,7 @@ async fn dispatch(
                 Some(source) => IpcResponse::AgentList {
                     agents: source.list(),
                 },
-                None => IpcResponse::AgentList {
-                    agents: Vec::new(),
-                },
+                None => IpcResponse::AgentList { agents: Vec::new() },
             }
         }
         IpcRequest::AgentStop { id } => {
@@ -1154,8 +1149,7 @@ async fn dispatch(
             }
             let Some(source) = opts.agents.as_ref() else {
                 return IpcResponse::Error {
-                    message: "no agent control configured (daemon has no agent host)"
-                        .to_owned(),
+                    message: "no agent control configured (daemon has no agent host)".to_owned(),
                 };
             };
             match source.stop(&id) {
@@ -1173,8 +1167,7 @@ async fn dispatch(
             }
             let Some(source) = opts.agents.as_ref() else {
                 return IpcResponse::Error {
-                    message: "no agent control configured (daemon has no agent host)"
-                        .to_owned(),
+                    message: "no agent control configured (daemon has no agent host)".to_owned(),
                 };
             };
             match source.prompt(&id, &text) {

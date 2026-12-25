@@ -113,18 +113,12 @@ impl AgentCli {
                     ))
                 })?;
                 let mut parts = rest.split(':');
-                let command = parts
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        AgentHostError::Spec(format!(
-                            "invalid agent spec '{spec}': 'custom:' requires a command"
-                        ))
-                    })?;
-                let args = parts
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                let command = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    AgentHostError::Spec(format!(
+                        "invalid agent spec '{spec}': 'custom:' requires a command"
+                    ))
+                })?;
+                let args = parts.filter(|s| !s.is_empty()).map(str::to_owned).collect();
                 Ok(Self::Custom {
                     command: command.to_owned(),
                     args,
@@ -289,8 +283,11 @@ impl AgentRegistry {
     /// 注册表快照（id 升序——确定性表格）。
     fn snapshot(&self) -> Vec<AgentInfoDto> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut infos: Vec<AgentInfoDto> =
-            state.agents.values().map(|entry| entry.info.clone()).collect();
+        let mut infos: Vec<AgentInfoDto> = state
+            .agents
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect();
         infos.sort_by(|a, b| a.id.cmp(&b.id));
         infos
     }
@@ -326,7 +323,12 @@ impl AgentRegistry {
     }
 
     /// 取走全部条目（daemon 关停：[`AgentHost::stop_all`]）——(cmd_tx, join)。
-    fn take_all(&self) -> Vec<(mpsc::UnboundedSender<AgentCommand>, tokio::task::JoinHandle<()>)> {
+    fn take_all(
+        &self,
+    ) -> Vec<(
+        mpsc::UnboundedSender<AgentCommand>,
+        tokio::task::JoinHandle<()>,
+    )> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut guard.agents)
             .into_values()
@@ -394,8 +396,13 @@ impl AgentHost {
         )
         .await?;
         timeout_or(STARTUP_TIMEOUT, client.initialize(), &id, "initialize").await?;
-        let session =
-            timeout_or(STARTUP_TIMEOUT, client.new_session(&cwd), &id, "new_session").await?;
+        let session = timeout_or(
+            STARTUP_TIMEOUT,
+            client.new_session(&cwd),
+            &id,
+            "new_session",
+        )
+        .await?;
         // 会话 id 字符串先取（`session` move 进常驻任务后不可再借用）。
         let session_str = session.0.to_string();
 
@@ -427,8 +434,14 @@ impl AgentHost {
             session: Some(session_str),
             state: AgentStateDto::Running,
         };
-        self.registry
-            .insert(id.clone(), AgentEntry { info: info.clone(), cmd_tx, join });
+        self.registry.insert(
+            id.clone(),
+            AgentEntry {
+                info: info.clone(),
+                cmd_tx,
+                join,
+            },
+        );
         tracing::info!(
             agent = %id,
             cli = label,
@@ -543,10 +556,7 @@ enum PendingKind {
     },
     /// fs/write_text_file hold：路径 + 内容（approve → 宿主写盘；bridge
     /// 不执行文件写——载荷无内容，protocol::bridge 文档钉扎）。
-    FsWrite {
-        path: PathBuf,
-        content: String,
-    },
+    FsWrite { path: PathBuf, content: String },
 }
 
 /// agent 常驻循环（继承项 #4：RESIDENT——消费循环不随单事件退出）。
@@ -851,13 +861,10 @@ impl PermissionRouter<'_> {
             let Some(command) = command else {
                 // execute 无 command → 无可注入文本 → 降级 Other（诚实：
                 // description 承载决策）。
-                let description = permission_description(fields.title.as_deref(), fields.name.as_deref(), kind);
-                self.create(
-                    PermissionAction::Other { description },
-                    request_id,
-                    options,
-                )
-                .await;
+                let description =
+                    permission_description(fields.title.as_deref(), fields.name.as_deref(), kind);
+                self.create(PermissionAction::Other { description }, request_id, options)
+                    .await;
                 return;
             };
             // allow_injection 门（§9.5 语义延伸）：Inject 类请求无 flag
@@ -953,10 +960,10 @@ impl PermissionRouter<'_> {
                     .await
                 {
                     tracing::error!(
-                        agent = %self.agent,
-                        error = %e2,
-                        "reject_permission failed after audit failure"
-                );
+                            agent = %self.agent,
+                            error = %e2,
+                            "reject_permission failed after audit failure"
+                    );
                 }
             }
         }
@@ -964,7 +971,11 @@ impl PermissionRouter<'_> {
 }
 
 /// Other 类权限的决策描述：title > name > kind 标签 > 兜底。
-fn permission_description(title: Option<&str>, name: Option<&str>, kind: Option<ToolKind>) -> String {
+fn permission_description(
+    title: Option<&str>,
+    name: Option<&str>,
+    kind: Option<ToolKind>,
+) -> String {
     title
         .map(str::to_owned)
         .or_else(|| name.map(str::to_owned))
