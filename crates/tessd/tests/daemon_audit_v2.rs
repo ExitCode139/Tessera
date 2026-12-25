@@ -431,11 +431,13 @@ async fn injection_refused_when_audit_write_fails_and_no_residue() {
     temp.push(socket_path.parent().expect("socket 有父目录").to_path_buf());
     let _temp = TempFiles(temp);
 
-    // 只读化（r-x：可读不可写）。
-    std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o555));
+    // 只读化（r-x：可读不可写）。chmod 失败 → 探针（下）检出写入成功 →
+    // 诚实 SKIP（不会假阴/假阳）；故此处 `let _ =` 是语义诚实的静默。
+    let _ = std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o555));
     if std::fs::File::create(audit_dir.join("probe")).is_ok() {
         let _ = std::fs::remove_file(audit_dir.join("probe"));
-        std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("恢复审计目录可写权限");
         eprintln!("SKIP: 以 root 运行——只读目录不阻止写入，fail-closed 无法钉扎");
         return;
     }
@@ -469,7 +471,9 @@ async fn injection_refused_when_audit_write_fails_and_no_residue() {
     }
 
     // 恢复可写：链从 genesis 干净延续（失败写不留 seq 空洞 / 半态）。
-    std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o755));
+    // 恢复失败会使后续断言失效（ListPendingApprovals 必失败）→ expect。
+    std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("恢复审计目录可写权限");
     match ipc
         .request(IpcRequest::ListPendingApprovals)
         .await
