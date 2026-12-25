@@ -176,7 +176,7 @@ async fn daemon_injection_flow_produces_verifiable_chain_in_dir_mode() {
     let config = build_config(&socket_path, "--audit-dir", &audit_dir, true);
 
     // 接线序列：后端 → 审计打开（目录缺失则创建）→ bind → serve。
-    let daemon = spawn_hosting(&config).expect("spawn_hosting 应成功");
+    let daemon = spawn_hosting(&config).await.expect("spawn_hosting 应成功");
     let mut guard = DaemonGuard(Some(daemon));
 
     // 惰性创建：首条写入前目录无段文件残留（不产生空文件）。
@@ -335,7 +335,7 @@ async fn daemon_injection_flow_produces_verifiable_chain_in_file_mode() {
     let _temp = TempFiles(temp);
     let config = build_config(&socket_path, "--audit-log", &audit_file, true);
 
-    let daemon = spawn_hosting(&config).expect("spawn_hosting 应成功");
+    let daemon = spawn_hosting(&config).await.expect("spawn_hosting 应成功");
     let mut guard = DaemonGuard(Some(daemon));
 
     // 文件模式：打开即创建（与目录模式的惰性创建相对）。
@@ -445,7 +445,9 @@ async fn injection_refused_when_audit_write_fails_and_no_residue() {
     let config = build_config(&socket_path, "--audit-dir", &audit_dir, true);
     // daemon 应正常启动：open 只读目录（create_dir_all 对既有目录 OK；
     // 恢复只读段 → genesis；惰性创建 → 无文件操作）。
-    let daemon = spawn_hosting(&config).expect("daemon 应启动（惰性文件创建）");
+    let daemon = spawn_hosting(&config)
+        .await
+        .expect("daemon 应启动（惰性文件创建）");
     let mut guard = DaemonGuard(Some(daemon));
 
     let ipc = IpcClient::connect(&socket_path).await.expect("connect IPC");
@@ -519,7 +521,7 @@ async fn daemon_start_fails_when_audit_sink_unopenable_and_endpoint_free() {
     // 变体 1：Dir sink = blocker/audit-dir（create_dir_all 失败：父为文件）。
     let socket1 = test_socket_path(&format!("{nonce}-d"));
     let config1 = build_config(&socket1, "--audit-dir", &blocker.join("audit-dir"), true);
-    let err = match spawn_hosting(&config1) {
+    let err = match spawn_hosting(&config1).await {
         Ok(_) => panic!("Dir sink 不可打开 → 应启动失败"),
         Err(e) => e,
     };
@@ -535,7 +537,7 @@ async fn daemon_start_fails_when_audit_sink_unopenable_and_endpoint_free() {
     // 变体 2：File sink = blocker/audit.jsonl（打开失败：父为文件）。
     let socket2 = test_socket_path(&format!("{nonce}-f"));
     let config2 = build_config(&socket2, "--audit-log", &blocker.join("audit.jsonl"), true);
-    let err = match spawn_hosting(&config2) {
+    let err = match spawn_hosting(&config2).await {
         Ok(_) => panic!("File sink 不可打开 → 应启动失败"),
         Err(e) => e,
     };

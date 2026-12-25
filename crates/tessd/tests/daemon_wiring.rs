@@ -128,7 +128,7 @@ async fn spawn_hosting_serves_real_backend_and_abort_stops_serving() {
     let config = test_config(&socket_path, &audit_path);
 
     // 接线序列：后端（真实 PtyBackend）→ bind → serve。
-    let daemon = spawn_hosting(&config).expect("spawn_hosting 应成功");
+    let daemon = spawn_hosting(&config).await.expect("spawn_hosting 应成功");
 
     // Hello 握手（硬依赖，§8.1 item 3）：版本 1 + allow_injection 直通。
     let ipc = IpcClient::connect(&socket_path).await.expect("connect IPC");

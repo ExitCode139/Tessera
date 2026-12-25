@@ -208,13 +208,24 @@ fn truncated_truth_table() {
     store2.ingest_event(&output("ev", b"abcdef")); // 淘汰 2 字节
     assert!(store2.read_lines("ev", None).unwrap().truncated);
     assert!(store2.read_lines("ev", Some(1)).unwrap().truncated);
-    // 全局帽淘汰另一 pane 不影响本 pane 的 truncated（pane 级判定）。
-    let mut store3 = ScrollbackStore::new(100, 10);
+    // 全局帽淘汰不牵连未淘汰 pane（pane 级判定，Minor 1 钉扎真实结果）：
+    // 全局帽 6、a 4 字节（旧）、b 4 字节（新）→ 总 8 → 超额 2 → LRU pane a
+    // 被弹 2 字节（时间戳并列时按 id 升序亦 a 先——确定性）→ a truncated、
+    // b 干净不受牵连。
+    let mut store3 = ScrollbackStore::new(100, 6);
     store3.ingest_event(&output("a", b"aaaa"));
-    store3.ingest_event(&output("b", b"bbbb")); // 全局帽 10 → 超额淘汰
-    // b 是 LRU 较新者：a（最旧 last_ingest）先被淘汰……此断言在 LRU 测试中
-    // 精确钉扎；此处仅钉扎"被淘汰 pane 之外的 pane 不受牵连"的语义入口。
-    let _ = store3.read_lines("b", None);
+    store3.ingest_event(&output("b", b"bbbb"));
+    assert!(
+        store3.read_lines("a", None).unwrap().truncated,
+        "被淘汰 pane → truncated"
+    );
+    assert!(
+        !store3.read_lines("b", None).unwrap().truncated,
+        "未淘汰 pane 不受牵连（pane 级判定）"
+    );
+    let stats3 = store3.stats();
+    assert_eq!(pane_stat(&stats3, "a").bytes, 2);
+    assert_eq!(pane_stat(&stats3, "b").bytes, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,6 +334,56 @@ fn block_spans_pin_event_granular_attribution() {
 }
 
 #[test]
+fn post_drop_block_span_starts_at_watermark_not_zero() {
+    // Important-1 回归钉扎（fix round）：块索引被**完全丢弃**后（水位 > 0、
+    // 先前块已 drain），下一个完成块的 start_byte 必须 = 当前水位——不得
+    // 回退到 0（覆盖已淘汰字节区间的 span 会误导 T3 联合事件消费者）。
+    // 轨迹（reviewer  traced）：帽 10 → 块 1（59 字节，end=59）淘汰 49
+    // （水位 49，跨界保留）；再摄入 80 字节 → 淘汰 129（水位 129 > 59）→
+    // 块 1 丢弃；完成新块（59 字节）→ span start 必须 129（水位），非 0。
+    let mut store = ScrollbackStore::new(10, 4096);
+    store.ingest_event(&output("p", OSC_BLOCK));
+    store.ingest_event(&output("p", &[b'x'; 80]));
+    assert!(store.blocks("p").is_empty(), "先前块完全淘汰 → 已丢弃");
+    let watermark = pane_stat(&store.stats(), "p").evicted_bytes;
+    assert_eq!(watermark, 129);
+    store.ingest_event(&output("p", OSC_BLOCK));
+    let spans = store.block_spans("p");
+    // 事件 3 完成 2 块：A 标记先把事件 2 的 80 个未标记字节 flush 为退化块
+    // （structured=false，blocks.rs flush_unstructured_into 语义），随后 OSC
+    // 块完成 → 两块共享事件区间。首个 span 的 start 是本测试的钉扎点。
+    assert_eq!(spans.len(), 2, "退化块 + OSC 块（同事件完成）");
+    assert_eq!(
+        spans[0].0, watermark,
+        "post-drop span start = 水位（非 0）：{:?}",
+        spans
+    );
+    assert_eq!(spans[0].1, 198, "end = 完成事件流偏移");
+    // 第二块链接至第一块 end（同事件 → 零宽）。
+    assert_eq!(spans[1], (198, 198));
+}
+
+#[test]
+fn block_with_end_byte_equal_to_watermark_is_kept() {
+    // Minor 2（fix round）：淘汰相等边界——丢弃判据是 `end_byte < 水位`
+    // （严格小于）；`end_byte == 水位` 的块必须**保留**（元数据不丢）。
+    // 帽 59：块 1（59 字节，end=59）恰好容纳（无淘汰，水位 0）；再摄入
+    // 59 字节 → 淘汰 59 → 水位 = 59 = end_byte → 块保留。
+    let mut store = ScrollbackStore::new(59, 4096);
+    store.ingest_event(&output("p", OSC_BLOCK));
+    assert_eq!(pane_stat(&store.stats(), "p").evicted_bytes, 0);
+    store.ingest_event(&output("p", &[b'y'; 59]));
+    assert_eq!(pane_stat(&store.stats(), "p").evicted_bytes, 59);
+    let blocks = store.blocks("p");
+    assert_eq!(
+        blocks.len(),
+        1,
+        "end_byte == 水位 → 保留（钉扎 `<` 而非 `<=`）"
+    );
+    assert_eq!(blocks[0].command, "ls");
+}
+
+#[test]
 fn command_block_event_indexes_metadata_entry() {
     // 防御路径：当前树内无后端发布 CommandBlock 变体（PtyBackend/TmuxBackend
     // 仅 Output/PaneDestroyed）。若到达 → 仅元数据入索引（事件不携字节/输出：
@@ -402,6 +463,43 @@ async fn global_cap_cyclic_eviction_spills_to_next_lru_pane() {
     let read = store.read_lines("a", None).unwrap();
     assert!(read.lines.is_empty());
     assert!(read.truncated);
+}
+
+// ---------------------------------------------------------------------------
+// 零值帽（Minor 4，fix round）：退化但诚实——空行集 + truncated，不崩不悬挂
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_per_pane_cap_keeps_nothing_and_marks_truncated() {
+    // `--ring-per-pane-bytes 0`（brief 未钉扎；controller 裁决：钉扎行为而
+    // 非加校验）：摄入即全淘汰 → 读取 = 空行集 + truncated=true（诚实），
+    // stats 如实报告。不崩、不悬挂。
+    let mut store = ScrollbackStore::new(0, 1024);
+    store.ingest_event(&output("p", b"abc"));
+    let read = store.read_lines("p", None).unwrap();
+    assert!(read.lines.is_empty(), "cap 0 → 不保留任何字节");
+    assert!(read.truncated, "cap 0 → 全淘汰 → 诚实截断");
+    let stats = store.stats();
+    assert_eq!(pane_stat(&stats, "p").bytes, 0);
+    assert_eq!(pane_stat(&stats, "p").evicted_bytes, 3);
+}
+
+#[test]
+fn zero_global_cap_drains_all_panes() {
+    // `--ring-global-bytes 0`：全局帽 0 → 每次摄入后 LRU 循环淘汰掏空全部
+    // pane（total=0）；pane 条目保留（读取 = 空行集 + truncated）。退化但
+    // 诚实——不崩、不悬挂、不误报 unknown pane。
+    let mut store = ScrollbackStore::new(1024, 0);
+    store.ingest_event(&output("a", b"aa"));
+    store.ingest_event(&output("b", b"bb"));
+    let stats = store.stats();
+    assert_eq!(stats.total_bytes, 0, "全局帽 0 → 总量归零");
+    assert_eq!(stats.panes.len(), 2, "pane 条目保留（掏空 ≠ 销毁）");
+    for pane in ["a", "b"] {
+        let read = store.read_lines(pane, None).unwrap();
+        assert!(read.lines.is_empty(), "{pane} 应无保留字节");
+        assert!(read.truncated, "{pane} 曾被掏空 → truncated");
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -17,7 +17,8 @@
 //!   **LRU pane 最旧字节循环淘汰**。LRU 定义（T2 钉扎）：`last_ingest`
 //!   （最近一次摄入时刻）**最旧**的 pane 先失去字节——持续产出输出的 pane
 //!   保持"新鲜"；淘汰本身不刷新 `last_ingest`（摄入活动新近度，非读取新近度）；
-//!   时间戳并列按 pane id 升序（确定性全序，测试可钉扎）。LRU pane 字节不足
+//!   时间戳并列按 pane id 升序 → **较小 pane id 先失去字节**（确定性全序；
+//!   内联单测 `lru_tie_breaks_by_pane_id_ascending` 钉扎）。LRU pane 字节不足
 //!   覆盖超额 → 循环溢出到次旧 pane（掏空后继续）。pane 字节被掏空 ≠ pane
 //!   销毁：条目保留（读取 = 空行集 + `truncated=true`，诚实）。
 //! - **块索引**（D11：解析后的块元数据 + 字节偏移）：ingest 时增量解析
@@ -31,10 +32,12 @@
 //!   单调）。
 //! - **块字节区间归属**：解析器不暴露真块边界 → 按**完成事件**归属：
 //!   `end_byte` = 完成该块的摄入事件结束时的流偏移（块真实终点的上界——块
-//!   字节必为其子集）；`start_byte` = 前一索引块的 `end_byte`（或 0；同一
-//!   事件完成的多个块共享区间）。淘汰丢弃判据只用 `end_byte`（保守方向：
-//!   归属上界可能使个别完全淘汰的块在 `end_byte == 水位` 边界上被保留——
-//!   其元数据在 ingest 时已有效解析，保留不虚报）。
+//!   字节必为其子集）；`start_byte` = 前一索引块的 `end_byte`（同一事件完成
+//!   的多个块共享区间）；**索引为空时 = 当前水位**（而非 0——索引被完全丢弃
+//!   后水位 > 0，新块 span 不得回退覆盖已淘汰字节区间；新鲜 pane 水位 0 →
+//!   start 0）。淘汰丢弃判据只用 `end_byte`（保守方向：归属上界可能使个别
+//!   完全淘汰的块在 `end_byte == 水位` 边界上被保留——其元数据在 ingest 时
+//!   已有效解析，保留不虚报）。
 //!
 //! # truncated 真值表（brief 钉死）
 //!
@@ -300,7 +303,14 @@ impl ScrollbackStore {
             bytes: bytes.to_vec(),
         });
         for block in completed {
-            let start_byte = ring.blocks.last().map_or(0, |b| b.end_byte);
+            // start_byte = 前一索引块 end；索引为空时 = **当前水位**（而非
+            // 0）：索引被完全丢弃后（水位 > 0），新块 span 不得回退覆盖已
+            // 淘汰字节区间（T3 联合事件消费者依赖 span 有效性；fix round
+            // Important-1）。新鲜 pane 水位 0 → start 0（不变）。
+            let start_byte = ring
+                .blocks
+                .last()
+                .map_or(ring.evicted_bytes, |b| b.end_byte);
             ring.blocks.push(IndexedBlock {
                 start_byte,
                 end_byte: ring.stream_len,
@@ -462,4 +472,41 @@ pub fn spawn_collector(bus: EventBus, store: Arc<Mutex<ScrollbackStore>>) -> Joi
             }
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// 内联单元测试（私有字段访问：LRU 并列钉扎需要强制相同 last_ingest——
+// 公开 ingest 路径无法确定性制造 Instant 并列）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{PaneRing, ScrollbackStore};
+    use std::time::Instant;
+
+    #[test]
+    fn lru_tie_breaks_by_pane_id_ascending() {
+        // Minor 3（fix round）：`last_ingest` 并列 → LRU 排序键 `(Instant,
+        // PaneId)` 升序 → **较小 pane id 先失去字节**（确定性全序；模块文档
+        // 同钉扎）。强制并列：直接构造两个 pane 环（私有字段）赋同一 Instant。
+        let mut store = ScrollbackStore::new(1000, 6);
+        let now = Instant::now();
+        let mut a = PaneRing::new();
+        a.bytes.extend([b'a'; 4].iter().copied());
+        a.last_ingest = now;
+        let mut b = PaneRing::new();
+        b.bytes.extend([b'b'; 4].iter().copied());
+        b.last_ingest = now;
+        store.panes.insert("a".to_owned(), a);
+        store.panes.insert("b".to_owned(), b);
+        store.total_bytes = 8;
+
+        // 全局帽 6 → 超额 2 → 并列 → id 升序 → pane "a" 弹出最旧 2 字节。
+        store.enforce_global_cap();
+        assert_eq!(store.panes["a"].bytes.len(), 2, "并列 → 较小 id 先淘汰");
+        assert_eq!(store.panes["b"].bytes.len(), 4, "较大 id 保持完整");
+        assert_eq!(store.total_bytes, 6);
+        assert_eq!(store.panes["a"].evicted_bytes, 2);
+        assert_eq!(store.panes["b"].evicted_bytes, 0);
+    }
 }

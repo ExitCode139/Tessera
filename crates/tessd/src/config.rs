@@ -44,11 +44,14 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", conflicts_with = "audit_dir")]
     pub audit_log: Option<PathBuf>,
     /// per-pane scrollback 环帽（字节；默认 8 MiB，D11）。环满 → 最旧字节
-    /// 淘汰，`read_scrollback` 诚实标记 `truncated`。
+    /// 淘汰，`read_scrollback` 诚实标记 `truncated`。`0` = 退化但诚实：
+    /// 摄入即全淘汰（读取 = 空行集 + truncated；不崩不悬挂——tests/
+    /// scrollback.rs 钉扎；无校验，brief 未钉扎 0 语义）。
     #[arg(long, value_name = "BYTES")]
     pub ring_per_pane_bytes: Option<u64>,
     /// 全局 scrollback 环帽（字节；默认 64 MiB，M5）。总量超额 → LRU pane
-    /// （最旧 `last_ingest`）最旧字节循环淘汰。
+    /// （最旧 `last_ingest`）最旧字节循环淘汰。`0` = 退化但诚实：每次摄入
+    /// 后掏空全部 pane（条目保留，读取 = 空行集 + truncated；同上钉扎）。
     #[arg(long, value_name = "BYTES")]
     pub ring_global_bytes: Option<u64>,
     /// 子命令。

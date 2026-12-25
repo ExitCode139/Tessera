@@ -175,8 +175,12 @@ pub struct RunningDaemon {
 /// （目录不可写 / 尾行损坏 fail-closed 等）→ [`DaemonError::Serve`]（不占
 /// 端点）；bind 失败（already running 等）→ [`DaemonError::Bind`]（Windows
 /// 经 [`classify_bind_failure`] 映射清晰消息）。collector spawn 之后的失败
-/// 路径 → abort collector（无任务泄漏）。
-pub fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError> {
+/// 路径 → abort **+ await** collector（与 [`run`] 关停路径对称——确定性
+/// 拆除，无任务泄漏；fix round Minor 7）。
+///
+/// **async**：错误路径需 await collector（同步 fn 无法在 async 调用方上下
+/// 文中安全 block——全部调用方本就在 tokio runtime 内）。
+pub async fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError> {
     let bus = EventBus::new(DEFAULT_CHANNEL_CAPACITY);
     let store = Arc::new(Mutex::new(ScrollbackStore::new(
         config.ring_per_pane_bytes,
@@ -187,6 +191,9 @@ pub fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError> {
         Ok(handle) => Ok(RunningDaemon { handle, collector }),
         Err(e) => {
             collector.abort();
+            // 与 run() 关停路径对称：abort + await（abort 后 await 立即返回
+            // Err(cancelled)——确定性 join，无任务泄漏）。
+            let _ = collector.await;
             Err(e)
         }
     }
@@ -248,7 +255,7 @@ fn classify_bind_failure(path: &Path, source: std::io::Error) -> std::io::Error 
 /// 运行至进程终止（ctrl-c / SIGTERM）；abort 取消 owning task → bridge /
 /// 后端 drop → PTY master 句柄关闭 → shell 退出（优雅拆除）→ 进程退出。
 pub async fn run(config: &Config) -> Result<(), DaemonError> {
-    let daemon = spawn_hosting(config)?;
+    let daemon = spawn_hosting(config).await?;
     let audit_desc = match &config.audit {
         AuditSink::Dir(dir) => format!("dir:{}", dir.display()),
         AuditSink::File(path) => format!("file:{}", path.display()),
