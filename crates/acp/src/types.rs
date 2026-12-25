@@ -28,6 +28,16 @@ pub struct ClientCapabilities {
     pub fs_write: bool,
     /// 客户端支持 `terminal/*` 方法族（ACP v1 无此方法；为 v2 预留）。
     pub terminal: bool,
+    /// **客户端本地 hold 策略（T4B；非协议通告能力）**：`true` 时
+    /// `fs/write_text_file` 不自动履约，而是暂存 responder 并经
+    /// [`AgentRequest::FsWrite`] 转发，由宿主经审批 bridge 决议后调用
+    /// [`AcpClient::respond_fs_write`] 履约（写盘 + 应答）。`false`（默认）
+    /// 保持 T4A 行为：能力通告即自动写盘应答。
+    ///
+    /// 仅在 `fs_write = true` 有意义（`fs_write = false` 时写请求已被 -32601
+    /// 拒绝，hold 无从谈起）。T4B 宿主置 `true` 以走审批门；T4A 默认 `false`
+    /// （既有自动履约测试零回归）。见 task-4B-report.md「解释性决策」。
+    pub fs_write_approval: bool,
 }
 
 // ---------------------------------------------------------------------------

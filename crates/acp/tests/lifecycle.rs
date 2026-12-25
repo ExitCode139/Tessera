@@ -23,6 +23,8 @@ fn caps() -> ClientCapabilities {
         fs_read: true,
         fs_write: true,
         terminal: false,
+        // T4A 默认：自动履约 fs/write（hold 策略 = T4B opt-in，见 types.rs）。
+        fs_write_approval: false,
     }
 }
 
@@ -352,6 +354,152 @@ async fn respond_permission_during_prompt() {
     assert!(
         texts.iter().any(|t| t == "permission:allow_once"),
         "permission outcome must echo back, got {texts:?}"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
+/// T4B hold 模式：`fs_write_approval = true` → `fs/write_text_file` 不自动履约，
+/// responder 暂存 + [`AgentRequest::FsWrite`] 转发；宿主经审批后
+/// [`AcpClient::respond_fs_write`] 履约。
+///
+/// 判别力：hold 下库**不**写盘（`out.txt` 不出现——自动履约路径才写）；
+/// `wrote` 回执块仅在 `respond_fs_write(Ok)` 后出现（fake agent 收到 `{}`）。
+/// 读请求（fs_read=true）仍自动履约（观测副本跳过）。
+#[tokio::test]
+async fn fs_write_held_for_approval_when_fs_write_approval() {
+    let dir = common::temp_dir("fs_hold");
+    std::fs::write(dir.join("hello.txt"), "line one\nline two\n").expect("write fixture");
+    let dir_arg = dir.display().to_string();
+    let mut client = AcpClient::spawn(
+        &common::fake_agent_bin().display().to_string(),
+        &["fs", "--fs-dir", &dir_arg],
+        None,
+        ClientCapabilities {
+            fs_read: true,
+            fs_write: true,
+            terminal: false,
+            fs_write_approval: true, // hold 模式
+        },
+    )
+    .await
+    .expect("spawn fake agent");
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = {
+        let prompt_fut = client.prompt(&session, vec!["hi".into()]);
+        tokio::pin!(prompt_fut);
+
+        // 驱动 prompt 并等待被 hold 的 FsWrite（读自动履约，观测副本跳过）。
+        let (write_id, write_params) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                loop {
+                    tokio::select! {
+                        req = requests.recv() => {
+                            match req {
+                                Some(AgentRequest::FsWrite(id, params)) => break (id, params),
+                                Some(AgentRequest::FsRead(_, _)) => continue,
+                                Some(other) => panic!("unexpected request: {other:?}"),
+                                None => panic!("requests channel closed before FsWrite"),
+                            }
+                        }
+                        out = prompt_fut.as_mut() => {
+                            panic!("prompt completed before FsWrite: {out:?}")
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .expect("FsWrite must arrive during prompt");
+        assert!(write_params.path.ends_with("out.txt"));
+        assert_eq!(write_params.content, "fake wrote this");
+
+        // hold 判别（履约前）：库未自动写盘。
+        assert!(
+            !dir.join("out.txt").exists(),
+            "hold mode must NOT auto-write to disk"
+        );
+
+        // 宿主履约（此处模拟写盘成功）→ respond_fs_write 应答 `{}`。
+        client
+            .respond_fs_write(write_id, Ok(()))
+            .await
+            .expect("respond_fs_write");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), prompt_fut.as_mut())
+            .await
+            .expect("prompt must complete after respond_fs_write")
+            .expect("prompt")
+    };
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        texts.iter().any(|t| t == "wrote"),
+        "agent must echo wrote after respond_fs_write, got {texts:?}"
+    );
+    // 库在 hold 模式下始终不写盘（写盘归宿主——daemon_agent.rs 覆盖）。
+    assert!(
+        !dir.join("out.txt").exists(),
+        "library must not write in hold mode (host fulfills)"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
+/// T4B allow_injection 门路径：[`AcpClient::reject_permission`] 以 JSON-RPC
+/// 错误应答 pending permission（无选项选定）。fake agent 收错误（无 result）→
+/// `option_id = cancelled` → 回执块 `permission:cancelled`（agent 观测到拒绝）。
+#[tokio::test]
+async fn reject_permission_sends_error_response() {
+    let dir = common::temp_dir("perm_reject");
+    let mut client = spawn("prompt_permission").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = {
+        let prompt_fut = client.prompt(&session, vec!["hi".into()]);
+        tokio::pin!(prompt_fut);
+
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                req = requests.recv() => req.expect("channel open"),
+                out = prompt_fut.as_mut() => {
+                    panic!("prompt completed before permission request arrived: {out:?}")
+                }
+            }
+        })
+        .await
+        .expect("permission request must arrive during prompt");
+        let (request_id, _params) = match request {
+            AgentRequest::Permission(id, params) => (id, params),
+            other => panic!("expected Permission, got {other:?}"),
+        };
+
+        // 门拒绝：JSON-RPC 错误应答（非选定选项）。
+        client
+            .reject_permission(request_id, "injection disabled by daemon policy")
+            .await
+            .expect("reject_permission");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), prompt_fut.as_mut())
+            .await
+            .expect("prompt must complete after reject_permission")
+            .expect("prompt")
+    };
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        texts.iter().any(|t| t == "permission:cancelled"),
+        "agent must observe the rejection (error → no result → cancelled), got {texts:?}"
     );
 
     client.shutdown().await.expect("shutdown");

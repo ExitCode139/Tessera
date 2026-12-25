@@ -248,6 +248,39 @@ impl AcpClient {
                                     agent_client_protocol::Error::method_not_found(),
                                 );
                             }
+                            // T4B hold 模式（fs_write_approval）：不自动履约——
+                            // 暂存 responder + 转发 FsWrite，由宿主经审批 bridge
+                            // 决议后 `respond_fs_write` 履约（写盘 + 应答）。
+                            "fs/write_text_file" if req_caps.fs_write_approval => {
+                                match serde_json::from_value::<schema::WriteTextFileRequest>(
+                                    raw_params.clone(),
+                                ) {
+                                    Ok(params) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::FsWrite(id.clone(), params))
+                                            .await;
+                                        // 暂存 responder：respond_fs_write 延迟应答
+                                        // （与 permission 同机制；宿主履约后调用）。
+                                        responders
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(id, responder);
+                                    }
+                                    Err(e) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::Other(
+                                                id.clone(),
+                                                req.method.clone(),
+                                                raw_params,
+                                            ))
+                                            .await;
+                                        let _ = responder.respond_with_error(
+                                            agent_client_protocol::Error::invalid_params()
+                                                .data(e.to_string()),
+                                        );
+                                    }
+                                }
+                            }
                             "fs/write_text_file" => {
                                 match serde_json::from_value::<schema::WriteTextFileRequest>(
                                     raw_params.clone(),
@@ -558,6 +591,85 @@ impl AcpClient {
             }
             None => Err(AcpError::Protocol(format!(
                 "no pending permission request for id {request_id}"
+            ))),
+        }
+    }
+
+    /// 以 JSON-RPC 错误响应**拒绝** `session/request_permission`（T4B）。
+    ///
+    /// 与 [`Self::respond_permission`]（选定选项）相区分：本路径用于 daemon
+    /// 策略拒绝创建审批（allow_injection 门——无选项可选定），agent 收到明确
+    /// 错误（"injection disabled"）而非挂起。responder 从暂存移除（与
+    /// respond_permission 同机制；`&self`，prompt pending 中可调用）。
+    ///
+    /// 决策记录（task-4B-report.md）：schema `RequestPermissionOutcome::Cancelled`
+    /// 语义专用于 prompt 取消（`session/cancel`），故策略拒绝采用 JSON-RPC
+    /// 错误响应（brief「错误响应」字面）；错误码 `INVALID_PARAMS` + 明确 message。
+    ///
+    /// # Errors
+    ///
+    /// 无该 id 的暂存请求 → [`AcpError::Protocol`]；应答发送失败 →
+    /// [`AcpError::Agent`]/[`AcpError::Protocol`]。
+    pub async fn reject_permission(
+        &self,
+        request_id: RequestId,
+        message: &str,
+    ) -> Result<(), AcpError> {
+        let responder = self
+            .responders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+        match responder {
+            Some(responder) => responder
+                .respond_with_error(agent_client_protocol::Error::new(
+                    agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                    message.to_string(),
+                ))
+                .map_err(AcpError::from_sdk),
+            None => Err(AcpError::Protocol(format!(
+                "no pending permission request for id {request_id}"
+            ))),
+        }
+    }
+
+    /// 履约 hold 的 `fs/write_text_file`（T4B hold 模式，`fs_write_approval`）。
+    ///
+    /// 宿主经审批 bridge 决议后**已自行写盘**（宿主从 [`AgentRequest::FsWrite`]
+    /// 持有 path/content；bridge 无内容不执行——见 protocol::bridge 文档），此
+    /// 处把结果应答 agent：
+    /// - `Ok(())` → `{}`（成功，与自动履约路径线格式一致）；
+    /// - `Err(msg)` → JSON-RPC error（写盘失败）。
+    ///
+    /// `&self`（只触 `responders` 暂存表）；hold 的 responder 与 permission 同
+    /// 表（RequestId 唯一，无碰撞）。
+    ///
+    /// # Errors
+    ///
+    /// 无该 id 的暂存请求（非 hold 模式 / 已应答）→ [`AcpError::Protocol`]；
+    /// 应答发送失败 → [`AcpError::Agent`]/[`AcpError::Protocol`]。
+    pub async fn respond_fs_write(
+        &self,
+        request_id: RequestId,
+        write_result: Result<(), String>,
+    ) -> Result<(), AcpError> {
+        let responder = self
+            .responders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+        match responder {
+            Some(responder) => {
+                let result = match write_result {
+                    Ok(()) => Ok(json!({})),
+                    Err(msg) => {
+                        Err(agent_client_protocol::Error::internal_error().data(msg))
+                    }
+                };
+                send_result_or_error(responder, result).map_err(AcpError::from_sdk)
+            }
+            None => Err(AcpError::Protocol(format!(
+                "no pending fs write request for id {request_id}"
             ))),
         }
     }
