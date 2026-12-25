@@ -1,4 +1,5 @@
-//! `tessd::config` 单测：平台特定默认路径 + `--allow-injection` 覆盖。
+//! `tessd::config` 单测：平台特定默认路径 + `--allow-injection` 覆盖 +
+//! T2 scrollback ring 帽 flag（`--ring-per-pane-bytes` / `--ring-global-bytes`）。
 //!
 //! 路径解析读取进程环境变量（与实现同源），测试内不修改进程环境，
 //! 避免并行测试互相污染；Unix 断言 `$XDG_RUNTIME_DIR` 系路径，
@@ -160,4 +161,71 @@ fn defaults_unchanged_without_overrides() {
     assert_eq!(config.socket_path, Config::default_paths().socket_path);
     assert_eq!(config.audit, Config::default_paths().audit);
     assert!(!config.allow_injection);
+    // T2：ring 帽默认（D11：8 MiB/pane；M5：全局 64 MiB）。
+    assert_eq!(
+        config.ring_per_pane_bytes,
+        Config::default_paths().ring_per_pane_bytes
+    );
+    assert_eq!(
+        config.ring_global_bytes,
+        Config::default_paths().ring_global_bytes
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T2：scrollback ring 帽 flag（--ring-per-pane-bytes / --ring-global-bytes）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ring_defaults_are_8mib_per_pane_and_64mib_global() {
+    // 设计基线钉扎：D11 = 8 MiB/pane；M5 = 全局 64 MiB（builder 裁决）。
+    let config = Config::default_paths();
+    assert_eq!(config.ring_per_pane_bytes, 8 * 1024 * 1024);
+    assert_eq!(config.ring_global_bytes, 64 * 1024 * 1024);
+}
+
+#[test]
+fn ring_flags_override_config() {
+    let cli = Cli::try_parse_from([
+        "tessd",
+        "--ring-per-pane-bytes",
+        "1024",
+        "--ring-global-bytes",
+        "4096",
+        "daemon",
+    ])
+    .unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.ring_per_pane_bytes, 1024);
+    assert_eq!(config.ring_global_bytes, 4096);
+    // 其余配置不受影响（默认）。
+    assert!(!config.allow_injection);
+    assert_eq!(config.socket_path, Config::default_paths().socket_path);
+}
+
+#[test]
+fn ring_flag_partial_override_keeps_other_default() {
+    // 单 flag 覆盖：另一帽保持默认（无静默联动）。
+    let cli = Cli::try_parse_from(["tessd", "--ring-per-pane-bytes", "2048", "daemon"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.ring_per_pane_bytes, 2048);
+    assert_eq!(
+        config.ring_global_bytes,
+        Config::default_paths().ring_global_bytes
+    );
+}
+
+#[test]
+fn ring_flags_apply_to_mcp_subcommand_too() {
+    // 顶层 flag 与子命令无关（mcp 子命令解析同一配置——镜像 --socket 约定）。
+    let cli = Cli::try_parse_from(["tessd", "--ring-global-bytes", "8192", "mcp"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(config.ring_global_bytes, 8192);
+}
+
+#[test]
+fn ring_flag_invalid_value_is_parse_error() {
+    // 负数 / 非数字 → clap 解析错误（u64 value_parser；无静默回退）。
+    assert!(Cli::try_parse_from(["tessd", "--ring-per-pane-bytes", "-1", "daemon"]).is_err());
+    assert!(Cli::try_parse_from(["tessd", "--ring-global-bytes", "abc", "daemon"]).is_err());
 }

@@ -169,6 +169,8 @@ async fn setup() -> Result<Harness, String> {
             ServeOptions {
                 allow_injection: true,
                 agent: HARNESS_AGENT.to_owned(),
+                // T2：harness 不接线 scrollback 源。
+                scrollback: None,
             },
         )
         .map_err(|e| format!("serve IPC server: {e}"))?;

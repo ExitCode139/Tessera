@@ -2,9 +2,10 @@
 //!
 //! 工具面（Phase 0 静态注册，渐进披露——风险 3）：
 //! - `session.list`（只读）：列出可见 pane；
-//! - `terminal.read_scrollback`（只读）：读取 pane scrollback——Phase 0
-//!   scrollback 源属 backend/session 层且未接线（[`crate::ipc`] 返回结构化
-//!   错误），工具全路径（注册 → IPC → 审计）真实可用；
+//! - `terminal.read_scrollback`（只读）：读取 pane scrollback——T2 起为
+//!   **真实读取**（daemon ring buffer，经 [`crate::ipc`] ScrollbackSource）；
+//!   响应透传 `truncated`（淘汰诚实标记：曾有字节被淘汰 OR range 超出可用）；
+//!   源未配置/未知 pane → 工具级错误（诚实报告，不伪造内容）；
 //! - `terminal.send_input`（**仅 `--allow-injection` 时注册**，§9.5）：
 //!   经 [`crate::ipc`] → bridge 创建 pending 审批——**不直接注入**；resolve
 //!   走 tess CLI（IPC `resolve_approval`），MCP 工具面无 resolve 入口。
@@ -133,7 +134,7 @@ fn read_scrollback_tool() -> Tool {
     Tool::new_with_raw(
         "terminal.read_scrollback",
         Some(Cow::Borrowed(
-            "Read recent scrollback lines from a terminal pane.",
+            "Read recent scrollback lines from a terminal pane. The result carries `truncated`: true when older history was lost to ring-buffer eviction or the requested range exceeds what the daemon retains.",
         )),
         schema_arc(json!({
             "type": "object",
@@ -220,10 +221,15 @@ fn read_scrollback_route() -> ToolRoute<TesseraMcpHandler> {
                     })
                     .await
                 {
-                    // Phase 0：守护进程返回结构化错误（scrollback 源未接线）→
-                    // 工具级错误原样透传（诚实报告，不伪造内容）。
-                    Ok(IpcResponse::Scrollback { lines }) => {
-                        Ok(CallToolResult::structured(json!({ "lines": lines })).into())
+                    // T2：真实读取——`truncated` 透传（淘汰诚实标记，
+                    // agent 据此判断历史完整性）；源未配置/未知 pane →
+                    // daemon 结构化错误 → 工具级错误原样透传。
+                    Ok(IpcResponse::Scrollback { lines, truncated }) => {
+                        Ok(CallToolResult::structured(json!({
+                            "lines": lines,
+                            "truncated": truncated,
+                        }))
+                        .into())
                     }
                     Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
                     Err(e) => Ok(tool_error(e.to_string()).into()),
@@ -337,9 +343,9 @@ pub async fn run_mcp_server(ipc: IpcClient) -> Result<(), RunMcpError> {
 // 单元测试（Fix Round 1 item 2）
 // ---------------------------------------------------------------------------
 //
-// 选择：单测提取出的 [`check_hello`]（而非 fake daemon 发 `{"version": 2}`）
+// 选择：单测提取出的 [`check_hello`]（而非 fake daemon 发不匹配版本）
 // ——版本校验是承重的全部逻辑；fake daemon 方案需要一套自定义版本的 IPC
-// server，成本高于收益。happy path（版本 1）已由 mcp_tools.rs 的
+// server，成本高于收益。happy path（当前版本）已由 mcp_tools.rs 的
 // `ipc_hello_reports_protocol_version_and_injection_flag` 端到端钉扎。
 
 #[cfg(test)]
@@ -365,7 +371,8 @@ mod tests {
     fn check_hello_rejects_mismatched_versions() {
         // 钉扎（Fix Round 1 item 2）：不匹配 → 拒绝启动（Err），且错误为
         // Protocol 类、消息标识 daemon 版本与期望版本。
-        for version in [0u32, 2, 3, u32::MAX] {
+        // v2（T2）：旧版本 1 亦在拒绝集（树内客户端同批升级——Hello 硬门）。
+        for version in [0u32, 1, 3, u32::MAX] {
             let hello = ServerHello {
                 version,
                 allow_injection: true,

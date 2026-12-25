@@ -1017,6 +1017,7 @@ version = "0.0.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "context",
  "predicates",
  "protocol",
  "serde_json",

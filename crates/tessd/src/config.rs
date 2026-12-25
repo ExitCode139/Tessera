@@ -10,10 +10,20 @@
 //! 单文件 v2 链（测试/特殊部署）。两者 `conflicts_with`——同时给出 =
 //! usage 错误（无静默优先级）。legacy v1 `audit.jsonl` = 只读历史
 //! （验证器消费，daemon 永不再写）。
+//!
+//! scrollback ring 帽（T2，设计基线 D11/M5）：`--ring-per-pane-bytes`
+//! （默认 8 MiB/pane）与 `--ring-global-bytes`（默认全局 64 MiB，超额按
+//! LRU pane 淘汰最旧字节）。环满淘汰的诚实性由 `read_scrollback` 的
+//! `truncated` 标记承载（见 `tessd::scrollback`）。
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+
+/// per-pane scrollback 环默认帽：8 MiB（D11）。
+pub const DEFAULT_RING_PER_PANE_BYTES: u64 = 8 * 1024 * 1024;
+/// 全局 scrollback 环默认帽：64 MiB（M5）。
+pub const DEFAULT_RING_GLOBAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// tessd 命令行接口。
 #[derive(Debug, Parser)]
@@ -33,6 +43,14 @@ pub struct Cli {
     /// `--audit-dir`。与 `--audit-dir` 互斥。
     #[arg(long, value_name = "PATH", conflicts_with = "audit_dir")]
     pub audit_log: Option<PathBuf>,
+    /// per-pane scrollback 环帽（字节；默认 8 MiB，D11）。环满 → 最旧字节
+    /// 淘汰，`read_scrollback` 诚实标记 `truncated`。
+    #[arg(long, value_name = "BYTES")]
+    pub ring_per_pane_bytes: Option<u64>,
+    /// 全局 scrollback 环帽（字节；默认 64 MiB，M5）。总量超额 → LRU pane
+    /// （最旧 `last_ingest`）最旧字节循环淘汰。
+    #[arg(long, value_name = "BYTES")]
+    pub ring_global_bytes: Option<u64>,
     /// 子命令。
     #[command(subcommand)]
     pub command: Command,
@@ -74,15 +92,22 @@ pub struct Config {
     /// 是否允许输入注入工具。默认 `false`——§9.5 最小权限：注入工具注册
     /// 以此门控（Task 7 消费）。
     pub allow_injection: bool,
+    /// per-pane scrollback 环帽（字节；T2/D11，默认 8 MiB）。
+    pub ring_per_pane_bytes: u64,
+    /// 全局 scrollback 环帽（字节；T2/M5，默认 64 MiB）。
+    pub ring_global_bytes: u64,
 }
 
 impl Config {
-    /// 平台特定默认路径；`allow_injection` 恒为 `false`。
+    /// 平台特定默认路径；`allow_injection` 恒为 `false`；ring 帽为
+    /// [`DEFAULT_RING_PER_PANE_BYTES`] / [`DEFAULT_RING_GLOBAL_BYTES`]。
     pub fn default_paths() -> Self {
         Self {
             socket_path: default_socket_path(),
             audit: AuditSink::Dir(default_audit_dir()),
             allow_injection: false,
+            ring_per_pane_bytes: DEFAULT_RING_PER_PANE_BYTES,
+            ring_global_bytes: DEFAULT_RING_GLOBAL_BYTES,
         }
     }
 
@@ -93,10 +118,10 @@ impl Config {
 
     /// 从已解析的 CLI 构建配置。可测试入口（见 `tests/config.rs`）。
     ///
-    /// `--socket` / `--audit-dir` / `--audit-log` 覆盖优先于平台默认路径
-    /// （T9 Step 0：hermetic 测试唯一端点/审计；镜像 tess `--socket` 约定）。
-    /// `--audit-dir` 与 `--audit-log` 互斥由 clap `conflicts_with` 保证
-    /// （同时给出 = usage 错误，无静默优先级）。
+    /// `--socket` / `--audit-dir` / `--audit-log` / `--ring-*-bytes` 覆盖
+    /// 优先于平台默认（T9 Step 0：hermetic 测试唯一端点/审计；镜像 tess
+    /// `--socket` 约定；ring 帽 T2）。`--audit-dir` 与 `--audit-log` 互斥
+    /// 由 clap `conflicts_with` 保证（同时给出 = usage 错误，无静默优先级）。
     pub fn from_cli(cli: &Cli) -> Self {
         let mut config = Self::default_paths();
         if let Some(socket) = &cli.socket {
@@ -106,6 +131,12 @@ impl Config {
             config.audit = AuditSink::Dir(dir.clone());
         } else if let Some(file) = &cli.audit_log {
             config.audit = AuditSink::File(file.clone());
+        }
+        if let Some(bytes) = cli.ring_per_pane_bytes {
+            config.ring_per_pane_bytes = bytes;
+        }
+        if let Some(bytes) = cli.ring_global_bytes {
+            config.ring_global_bytes = bytes;
         }
         match &cli.command {
             Command::Daemon { allow_injection } => {

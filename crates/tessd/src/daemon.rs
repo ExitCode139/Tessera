@@ -1,14 +1,19 @@
-//! `tessd daemon` 真实托管（T9 Step 0——T7 报告 §8.1 全量交接）。
+//! `tessd daemon` 真实托管（T9 Step 0——T7 报告 §8.1 全量交接；T2 接线
+//! scrollback collector + ring store）。
 //!
-//! 占位 → 真实托管（brief 行 42-53 伪代码逐条）：
+//! 占位 → 真实托管（brief 行 42-53 伪代码逐条 + T2 增补）：
 //!
 //! ```text
 //! tessd daemon
+//!   → 构建事件总线（EventBus，容量 256）
+//!   → 构建 scrollback store（config ring 帽：8 MiB/pane + 64 MiB 全局）
+//!   → spawn_collector 订阅总线（同步订阅先于后端 spawn——无丢事件窗口）
 //!   → 构建后端（Phase 0 Windows 先行：PtyBackend headless 会话）
 //!   → 打开审计链（config.audit sink：Dir = 轮转 / File = hermetic 单文件）
 //!   → IpcServer::bind(config.socket_path)     // unix 0600 / Windows 命名管道
 //!   → serve(backend, audit_chain_log,
-//!           ServeOptions { allow_injection, agent: DAEMON_AGENT_LABEL })
+//!           ServeOptions { allow_injection, agent: DAEMON_AGENT_LABEL,
+//!                         scrollback: SharedScrollbackStore })
 //!   → 持有 JoinHandle；运行至进程终止（ctrl-c / SIGTERM）→ abort → 优雅退出
 //! ```
 //!
@@ -28,7 +33,11 @@
 //! 6. 停止机制 = [`tokio::task::JoinHandle::abort`]；abort 取消 owning task
 //!    → bridge/backend drop → PTY master 句柄关闭 → shell 退出（优雅拆除）；
 //!    终止路径 = ctrl-c（全平台）+ SIGTERM（unix，systemd/容器 stop）。
-//! 7. `read_scrollback` seam 未触碰（R17 裁决：Phase 0 结构化错误）。
+//!    collector 随 bus 关闭自行退出（backend drop → sender drop →
+//!    `RecvError::Closed`）；[`run`] 仍显式 abort + await（确定性拆除）。
+//! 7. `read_scrollback` 真实读取（T2/R17 关闭）：collector 摄入 bus 事件 →
+//!    `ScrollbackStore`（ring buffer + 块索引）→ IPC 经
+//!    [`SharedScrollbackStore`]（`protocol::ipc::ScrollbackSource`）读取。
 //!
 //! **安全不变量**：stdout 保留给 MCP stdio 通道（本模块运营日志一律经
 //! tracing → stderr，见 main.rs `init_tracing`）；无网络监听（仅 unix
@@ -43,15 +52,17 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use protocol::audit_v2::AuditChainLog;
-use protocol::ipc::{IpcServer, ServeOptions};
+use protocol::ipc::{IpcServer, ScrollbackSource, ServeOptions};
 use session::SessionBackend;
 use session::bus::EventBus;
 use session::pty::PtyBackend;
 
 use crate::config::{AuditSink, Config};
 use crate::host::DEFAULT_CHANNEL_CAPACITY;
+use crate::scrollback::{ScrollbackStore, SharedScrollbackStore, spawn_collector};
 
 /// 守护进程实例级审计标签（[`ServeOptions::agent`]）。
 ///
@@ -101,11 +112,17 @@ impl std::error::Error for DaemonError {
 
 /// 构造 [`ServeOptions`]（逻辑层可测单元）：
 /// - `allow_injection` 直通 config（§9.5 门控唯一来源 = daemon flag）；
-/// - `agent` = [`DAEMON_AGENT_LABEL`]（实例级审计标签）。
-pub fn serve_options(config: &Config) -> ServeOptions {
+/// - `agent` = [`DAEMON_AGENT_LABEL`]（实例级审计标签）；
+/// - `scrollback` 直通调用方（[`spawn_hosting`] 注入共享 store 适配器；
+///   测试/特殊部署可注入 `None` → ReadScrollback 结构化错误）。
+pub fn serve_options(
+    config: &Config,
+    scrollback: Option<Arc<dyn ScrollbackSource>>,
+) -> ServeOptions {
     ServeOptions {
         allow_injection: config.allow_injection,
         agent: DAEMON_AGENT_LABEL.to_owned(),
+        scrollback,
     }
 }
 
@@ -127,42 +144,70 @@ pub fn default_shell() -> String {
     }
 }
 
-/// 构建托管后端：一个 headless PTY 会话（[`PtyBackend::spawn`]）。
+/// 构建托管后端：一个 headless PTY 会话（[`PtyBackend::spawn`]），输出事件
+/// 发布到调用方传入的 `bus`（collector 订阅同一总线——T2）。
 ///
 /// Phase 0 Windows 先行路径（brief 行 48）；tmux 路径（TmuxBackend，T4）
 /// 属 Phase 0-WSL / 后续任务——**未**在此接线（见报告 deferrals）。
-fn spawn_backend() -> Result<Box<dyn SessionBackend>, DaemonError> {
-    let bus = EventBus::new(DEFAULT_CHANNEL_CAPACITY);
+fn spawn_backend(bus: EventBus) -> Result<Box<dyn SessionBackend>, DaemonError> {
     let shell = default_shell();
     let backend = PtyBackend::spawn(&shell, &[], bus).map_err(DaemonError::Backend)?;
     tracing::info!(shell = %shell, "hosting backend spawned (headless PTY session)");
     Ok(Box::new(backend))
 }
 
-/// 运行中的守护进程：owning task 句柄（停止机制 = [`JoinHandle::abort`]，
-/// §8.1 item 6）。
+/// 运行中的守护进程：owning task 句柄 + collector 句柄（停止机制 =
+/// [`JoinHandle::abort`]，§8.1 item 6；collector 亦随 bus 关闭自行退出——
+/// [`run`] 显式 abort + await 求确定性拆除）。
 pub struct RunningDaemon {
     /// IPC server owning task 句柄（持有 bridge + 审计 + 后端）。
     pub handle: tokio::task::JoinHandle<()>,
+    /// scrollback collector 句柄（T2；订阅 bus → store）。
+    pub collector: tokio::task::JoinHandle<()>,
 }
 
-/// 接线序列（逻辑层可测入口）：构建后端 → 打开审计链 → bind → serve。
+/// 接线序列（逻辑层可测入口）：总线/store/collector → 后端 → 审计链 →
+/// bind → serve。
 ///
-/// 次序按 brief 伪代码：后端构建失败先报（不占端点）；审计链打开失败
+/// 次序按 brief 伪代码 + T2 增补：collector **同步订阅**先于后端 spawn
+/// （[`spawn_collector`] 在 `tokio::spawn` 前注册订阅——无"后端已发布、
+/// 订阅未注册"丢事件窗口）；后端构建失败先报（不占端点）；审计链打开失败
 /// （目录不可写 / 尾行损坏 fail-closed 等）→ [`DaemonError::Serve`]（不占
 /// 端点）；bind 失败（already running 等）→ [`DaemonError::Bind`]（Windows
-/// 经 [`classify_bind_failure`] 映射清晰消息）。
+/// 经 [`classify_bind_failure`] 映射清晰消息）。collector spawn 之后的失败
+/// 路径 → abort collector（无任务泄漏）。
 pub fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError> {
-    let backend = spawn_backend()?;
+    let bus = EventBus::new(DEFAULT_CHANNEL_CAPACITY);
+    let store = Arc::new(Mutex::new(ScrollbackStore::new(
+        config.ring_per_pane_bytes,
+        config.ring_global_bytes,
+    )));
+    let collector = spawn_collector(bus.clone(), Arc::clone(&store));
+    match hosting_inner(config, bus, store) {
+        Ok(handle) => Ok(RunningDaemon { handle, collector }),
+        Err(e) => {
+            collector.abort();
+            Err(e)
+        }
+    }
+}
+
+/// [`spawn_hosting`] 内层（collector 已订阅）：后端 → 审计 → bind → serve。
+fn hosting_inner(
+    config: &Config,
+    bus: EventBus,
+    store: Arc<Mutex<ScrollbackStore>>,
+) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
+    let backend = spawn_backend(bus)?;
     let audit = open_audit_sink(&config.audit)?;
     let server = IpcServer::bind(&config.socket_path).map_err(|source| DaemonError::Bind {
         path: config.socket_path.clone(),
         source: classify_bind_failure(&config.socket_path, source),
     })?;
-    let handle = server
-        .serve(backend, audit, serve_options(config))
-        .map_err(DaemonError::Serve)?;
-    Ok(RunningDaemon { handle })
+    let scrollback = Arc::new(SharedScrollbackStore::new(store)) as Arc<dyn ScrollbackSource>;
+    server
+        .serve(backend, audit, serve_options(config, Some(scrollback)))
+        .map_err(DaemonError::Serve)
 }
 
 /// 按 config sink 打开审计链（Task 1 v2）：Dir = 生产轮转模式；File =
@@ -221,6 +266,10 @@ pub async fn run(config: &Config) -> Result<(), DaemonError> {
     daemon.handle.abort();
     // 等待取消完成（abort 是协作式的；确定性拆除后再退出）。
     let _ = daemon.handle.await;
+    // collector（T2）：backend drop → bus sender drop → `RecvError::Closed`
+    // 自行退出；显式 abort + await 求确定性（竞态窗口内未自退时取消之）。
+    daemon.collector.abort();
+    let _ = daemon.collector.await;
     tracing::info!("tessd daemon stopped");
     Ok(())
 }

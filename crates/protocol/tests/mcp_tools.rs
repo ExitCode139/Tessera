@@ -10,8 +10,8 @@
 //!   注入发生（经 bridge，绝不直接注入）；reject 零注入；
 //! - 默认（无 `--allow-injection`）工具列表**不含** `terminal.send_input`；
 //!   启用后含之（两态钉扎）；IPC 层同样拒绝（defense in depth）；
-//! - `read_scrollback` 调用后审计文件含工具调用条目（Phase 0 内容边界：
-//!   scrollback 源属 backend/session 层，未接线前返回结构化错误）；
+//! - `read_scrollback` 调用后审计文件含工具调用条目（T2：源未配置 →
+//!   结构化错误；配置后 `lines` + `truncated` 经 structured content 透传）；
 //! - 工具 schema 带 `version: 1` 声明（§4.4）；
 //! - R7 畸形输入：畸形 JSON 行 → 错误响应且继续服务；未知 IPC 请求变体
 //!   → 错误；未知 MCP 工具名 → JSON-RPC method-not-found；
@@ -33,7 +33,8 @@ use std::time::UNIX_EPOCH;
 use protocol::ApprovalDecision;
 use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
-    IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ServeOptions,
+    IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ScrollbackLines,
+    ScrollbackSource, ServeOptions,
 };
 use protocol::mcp::run_mcp_server_on;
 use rmcp::ServiceExt;
@@ -125,6 +126,30 @@ fn test_socket_path(nonce: &str) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// T2：mock scrollback 源（truncated 透传钉扎用）
+// ---------------------------------------------------------------------------
+
+/// 固定 scrollback 源：已知 pane 返回预设 lines + truncated；未知 pane →
+/// None（daemon 映射 unknown pane 错误）。
+struct FixedSource {
+    lines: Vec<String>,
+    truncated: bool,
+}
+
+impl ScrollbackSource for FixedSource {
+    fn read(&self, pane: &str, _range: Option<u64>) -> Option<ScrollbackLines> {
+        if pane == "pane-1" {
+            Some(ScrollbackLines {
+                lines: self.lines.clone(),
+                truncated: self.truncated,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 全栈 harness：IpcServer + MCP server + rmcp 测试客户端
 // ---------------------------------------------------------------------------
 
@@ -162,9 +187,19 @@ impl Drop for Harness {
     }
 }
 
-/// 搭建全栈：bind IPC server（mock 后端 + 审计）→ 连接 IpcClient →
-/// duplex 流上拉起 run_mcp_server_on → rmcp 客户端连接。
+/// 搭建全栈（无 scrollback 源——ReadScrollback → 结构化错误；真实读取/
+/// 透传钉扎见 `setup_with` + `read_scrollback_passes_through_truncated_flag`
+/// 与 tessd/tests/daemon_ring.rs）。
 async fn setup(allow_injection: bool) -> Harness {
+    setup_with(allow_injection, None).await
+}
+
+/// 搭建全栈（可注入 scrollback 源）：bind IPC server（mock 后端 + 审计）→
+/// 连接 IpcClient → duplex 流上拉起 run_mcp_server_on → rmcp 客户端连接。
+async fn setup_with(
+    allow_injection: bool,
+    scrollback: Option<Arc<dyn ScrollbackSource>>,
+) -> Harness {
     let nonce = unique_nonce();
     let socket_path = test_socket_path(&nonce);
     let audit_path = std::env::temp_dir().join(format!("tessera-t-audit-{nonce}.jsonl"));
@@ -183,6 +218,8 @@ async fn setup(allow_injection: bool) -> Harness {
             ServeOptions {
                 allow_injection,
                 agent: TEST_AGENT.to_owned(),
+                // T2：scrollback 源直通（setup 默认 None；透传测试注入 mock）。
+                scrollback,
             },
         )
         .expect("serve IPC server");
@@ -494,11 +531,11 @@ async fn injection_disabled_rejects_request_injection_at_ipc_layer() {
 }
 
 // ---------------------------------------------------------------------------
-// read_scrollback：审计覆盖 + Phase 0 内容边界
+// read_scrollback：审计覆盖 + 源未配置错误 + truncated 透传（T2）
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn read_scrollback_is_audited_and_reports_phase0_boundary() {
+async fn read_scrollback_unconfigured_source_errors_and_is_audited() {
     let h = setup(true).await;
     let result = call_tool(
         &h.client,
@@ -507,12 +544,12 @@ async fn read_scrollback_is_audited_and_reports_phase0_boundary() {
     )
     .await;
 
-    // Phase 0：scrollback 源属 backend/session 层（controller note 8），
-    // 未接线 → 结构化工具错误（诚实报告，不伪造内容）。
-    assert_eq!(result.is_error, Some(true), "Phase 0 应报工具级错误");
+    // 源未配置（setup 默认 None）→ 结构化工具错误（诚实报告，不伪造内容；
+    // T2 后 daemon 接线恒注入源——本测试钉扎 None 路径的诚实降级）。
+    assert_eq!(result.is_error, Some(true), "未配置源应报工具级错误");
     assert!(
         first_text(&result).contains("scrollback"),
-        "错误消息应说明 scrollback 边界：{}",
+        "错误消息应说明 scrollback：{}",
         first_text(&result)
     );
 
@@ -534,6 +571,35 @@ async fn read_scrollback_is_audited_and_reports_phase0_boundary() {
     );
     // 内容边界：审计绝不含 scrollback 内容（此处无源可泄；钉扎字段集）。
     assert!(entries[0]["payload"]["tool_call"].get("output").is_none());
+}
+
+#[tokio::test]
+async fn read_scrollback_passes_through_truncated_flag() {
+    // T2：真实读取面——mock 源返回 lines + truncated=true → MCP 工具结果
+    // structured content 透传两字段（agent 据此判断历史完整性）。
+    let source = FixedSource {
+        lines: vec!["l1".to_owned(), "l2".to_owned()],
+        truncated: true,
+    };
+    let h = setup_with(true, Some(Arc::new(source) as Arc<dyn ScrollbackSource>)).await;
+    let result = call_tool(
+        &h.client,
+        "terminal.read_scrollback",
+        json!({ "pane": "pane-1", "range": 50 }),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true), "已知 pane + 源 → 成功");
+    let structured = result
+        .structured_content
+        .as_ref()
+        .expect("成功结果应携带 structured content");
+    assert_eq!(structured.get("lines"), Some(&json!(["l1", "l2"])));
+    assert_eq!(
+        structured.get("truncated"),
+        Some(&json!(true)),
+        "truncated 必须经 MCP 工具面透传"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -5,8 +5,14 @@
 //! T9 Step 0 交接（T7 报告 §8.1）：serve 收 `Box<dyn SessionBackend>`
 //! （: Send 永久契约）；ApprovalBridge 由 serve 内部自建（daemon 侧不构造）；
 //! Hello 握手硬依赖；Windows `first_pipe_instance(true)` = "already running"
-//! 检测；`read_scrollback` seam 保持 Phase 0 结构化错误（R17 裁决——不伪造
-//! 内容）。
+//! 检测。
+//!
+//! T2/R17：`read_scrollback` 从 Phase 0 结构化错误 stub 迁移为**真实读取**
+//! ——harness 接线共享 `ScrollbackStore`（经 `SharedScrollbackStore` →
+//! `ServeOptions.scrollback`）；测试直接 `ingest_event` 合成字节（确定性——
+//! 真实 shell banner 非确定；bus → collector → store 全链路由
+//! `daemon_ring.rs` 钉扎）。未知 pane → Error（保留）；审计约定（只读臂
+//! 恰一条 ToolCall）原样维持。
 //!
 //! hermetic：唯一 socket/管道路径 + 临时审计文件 + Drop 清理（abort owning
 //! task，controller note 10）；不依赖预运行 daemon；无 tmux/zsh。
@@ -15,14 +21,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
-    IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ServeOptions,
+    IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer,
+    ScrollbackSource, ServeOptions,
 };
+use session::SessionEvent;
 use session::bus::EventBus;
 use session::pty::PtyBackend;
+use tessd::scrollback::{ScrollbackStore, SharedScrollbackStore};
 
 const TEST_AGENT: &str = "tessd";
 
@@ -77,6 +87,9 @@ struct Harness {
     ipc: IpcClient,
     socket_path: PathBuf,
     audit_path: PathBuf,
+    /// T2：共享 scrollback store（测试直接 ingest 合成字节；IPC 读取经
+    /// `SharedScrollbackStore` 适配器走同一把锁）。
+    store: Arc<Mutex<ScrollbackStore>>,
     _server: tokio::task::JoinHandle<()>,
     _temp: TempFiles,
 }
@@ -88,8 +101,8 @@ impl Drop for Harness {
     }
 }
 
-/// 搭建：真实 PtyBackend（headless shell 会话）→ bind → serve → 连接 +
-/// 预热握手（Windows 命名管道竞态防护，T7 harness 同模式）。
+/// 搭建：真实 PtyBackend（headless shell 会话）→ bind → serve（接线共享
+/// store）→ 连接 + 预热握手（Windows 命名管道竞态防护，T7 harness 同模式）。
 async fn setup(allow_injection: bool) -> Harness {
     let nonce = unique_nonce();
     let socket_path = test_socket_path(&nonce);
@@ -101,6 +114,16 @@ async fn setup(allow_injection: bool) -> Harness {
     #[cfg(windows)]
     let backend = PtyBackend::spawn("cmd.exe", &[], bus).expect("spawn cmd.exe");
 
+    // T2：ring store（帽充足——淘汰语义由 tests/scrollback.rs 单元钉扎；
+    // 本文件只钉扎 IPC 读取面）。不接 collector：合成摄入确定性（真实 shell
+    // 输出非确定）；bus → collector → store 全链路见 daemon_ring.rs。
+    let store = Arc::new(Mutex::new(ScrollbackStore::new(
+        8 * 1024 * 1024,
+        64 * 1024 * 1024,
+    )));
+    let scrollback =
+        Arc::new(SharedScrollbackStore::new(Arc::clone(&store))) as Arc<dyn ScrollbackSource>;
+
     let server = IpcServer::bind(&socket_path).expect("bind IPC 端点");
     let server_handle = server
         .serve(
@@ -109,6 +132,7 @@ async fn setup(allow_injection: bool) -> Harness {
             ServeOptions {
                 allow_injection,
                 agent: TEST_AGENT.to_owned(),
+                scrollback: Some(scrollback),
             },
         )
         .expect("serve IPC server");
@@ -125,6 +149,7 @@ async fn setup(allow_injection: bool) -> Harness {
         ipc,
         socket_path,
         audit_path,
+        store,
         _server: server_handle,
         _temp: TempFiles(temp),
     }
@@ -186,28 +211,35 @@ async fn list_sessions_returns_real_ptybackend_pane() {
 }
 
 // ---------------------------------------------------------------------------
-// read_scrollback seam（R17 裁决：Phase 0 结构化错误——不伪造内容）
+// read_scrollback 真实读取（T2/R17 关闭——合成摄入 + IPC 读取）
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn read_scrollback_reports_phase0_boundary_error_with_real_backend() {
+async fn read_scrollback_returns_real_lines_with_real_backend() {
     let h = setup(false).await;
-    let err = h
+    // 合成摄入（确定性内容；真实 shell banner 非确定，不混入断言）。
+    h.store.lock().unwrap().ingest_event(&SessionEvent::Output {
+        pane: "pane-1".to_owned(),
+        bytes: b"hello\nworld\n".to_vec(),
+    });
+    match h
         .ipc
         .request(IpcRequest::ReadScrollback {
             pane: "pane-1".to_owned(),
-            range: Some(50),
+            // range=2 = 恰好可用行数 → 不触发"range 超出"截断项
+            //（超出路径由 tests/scrollback.rs 真值表 + daemon_ring 钉扎）。
+            range: Some(2),
         })
         .await
-        .expect_err("Phase 0：scrollback 源未接线 → 结构化错误");
-    match err {
-        IpcError::Remote(msg) => assert!(
-            msg.contains("scrollback"),
-            "错误应说明 scrollback 边界（R17 seam）：{msg}"
-        ),
-        other => panic!("expected Remote error, got {other:?}"),
+        .expect("真实读取应成功（R17 关闭）")
+    {
+        IpcResponse::Scrollback { lines, truncated } => {
+            assert_eq!(lines, vec!["hello".to_owned(), "world".to_owned()]);
+            assert!(!truncated, "无淘汰 + range 未超出 → 不截断");
+        }
+        other => panic!("expected Scrollback, got {other:?}"),
     }
-    // seam 调用同样审计（只读臂约定；内容边界：无 scrollback 内容可泄）。
+    // 只读臂审计约定原样维持：恰一条 ToolCall（内容边界：无输出泄入审计）。
     let lines = audit_lines(&h.audit_path);
     let entries: Vec<&serde_json::Value> = lines
         .iter()
@@ -222,6 +254,37 @@ async fn read_scrollback_reports_phase0_boundary_error_with_real_backend() {
         entries[0]["payload"]["tool_call"]["tool"],
         serde_json::json!("terminal.read_scrollback")
     );
+    assert!(entries[0]["payload"]["tool_call"].get("output").is_none());
+}
+
+#[tokio::test]
+async fn read_scrollback_unknown_pane_errors_and_server_keeps_serving() {
+    let h = setup(false).await;
+    // 未知 pane → Error（保留 Phase 0 语义；R17 关闭的是"已知 pane 也错误"）。
+    let err = h
+        .ipc
+        .request(IpcRequest::ReadScrollback {
+            pane: "no-such-pane".to_owned(),
+            range: None,
+        })
+        .await
+        .expect_err("未知 pane 应返回错误");
+    match err {
+        IpcError::Remote(msg) => {
+            assert!(msg.contains("unknown pane"), "错误应说明未知 pane：{msg}")
+        }
+        other => panic!("expected Remote error, got {other:?}"),
+    }
+    // 服务器继续服务（R7）：后续合法请求正常。
+    match h
+        .ipc
+        .request(IpcRequest::ListSessions)
+        .await
+        .expect("list after unknown-pane error")
+    {
+        IpcResponse::Panes { panes } => assert_eq!(panes, vec!["pane-1".to_string()]),
+        other => panic!("expected Panes, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

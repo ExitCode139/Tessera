@@ -63,13 +63,19 @@ use crate::bridge::{AgentSource, ApprovalBridge, ApprovalId, PendingApprovalSumm
 use session::SessionBackend;
 
 /// IPC 线协议版本（Hello 握手交换；不匹配 → MCP server 拒绝启动）。
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+///
+/// v2（T2，R22 先例：形状变更 = breaking，additive 臂不 bump）：
+/// `Scrollback` 响应追加 `truncated`（淘汰诚实标记）+ `ReadScrollback`
+/// 从结构化错误 stub 转为真实读取（R17 关闭）。树内客户端（tessd mcp /
+/// tess CLI / 测试 harness）随本任务同批更新。
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// 请求通道容量：有界（背压）；owning task 串行消费，容量只影响排队深度。
 const REQUEST_CHANNEL_CAPACITY: usize = 64;
 
 /// 单行读取上限（1 MiB）：防御性边界——畸形/恶意超长行不会耗尽内存。
-/// 覆盖未来 scrollback 响应；当前 Phase 0 响应均为小对象。
+/// 覆盖 scrollback 响应（T2 兑现：dispatch 经 [`fit_scrollback_response`]
+/// 将 Scrollback 响应封顶至本界限内——超限丢弃最旧行 + 诚实 truncated）。
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 
 /// 连接任务 → owning task 的消息：请求 + 响应回信道。
@@ -91,8 +97,9 @@ pub enum IpcRequest {
     /// 列出可见 pane（MCP `session.list`）。
     ListSessions,
     /// 读取 pane scrollback（MCP `terminal.read_scrollback`）。
-    /// `range` = 末尾 N 行（`None` = 全部可用）；Phase 0 scrollback 源
-    /// 未接线（backend/session 层能力），一律返回结构化错误。
+    /// `range` = 末尾 N 行（`None` = 全部可用；`Some(0)` = 畸形 → Error）。
+    /// T2/R17：经 [`ServeOptions::scrollback`] 真实读取（ring buffer）；
+    /// 未知 pane → [`IpcResponse::Error`]。
     ReadScrollback { pane: String, range: Option<u64> },
     /// 请求注入（MCP `terminal.send_input`，经 bridge 审批，不直接注入）。
     RequestInjection { pane: String, text: String },
@@ -114,10 +121,10 @@ pub enum IpcResponse {
     Hello { version: u32, allow_injection: bool },
     /// [`IpcRequest::ListSessions`] 成功：pane 列表。
     Panes { panes: Vec<String> },
-    /// [`IpcRequest::ReadScrollback`] 成功：scrollback 行。
-    /// Phase 0 不产出（源未接线）——线契约占位，接线时追加产出即可。
-    #[allow(dead_code)]
-    Scrollback { lines: Vec<String> },
+    /// [`IpcRequest::ReadScrollback`] 成功：scrollback 行 + 诚实截断标记
+    /// （T2 v2：`truncated` = 曾有字节被淘汰 OR range 超出可用；行预算封顶
+    /// 见 [`fit_scrollback_response`]）。
+    Scrollback { lines: Vec<String>, truncated: bool },
     /// [`IpcRequest::RequestInjection`] 成功：pending 审批 id（未注入）。
     ApprovalCreated { id: u64 },
     /// [`IpcRequest::ResolveApproval`] 成功。
@@ -312,7 +319,7 @@ impl IpcClient {
 // ---------------------------------------------------------------------------
 
 /// [`IpcServer::serve`] 选项。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServeOptions {
     /// §9.5：守护进程是否以 `--allow-injection` 启动。`false` →
     /// [`IpcRequest::RequestInjection`] 一律拒绝（defense in depth）。
@@ -320,6 +327,36 @@ pub struct ServeOptions {
     /// 审计 `agent` 标签（工具调用记录 + bridge 注入记录共用）。
     /// 实例级标签——逐调用身份（peer credential）属 Phase 1。
     pub agent: String,
+    /// Scrollback 读取源（T2/R17）：daemon 接线 `tessd::scrollback` 的共享
+    /// store（[`SharedScrollbackStore`] 适配器——protocol 不认识具体 store
+    /// 类型，经本 trait 解耦）。`None` → [`IpcRequest::ReadScrollback`]
+    /// 返回结构化错误（源未配置；诚实报告，不伪造内容）。
+    ///
+    /// 注：本字段为 trait object → `ServeOptions` 不再派生 `Debug`
+    /// （`dyn ScrollbackSource` 非 Debug；Clone 保留）。
+    pub scrollback: Option<Arc<dyn ScrollbackSource>>,
+}
+
+/// Scrollback 读取结果（[`ScrollbackSource::read`] 返回）：行集 + 诚实
+/// 截断标记（真值表由 store 侧钉扎：曾有字节被淘汰 OR range 超出可用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollbackLines {
+    /// 行集（store 侧行切分语义）。
+    pub lines: Vec<String>,
+    /// `true` = 读取不完整（淘汰/range 超出）——MCP 工具面透传。
+    pub truncated: bool,
+}
+
+/// Scrollback 读取源（T2/R17）：scrollback 存储侧实现；IPC server 经
+/// [`ServeOptions::scrollback`] 持有，[`IpcRequest::ReadScrollback`] 时调用。
+///
+/// 同步读取（store 经 `Mutex` 守卫，临界区 = 复制；无 await 持有）。
+/// `Send + Sync + 'static`：owning task 经 `Arc` 持有（R9 单拥有者模型兼容；
+/// 不要求 store 内部任何异步能力）。
+pub trait ScrollbackSource: Send + Sync + 'static {
+    /// 读取 `pane` 的行集（`range` = 末尾 N 行；`None` = 全部可用）。
+    /// 返回 `None` = 未知 pane（dispatch 映射 [`IpcResponse::Error`]）。
+    fn read(&self, pane: &str, range: Option<u64>) -> Option<ScrollbackLines>;
 }
 
 /// IPC server：绑定端点（[`IpcServer::bind`]）后由 [`IpcServer::serve`]
@@ -514,6 +551,8 @@ async fn dispatch(
                 "pane={pane} range={}",
                 range.map_or_else(|| "all".to_owned(), |r| r.to_string())
             );
+            // 只读臂约定（T2 原样维持）：先写 v2 ToolCall 审计，fail-closed
+            // （审计写失败 → 拒绝调用）。
             if let Err(e) = bridge.log_tool_call(
                 &opts.agent,
                 "terminal.read_scrollback",
@@ -524,11 +563,34 @@ async fn dispatch(
                     message: format!("audit write failed (fail-closed): {e}"),
                 };
             }
-            // Phase 0 边界：scrollback 源属 backend/session 层（controller
-            // note 8），SessionBackend 契约尚无 scrollback 能力 → 诚实报告
-            // 结构化错误（不伪造内容）。接线 seam：替换本臂为后端读取。
-            IpcResponse::Error {
-                message: "scrollback source unavailable: SessionBackend does not yet expose scrollback (Phase 0 boundary — wire when the backend/session layer provides it)".to_owned(),
+            // R7：range=0 = 畸形参数 → 错误响应、不崩溃（MCP schema
+            // minimum:1 之外的原始 IPC 客户端路径；服务器继续服务）。
+            if range == Some(0) {
+                return IpcResponse::Error {
+                    message: "invalid range: must be at least 1".to_owned(),
+                };
+            }
+            // T2/R17：真实读取（ring buffer，经 ScrollbackSource）。
+            match opts.scrollback.as_deref() {
+                None => IpcResponse::Error {
+                    message:
+                        "scrollback source not configured (daemon did not wire a scrollback store)"
+                            .to_owned(),
+                },
+                Some(source) => match source.read(&pane, range) {
+                    Some(outcome) => {
+                        // 行预算封顶：序列化响应必须 ≤ MAX_LINE_BYTES
+                        // （客户端 take 限界——超限响应会被读层截断成协议
+                        // 错误；8 MiB 环全量读取可超）。超限 → 自最旧行
+                        // 丢弃（保留最新尾部），诚实 truncated=true。
+                        let (lines, truncated) =
+                            fit_scrollback_response(&outcome.lines, outcome.truncated);
+                        IpcResponse::Scrollback { lines, truncated }
+                    }
+                    None => IpcResponse::Error {
+                        message: format!("unknown pane: {pane}"),
+                    },
+                },
             }
         }
         IpcRequest::RequestInjection { pane, text } => {
@@ -591,6 +653,42 @@ async fn dispatch(
     }
 }
 
+/// Scrollback 响应行预算封顶（T2）：保证序列化响应行 ≤ [`MAX_LINE_BYTES`]
+/// （客户端 `take(MAX_LINE_BYTES)` 限界——超限响应在客户端读层被截断为
+/// 残缺 JSON → 协议错误；[`MAX_LINE_BYTES`] 文档"覆盖未来 scrollback
+/// 响应"在此兑现）。
+///
+/// 语义：自**最新行**起累计（精确序列化成本：逐行 `serde_json::to_string`
+/// 计长，含引号与转义膨胀），预算耗尽 → 丢弃更旧行（保留最新尾部，连续），
+/// `truncated=true`（诚实：有内容未送达）。单行超预算 → 空行集 +
+/// `truncated=true`（连续性优先；agent 可用 range 或接受封顶）。
+fn fit_scrollback_response(lines: &[String], truncated: bool) -> (Vec<String>, bool) {
+    /// 固定帧开销余量：`{"type":"scrollback","truncated":false}` + 换行 + 裕量。
+    const FIXED_OVERHEAD: usize = 96;
+    /// 每行分隔符（`,`）+ 裕量。
+    const LINE_SEPARATOR: usize = 2;
+    let mut remaining = (MAX_LINE_BYTES as usize).saturating_sub(FIXED_OVERHEAD);
+    let mut truncated = truncated;
+    // [start, len) 为保留尾部；自尾向前累计。
+    let mut start = lines.len();
+    while start > 0 {
+        let line = &lines[start - 1];
+        // String 序列化必成功；map_or 防御分支 = 最坏转义膨胀（控制字符
+        // → \u00XX 6 倍）+ 引号。
+        let cost =
+            serde_json::to_string(line).map_or(line.len() * 6 + 2, |s| s.len()) + LINE_SEPARATOR;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        start -= 1;
+    }
+    if start > 0 {
+        truncated = true;
+    }
+    (lines[start..].to_vec(), truncated)
+}
+
 /// 连接任务：行协议读写循环。畸形行 → 错误响应并**继续服务**（R7：不
 /// 崩溃、不断连）；EOF / IO 错误 / owning task 消失 → 关闭连接。
 async fn handle_connection<R, W>(read: R, mut write: W, tx: mpsc::Sender<IpcMessage>)
@@ -648,4 +746,67 @@ async fn write_response<W: AsyncWrite + Unpin>(
     line.push('\n');
     write.write_all(line.as_bytes()).await?;
     write.flush().await
+}
+
+// ---------------------------------------------------------------------------
+// 单元测试（T2：scrollback 响应行预算）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_LINE_BYTES, fit_scrollback_response};
+
+    #[test]
+    fn fit_keeps_whole_response_when_within_budget() {
+        let lines = vec!["hello".to_owned(), "world".to_owned()];
+        let (kept, truncated) = fit_scrollback_response(&lines, false);
+        assert_eq!(kept, lines, "预算内响应原样保留");
+        assert!(!truncated, "未丢弃行 → truncated 不变");
+    }
+
+    #[test]
+    fn fit_caps_to_newest_tail_and_marks_truncated() {
+        // 单行 ~600 KiB：预算（≈1 MiB - 96）容纳 ~1 行多 → 保留最新尾部、
+        // 丢弃更旧行、truncated=true。
+        let big = "x".repeat(600 * 1024);
+        let lines = vec![
+            "old-1".to_owned(),
+            "old-2".to_owned(),
+            big.clone(),
+            big.clone(),
+        ];
+        let (kept, truncated) = fit_scrollback_response(&lines, false);
+        assert!(truncated, "丢弃行 → truncated=true（诚实）");
+        assert!(!kept.is_empty(), "预算内应保留最新尾部");
+        assert_eq!(kept.last().unwrap(), &big, "保留的是最新行");
+        // 序列化验证：响应行确实 ≤ MAX_LINE_BYTES。
+        let resp = super::IpcResponse::Scrollback {
+            lines: kept.clone(),
+            truncated,
+        };
+        let serialized = serde_json::to_string(&resp).unwrap();
+        assert!(
+            serialized.len() < MAX_LINE_BYTES as usize,
+            "封顶后响应必须可被客户端完整读取：{} > {MAX_LINE_BYTES}",
+            serialized.len() + 1
+        );
+    }
+
+    #[test]
+    fn fit_huge_single_line_yields_empty_and_truncated() {
+        // 单行超预算（> 1 MiB）：连续性优先 → 空行集 + truncated=true。
+        let huge = "x".repeat(MAX_LINE_BYTES as usize + 1);
+        let (kept, truncated) = fit_scrollback_response(&[huge], false);
+        assert!(kept.is_empty());
+        assert!(truncated);
+    }
+
+    #[test]
+    fn fit_respects_existing_truncated_flag() {
+        // 预算内 + 已 truncated（store 侧淘汰标记）→ 保持 true（不降级）。
+        let lines = vec!["a".repeat(100); 4];
+        let (kept, truncated) = fit_scrollback_response(&lines, true);
+        assert_eq!(kept.len(), 4);
+        assert!(truncated);
+    }
 }

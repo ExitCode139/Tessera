@@ -9,6 +9,9 @@ publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+# Scrollback ring buffer（T2）：增量解析态 = context::blocks::BlockAssembler
+# （内部持有 Osc133Parser；per-pane 实例化，见 `scrollback`）。
+context = { path = "../context" }
 # MCP 代理子命令（Task 7）：`tessd mcp` 经 protocol::ipc 连接守护进程。
 protocol = { path = "../protocol" }
 session = { path = "../session" }

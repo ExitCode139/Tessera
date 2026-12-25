@@ -7,9 +7,12 @@
 //! - [`host::SessionHost`]：后端注册表（空壳——daemon 直接构建后端传 serve，
 //!   注册 API 属 Phase 1 候选，见 `daemon` 模块文档决策）；
 //! - [`config::Config`]：平台特定默认路径 + CLI flag/覆盖；
-//! - [`mcp_proxy`]：`tessd mcp` 子命令（stdio MCP 代理，Task 7）。
+//! - [`mcp_proxy`]：`tessd mcp` 子命令（stdio MCP 代理，Task 7）；
+//! - [`scrollback`]：scrollback ring buffer + collector（T2，D11/M5——
+//!   `read_scrollback` 真实读取，关 R17）。
 
 pub mod config;
 pub mod daemon;
 pub mod host;
 pub mod mcp_proxy;
+pub mod scrollback;

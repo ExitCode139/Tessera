@@ -7,9 +7,10 @@
 //! - `serve_options`：`agent` 实例标签钉扎（T8 §7.1：CLI 调用审计 agent =
 //!   此值）+ `allow_injection` 直通（§9.5 唯一来源 = daemon flag）；
 //! - `spawn_hosting`：bind → serve 序列对真实后端（PtyBackend）可用——
-//!   Hello 握手成功（版本 1）、ListSessions 返回真实 pane；
+//!   Hello 握手成功（当前协议版本，T2 = 2）、ListSessions 返回真实 pane；
 //! - 停止机制（§8.1 item 6）：`JoinHandle::abort()` → owning task 取消 →
-//!   新请求干净失败（连接关闭，非悬挂）。
+//!   新请求干净失败（连接关闭，非悬挂）；collector（T2）随 bus 关闭干净
+//!   退出（无悬挂、无 panic）。
 //!
 //! hermetic：唯一 socket/管道路径 + 临时审计文件 + Drop 清理；不依赖预运行
 //! daemon；无 tmux/zsh。真实 PtyBackend：unix `/bin/sh`、Windows `cmd.exe`
@@ -87,7 +88,7 @@ fn serve_options_pins_daemon_agent_label() {
     // T8 §7.1 交接：`ServeOptions.agent` = 全部 CLI 调用 + MCP 工具调用的
     // 审计标签（实例级）。钉扎决策值 "tessd"（brief 行 64 建议之一）。
     let config = Config::default_paths();
-    let opts = serve_options(&config);
+    let opts = serve_options(&config, None);
     assert_eq!(opts.agent, DAEMON_AGENT_LABEL);
     assert_eq!(opts.agent, "tessd", "agent 标签钉扎（评审可见的决策值）");
     // §9.5：默认（无 --allow-injection）= false。
@@ -95,6 +96,9 @@ fn serve_options_pins_daemon_agent_label() {
         !opts.allow_injection,
         "默认 allow_injection = false（§9.5）"
     );
+    // T2：scrollback 源直通（None → ReadScrollback 结构化错误；daemon 接线
+    // 注入 Some——真实读取面由 daemon_ring.rs / daemon_ipc.rs 钉扎）。
+    assert!(opts.scrollback.is_none());
 }
 
 #[test]
@@ -102,7 +106,7 @@ fn serve_options_passes_through_allow_injection_flag() {
     // §9.5 门控唯一来源：`tessd daemon --allow-injection` → ServeOptions。
     let cli = Cli::try_parse_from(["tessd", "daemon", "--allow-injection"]).unwrap();
     let config = Config::from_cli(&cli);
-    assert!(serve_options(&config).allow_injection);
+    assert!(serve_options(&config, None).allow_injection);
 }
 
 // ---------------------------------------------------------------------------
@@ -162,5 +166,17 @@ async fn spawn_hosting_serves_real_backend_and_abort_stops_serving() {
     assert!(
         matches!(err, IpcError::Io(_)),
         "abort 后应为 IO 错误（连接关闭），实际：{err:?}"
+    );
+
+    // collector（T2）拆除：显式 abort + 有界等待（无悬挂）。注：后端 reader
+    // 线程可能仍持有 bus sender（shell 未退出）→ collector 未必随 bus 关闭
+    // 自退——abort 为确定性兜底（daemon::run 同接线；自退语义的强钉扎见
+    // tests/scrollback.rs collector 测试与 daemon_ring.rs）。
+    daemon.collector.abort();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), daemon.collector)
+            .await
+            .is_ok(),
+        "collector 应在 abort 后终止（无悬挂）"
     );
 }

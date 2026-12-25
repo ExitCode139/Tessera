@@ -151,6 +151,8 @@ async fn setup(allow_injection: bool) -> Harness {
             ServeOptions {
                 allow_injection,
                 agent: TEST_AGENT.to_owned(),
+                // T2：本测试面不接线 scrollback 源（见 mcp_tools.rs 同注）。
+                scrollback: None,
             },
         )
         .expect("serve IPC server");
