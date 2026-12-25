@@ -16,6 +16,10 @@
 //! 临时审计文件 + fixture 仓库 Drop 清理 + abort 确定性拆除。测试 1/3 用真实
 //! PtyBackend（daemon_wiring 同模式）；测试 2 手动接线（bus + collector +
 //! store，无后端——确定性，输出由测试合成）。
+//!
+//! fix round（Important 3）：`chunked_scan_and_collector_ingest_concurrently_
+//! without_loss`——后台分块扫描线程 × collector paced 摄入并发（无永久丢失；
+//! 钉扎范围与确定性停滞检测不可行的理由见该测试文档）。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -99,16 +103,22 @@ fn test_config(socket_path: &Path, audit_path: &Path, workspace: Option<&Path>) 
 // fixture git 仓库（与 context/tests/index.rs 同模式）
 // ---------------------------------------------------------------------------
 
+/// hermetic（Minor 6）：`gitcfg` = 空全局配置（必须存在——git 对不存在的
+/// GIT_CONFIG_GLOBAL 路径 fatal）+ GIT_CONFIG_NOSYSTEM=1。
 struct FixtureRepo {
     dir: PathBuf,
+    gitcfg: PathBuf,
 }
 
 impl FixtureRepo {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("tessera-t3w-{tag}-{}", unique_nonce()));
         std::fs::create_dir_all(&dir).expect("create fixture dir");
-        run_git(&dir, &["init", "-b", "main"]);
-        Self { dir }
+        let gitcfg =
+            std::env::temp_dir().join(format!("tessera-t3w-gitcfg-{}.empty", unique_nonce()));
+        std::fs::write(&gitcfg, []).expect("write empty git config");
+        run_git(&dir, &gitcfg, &["init", "-b", "main"]);
+        Self { dir, gitcfg }
     }
     fn write(&self, rel: &str, content: &str) -> PathBuf {
         let path = self.dir.join(rel);
@@ -119,9 +129,10 @@ impl FixtureRepo {
         path
     }
     fn commit(&self, msg: &str) {
-        run_git(&self.dir, &["add", "-A"]);
+        run_git(&self.dir, &self.gitcfg, &["add", "-A"]);
         run_git(
             &self.dir,
+            &self.gitcfg,
             &[
                 "-c",
                 "user.name=test",
@@ -141,13 +152,16 @@ impl FixtureRepo {
 impl Drop for FixtureRepo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.gitcfg);
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_git(dir: &Path, gitcfg: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", gitcfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git 二进制应可运行");
     assert!(
@@ -161,20 +175,21 @@ fn run_git(dir: &Path, args: &[&str]) {
 // 测试 1：spawn_hosting 带 --workspace → 后台扫描 → IPC 索引查询真实命中
 // ---------------------------------------------------------------------------
 
-/// 轮询等待后台 full_scan 完成（`files >= min_files`；扫描窗口内查询阻塞在
-/// 锁上——诚实等待）。有界 10 s（D17① 校准：fixture 仓库 ≪ 1 s）。
+/// 轮询等待后台分块 full_scan **完成**（`last_scan` 仅在完成时设置——
+/// fix round Important 3：分块扫描中 `files` 可能仍在增长，不能作为完成
+/// 判据）。有界 10 s（D17① 校准：fixture 仓库 ≪ 1 s）。
 async fn wait_index_status(ipc: &IpcClient, min_files: usize) -> IndexStatusDto {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(IpcResponse::IndexStatusResponse { status }) =
             ipc.request(IpcRequest::IndexStatus).await
-            && status.files >= min_files
+            && status.last_scan.is_some()
         {
             return status;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "等待后台 full_scan 超时（files >= {min_files}）"
+            "等待后台 full_scan 超时（last_scan 已设置；min_files={min_files}）"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -224,7 +239,10 @@ async fn spawn_hosting_with_workspace_serves_index_queries() {
         .await
         .expect("IndexQuery")
     {
-        IpcResponse::IndexResults { hits, .. } => {
+        IpcResponse::IndexResults {
+            hits, truncated, ..
+        } => {
+            assert!(!truncated, "小结果集 → 不截断");
             assert!(
                 hits.iter().any(|h| matches!(
                     h,
@@ -287,13 +305,11 @@ async fn collector_feeds_joint_events_only_for_workspace_cwd() {
     let repo = FixtureRepo::new("feed");
     repo.write("main.py", "def helper():\n    return 1\n");
     repo.commit("seed");
-    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
-    index.full_scan().expect("full_scan");
 
-    let index = Arc::new(Mutex::new(index));
     let joint = Arc::new(Mutex::new(JointStore::new()));
+    // fix round Important 3：JointFeed 不再持索引锁——repo_state 经 root
+    // 锁无关计算（compose 不排队于后台扫描）。
     let feed = JointFeed {
-        index: Arc::clone(&index),
         joint: Arc::clone(&joint),
         root: repo.path().to_path_buf(),
     };
@@ -351,6 +367,86 @@ async fn collector_feeds_joint_events_only_for_workspace_cwd() {
     drop(bus);
     collector.abort();
     let _ = tokio::time::timeout(Duration::from_secs(5), collector).await;
+}
+
+// ---------------------------------------------------------------------------
+// T3 fix round — Important 3：分块扫描 × collector 摄入并发（无永久丢失）
+// ---------------------------------------------------------------------------
+
+/// 分块扫描与 collector 摄入并发：后台线程以 daemon 同款循环（锁 →
+/// `scan_next_batch` → 释放锁 → yield）扫描 300 文件仓库，**同时** paced
+/// 发布 25 个完成块（bus 容量 4——collector 若停滞即 Lagged 丢失）→
+/// 全部事件抵达 JointStore + 扫描以正确总量完成。
+///
+/// 钉扎范围（诚实边界）：本测试钉扎**并发活性**（分块扫描 + 摄入接线无
+/// 死锁/无永久丢失）。确定性"停滞检测"端到端测试不可行——daemon 内部
+/// 锁状态不可观察 + 扫描/摄入时长竞态；回归防护 = ① JointFeed 结构上
+/// 不持索引锁（repo_state 经 root 锁无关——编译期保证）+ ② context 层
+/// 分块语义钉扎（tests/index.rs::chunked_scan_commits_progress_per_batch：
+/// 批间进度可见/锁释放窗口）。T8 校准场景注记："大仓库负载下扫描——
+/// collector 停滞 / Lagged 率"（见任务报告）。
+#[tokio::test]
+async fn chunked_scan_and_collector_ingest_concurrently_without_loss() {
+    // 300 文件仓库（每文件 1 符号）→ 分块扫描跨多批（batch=4 → 75 批）。
+    let repo = FixtureRepo::new("interleave");
+    for i in 0..300 {
+        repo.write(
+            &format!("src/f{i:03}.rs"),
+            &format!("fn symbol_{i}() {{}}\n"),
+        );
+    }
+    repo.commit("seed");
+
+    let index = Arc::new(Mutex::new(
+        RepoIndex::open(repo.path()).expect("open git repo"),
+    ));
+    let joint = Arc::new(Mutex::new(JointStore::new()));
+    let feed = JointFeed {
+        joint: Arc::clone(&joint),
+        root: repo.path().to_path_buf(),
+    };
+    let bus = EventBus::new(4); // 小容量：collector 停滞 → Lagged 丢失（放大回归信号）
+    let store = Arc::new(Mutex::new(ScrollbackStore::new(1 << 20, 1 << 20)));
+    let collector = spawn_collector(bus.clone(), Arc::clone(&store), Some(feed));
+
+    // 后台分块扫描线程（daemon init_workspace spawn_blocking 循环的测试镜像）。
+    let scan_handle = std::thread::spawn(move || {
+        loop {
+            let progress = {
+                let mut guard = index.lock().unwrap_or_else(|e| e.into_inner());
+                guard.scan_next_batch(4).expect("scan batch")
+            }; // 锁释放（批间窗口——collector/查询可交错）。
+            if progress.done {
+                return progress.stats;
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    // paced 发布：每事件等待抵达（collector 跟上 → bus 不溢出）。
+    let root_str = repo.path().to_str().expect("utf8").to_owned();
+    for i in 0..25u32 {
+        bus.publish(SessionEvent::Output {
+            pane: format!("pane-{i}"),
+            bytes: osc_block_with_cwd(&root_str, &format!("cmd{i}")),
+        })
+        .expect("publish");
+        wait_joint_count(&joint, i as usize + 1).await;
+    }
+
+    // 拆除：bus drop → collector Closed 自退；扫描线程 join。
+    drop(bus);
+    let _ = tokio::time::timeout(Duration::from_secs(5), collector).await;
+    let stats = scan_handle
+        .join()
+        .expect("扫描线程不应 panic")
+        .expect("扫描应完成并产出统计");
+    assert_eq!(stats.files, 300, "分块扫描总量（并发摄入下）");
+    assert_eq!(stats.symbols, 300);
+
+    // 全部 25 事件抵达（无永久丢失——feed 锁无关，不排队于扫描）。
+    let count = joint.lock().unwrap().query(None, None).len();
+    assert_eq!(count, 25, "扫描窗口内摄入的事件应全部抵达：{count}");
 }
 
 // ---------------------------------------------------------------------------

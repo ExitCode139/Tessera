@@ -69,7 +69,7 @@ use std::time::Instant;
 
 use context::CommandBlock;
 use context::blocks::BlockAssembler;
-use context::index::RepoIndex;
+use context::index::repo_state_at;
 use context::joint::{JointStore, compose};
 use protocol::ipc::{ScrollbackLines, ScrollbackSource};
 use session::bus::EventBus;
@@ -460,20 +460,22 @@ impl ScrollbackSource for SharedScrollbackStore {
 /// - cwd 非 workspace 前缀（[`Path::starts_with`] 组件级）→ 跳过；
 /// - 其余 → compose + push（repo 状态为 compose 时刻现场——无缓存）。
 ///
-/// 锁序：index 锁（compose 内 repo_state shell-out）→ joint 锁（push）；
-/// scrollback store 锁**不**跨 compose 持有（collector 在 ingest 锁释放后
+/// **锁无关 repo_state**（fix round Important 3）：compose 经
+/// [`repo_state_at`]（仅需 `root`——git shell-out 不读索引状态）→ feed
+/// **不持索引锁**，不排队于后台分块扫描（扫描批间释放索引锁 + feed 无锁 =
+/// collector 摄入路径与扫描完全解耦）。锁序仅剩：joint 锁（push）；
+/// scrollback store 锁**不**跨 feed 持有（collector 在 ingest 锁释放后
 /// 喂入——git shell-out 临界区不阻塞 scrollback 摄入）。
 pub struct JointFeed {
-    /// 共享索引（daemon 接线 / IPC 查询同一把锁；compose 读）。
-    pub index: Arc<Mutex<RepoIndex>>,
     /// 共享联合事件存储（collector 写 / IPC 读）。
     pub joint: Arc<Mutex<JointStore>>,
-    /// workspace 根（cwd 前缀过滤基准）。
+    /// workspace 根（cwd 前缀过滤基准 + repo_state_at 计算基准）。
     pub root: PathBuf,
 }
 
 impl JointFeed {
-    /// 喂入一个完成块（过滤 → compose → push；见类型文档过滤语义）。
+    /// 喂入一个完成块（过滤 → repo_state_at → compose → push；见类型文档
+    /// 过滤语义 + 锁无关注记）。
     pub fn feed(&self, block: CommandBlock) {
         let Some(cwd) = block.cwd.as_deref() else {
             return; // cwd=None → 无法归属（诚实跳过）。
@@ -481,10 +483,9 @@ impl JointFeed {
         if !PathBuf::from(cwd).starts_with(&self.root) {
             return; // workspace 外 → 跳过。
         }
-        let event = {
-            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            compose(&block, &index)
-        };
+        // 锁无关现场 repo_state（fix round Important 3：不持索引锁）。
+        let repo = repo_state_at(&self.root);
+        let event = compose(&block, &repo);
         self.joint
             .lock()
             .unwrap_or_else(|e| e.into_inner())

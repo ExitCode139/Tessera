@@ -15,7 +15,18 @@ session = { path = "../session" }
 # - tree-sitter =0.26.13（MIT，MSRV 1.77）——0.27.x MSRV 1.90 > workspace
 #   rust-version 1.88，controller 钉扎禁用；
 # - 5 语法包全 MIT、精确钉版（lock 时逐个复核许可 + rust_version 字段）；
-#   tree-sitter-typescript 导出 LANGUAGE_TYPESCRIPT/LANGUAGE_TSX（非 LANGUAGE）。
+#   tree-sitter-typescript 导出 LANGUAGE_TYPESCRIPT/LANGUAGE_TSX（非 LANGUAGE）；
+#   `.tsx` 用 LANGUAGE_TSX 解析（fix round Important 1）。
+# - **传递依赖 R13 复核**（fix round Minor 5，crates.io API 2026-12-25）：
+#   cc 1.16.0（MIT OR Apache-2.0，MSRV 1.65）/ shlex 2.0.1（MIT OR
+#   Apache-2.0，1.46）/ find-msvc-tools 0.1.18（MIT OR Apache-2.0，1.65）/
+#   foldhash 0.2.0（Zlib，1.60）/ streaming-iterator 0.1.9（MIT OR
+#   Apache-2.0，1.56）/ indexmap 2.15.0（Apache-2.0 OR MIT，1.85）——全
+#   permissive 许可 ✓；
+#   ⚠ **tree-sitter-language 0.1.9（MIT）声明 rust_version 1.90 > workspace
+#   1.88**——传递 MSRV 超出工作区底线（0.1.7 = 1.77 可用；候选：钉扎
+#   0.1.7 或上调 workspace rust-version——controller 决策，本记录轮未实施；
+#   详见任务报告 Fix round §Minor 5）。
 tree-sitter = "=0.26.13"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"

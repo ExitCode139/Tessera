@@ -8,7 +8,8 @@
 //!   → 构建事件总线（EventBus，容量 256）
 //!   → 构建 scrollback store（config ring 帽：8 MiB/pane + 64 MiB 全局）
 //!   → （T3）--workspace 给出 → init_workspace：RepoIndex::open（非 git →
-//!     fail-fast）+ 后台 full_scan（spawn_blocking）+ JointStore
+//!     fail-fast）+ 后台**分块** full_scan（spawn_blocking；批间释放索引锁
+//!     ——fix round Important 3）+ JointStore
 //!   → spawn_collector 订阅总线（同步订阅先于后端 spawn——无丢事件窗口；
 //!     T3：JointFeed 喂联合事件）
 //!   → 构建后端（Phase 0 Windows 先行：PtyBackend headless 会话）
@@ -43,10 +44,12 @@
 //!    `ScrollbackStore`（ring buffer + 块索引）→ IPC 经
 //!    [`SharedScrollbackStore`]（`protocol::ipc::ScrollbackSource`）读取。
 //! 8. T3 workspace 接线：`--workspace` → [`init_workspace`]（RepoIndex::open
-//!    校验 git 仓库——非 git fail-fast 不占端点；后台 full_scan 经
-//!    `spawn_blocking`——不阻塞 daemon 启动）→ IPC 经 [`RepoIndexSource`] /
+//!    校验 git 仓库——非 git fail-fast 不占端点；后台**分块** full_scan 经
+//!    `spawn_blocking`（批间释放索引锁——fix round Important 3）——不阻塞
+//!    daemon 启动）→ IPC 经 [`RepoIndexSource`] /
 //!    [`JointStoreSource`] 服务 `index.*` / `context.joint_events`；collector
-//!    完成块经 [`JointFeed`]（cwd workspace 前缀过滤 → compose → push）。
+//!    完成块经 [`JointFeed`]（cwd workspace 前缀过滤 → 锁无关 repo_state →
+//!    compose → push；不持索引锁）。
 //!    无 `--workspace` → index/joint 源 None → 请求结构化错误（诚实报告）。
 //!
 //! **安全不变量**：stdout 保留给 MCP stdio 通道（本模块运营日志一律经
@@ -87,6 +90,11 @@ use crate::scrollback::{JointFeed, ScrollbackStore, SharedScrollbackStore, spawn
 /// 二进制/crate 名一致：Phase 0 单实例托管下，全部 CLI 调用与 MCP 工具调用
 /// 的审计记录落在该标签下，审计消费者可无歧义归属到 tessd 守护进程实例。
 pub const DAEMON_AGENT_LABEL: &str = "tessd";
+
+/// 后台分块扫描批大小（fix round Important 3）：委托
+/// [`context::index::DEFAULT_SCAN_BATCH`]（批间释放索引锁——查询/repo_state/
+/// collector 可交错；见 [`init_workspace`] 交互注记）。
+pub const SCAN_BATCH_FILES: usize = context::index::DEFAULT_SCAN_BATCH;
 
 /// 守护进程托管错误。
 #[derive(Debug)]
@@ -213,23 +221,37 @@ pub struct RunningDaemon {
 
 /// workspace 源装配（T3）：索引 + 联合事件存储 + 根。
 pub struct WorkspaceSources {
-    /// 共享索引（IPC 查询/重建 + collector compose 共用同一把锁）。
+    /// 共享索引（IPC 查询/重建 + 后台分块扫描共用同一把锁；collector 摄入
+    /// **不持**此锁——fix round Important 3，见 [`crate::scrollback::JointFeed`]）。
     pub index: Arc<Mutex<RepoIndex>>,
     /// 共享联合事件存储（collector 写 / IPC 读）。
     pub joint: Arc<Mutex<JointStore>>,
-    /// workspace 根（collector cwd 前缀过滤基准）。
+    /// workspace 根（collector cwd 前缀过滤 + repo_state_at 基准）。
     pub root: PathBuf,
 }
 
 /// 初始化 workspace 源（T3）：[`RepoIndex::open`]（校验 git 仓库——非 git /
 /// git 不可运行 → [`DaemonError::Workspace`] fail-fast，不占端点）+ 后台
-/// full_scan（brief："启动时后台低优先级 full_scan"——`spawn_blocking`，
-/// 不阻塞 daemon 启动；扫描失败 → error 日志，索引保持空——诚实退化，
-/// 不阻塞服务）。
+/// **分块** full_scan（brief："启动时后台低优先级 full_scan"——
+/// `spawn_blocking`，不阻塞 daemon 启动；扫描失败 → error 日志，索引保持
+/// 空/部分——诚实退化，不阻塞服务）。
 ///
-/// 扫描窗口语义：IPC 查询/重建阻塞在索引锁上（诚实等待；窗口长度 = 扫描
-/// 耗时——D17① 校准：tessera 仓库 52 文件 full_scan 373 ms）。后台任务
-/// fire-and-forget（daemon 拆除后进程退出即终止；无文件句柄长期持有）。
+/// **分块扫描**（fix round Important 3）：后台循环 = 锁 →
+/// `scan_next_batch(SCAN_BATCH_FILES)` → **释放锁** → yield → 重复，直至
+/// `done`。批间锁空闲 → IPC 查询/repo_state/collector 摄入可交错，避免
+/// 单锁持有整个扫描时长（→ bus 256 溢出 → `Lagged` → 永久 scrollback
+/// 丢失）。交互注记（scan ↔ collector ↔ bus 容量）：
+/// - collector 摄入路径**不持索引锁**（[`JointFeed`] 经 `repo_state_at`
+///   锁无关——见 scrollback.rs）→ feed 永不排队于扫描批；
+/// - 扫描批持锁窗口 ≈ batch × 单文件解析（D17① 均值 ~7 ms/文件 → 32 文件
+///   ≈ ~200 ms 典型上界）→ 批间查询阻塞有界；
+/// - **T8 校准场景**："大仓库负载下扫描——collector 停滞 / Lagged 率"
+///   （任务报告 §Concerns 记录；确定性停滞检测端到端测试不可行的理由见
+///   tests/daemon_workspace.rs 交错测试文档）。
+///
+/// 扫描窗口语义：IPC 查询阻塞在索引锁上（诚实等待；窗口 = 单批耗时——
+/// 非整轮扫描）。后台任务 fire-and-forget（daemon 拆除后进程退出即终止；
+/// 无文件句柄长期持有）。
 ///
 /// # Panics
 ///
@@ -242,18 +264,34 @@ fn init_workspace(root: &Path) -> Result<WorkspaceSources, DaemonError> {
     {
         let idx = Arc::clone(&index);
         tokio::task::spawn_blocking(move || {
-            let mut idx = idx.lock().unwrap_or_else(|e| e.into_inner());
-            match idx.full_scan() {
-                Ok(stats) => tracing::info!(
-                    files = stats.files,
-                    symbols = stats.symbols,
-                    elapsed_ms = stats.elapsed.as_millis() as u64,
-                    "workspace index scanned"
-                ),
-                Err(e) => tracing::error!(
-                    error = %e,
-                    "workspace full_scan failed; index stays empty (honest degradation)"
-                ),
+            // 分块循环（fix round Important 3）：批间释放索引锁。
+            loop {
+                let progress = {
+                    let mut guard = idx.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.scan_next_batch(SCAN_BATCH_FILES) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            // 批失败（git 消失等）→ 诚实退化：索引保持空/部分。
+                            tracing::error!(
+                                error = %e,
+                                "workspace scan batch failed; index stays empty/partial (honest degradation)"
+                            );
+                            return;
+                        }
+                    }
+                }; // 锁释放（批间窗口——查询/repo_state/collector 可交错）。
+                if progress.done {
+                    if let Some(stats) = progress.stats {
+                        tracing::info!(
+                            files = stats.files,
+                            symbols = stats.symbols,
+                            elapsed_ms = stats.elapsed.as_millis() as u64,
+                            "workspace index scanned"
+                        );
+                    }
+                    break;
+                }
+                std::thread::yield_now();
             }
         });
     }
@@ -292,8 +330,9 @@ pub async fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError
         Some(root) => Some(init_workspace(root)?),
         None => None,
     };
+    // JointFeed 不持索引锁（fix round Important 3）：repo_state 经 root
+    // 锁无关计算——collector 摄入不排队于后台分块扫描。
     let joint_feed = workspace.as_ref().map(|w| JointFeed {
-        index: Arc::clone(&w.index),
         joint: Arc::clone(&w.joint),
         root: w.root.clone(),
     });
@@ -327,7 +366,10 @@ fn hosting_inner(
     // T3：workspace 源 → IPC 适配器（无 --workspace → None → 结构化错误）。
     let (index, joint) = match workspace {
         Some(w) => (
-            Some(Arc::new(RepoIndexSource::new(Arc::clone(&w.index))) as Arc<dyn IndexSource>),
+            Some(
+                Arc::new(RepoIndexSource::new(Arc::clone(&w.index), w.root.clone()))
+                    as Arc<dyn IndexSource>,
+            ),
             Some(Arc::new(JointStoreSource::new(w.joint)) as Arc<dyn JointSource>),
         ),
         None => (None, None),
@@ -413,17 +455,23 @@ fn command_block_dto(b: &context::CommandBlock) -> CommandBlockDto {
     }
 }
 
-/// 索引源适配器（T3）：包装 `Arc<Mutex<RepoIndex>>`（daemon 后台扫描 /
-/// IPC 查询 / collector compose 共用同一把锁；临界区 = 查询/重建，无 await
-/// 持有）。经 [`ServeOptions::index`] 注入 IPC server。
+/// 索引源适配器（T3）：包装 `Arc<Mutex<RepoIndex>>`（daemon 后台分块扫描 /
+/// IPC 查询共用同一把锁；临界区 = 单批扫描/查询/重建，无 await 持有）。
+/// 经 [`ServeOptions::index`] 注入 IPC server。
+///
+/// `root` 独立持有（fix round Important 3）：[`IndexSource::repo_state`] 经
+/// [`context::index::repo_state_at`] **锁无关**计算（git shell-out 不读索引
+/// 状态）→ 不排队于后台扫描批。
 pub struct RepoIndexSource {
     index: Arc<Mutex<RepoIndex>>,
+    /// workspace 根（repo_state 锁无关路径基准；构造时克隆）。
+    root: PathBuf,
 }
 
 impl RepoIndexSource {
-    /// 以共享索引句柄创建。
-    pub fn new(index: Arc<Mutex<RepoIndex>>) -> Self {
-        Self { index }
+    /// 以共享索引句柄 + workspace 根创建。
+    pub fn new(index: Arc<Mutex<RepoIndex>>, root: PathBuf) -> Self {
+        Self { index, root }
     }
 }
 
@@ -458,12 +506,9 @@ impl IndexSource for RepoIndexSource {
             .collect()
     }
     fn repo_state(&self) -> RepoStateDto {
-        repo_state_dto(
-            self.index
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .repo_state(),
-        )
+        // 锁无关（fix round Important 3）：repo_state 仅需 root（git
+        // shell-out 不读索引状态）——不排队于后台分块扫描。
+        repo_state_dto(context::index::repo_state_at(&self.root))
     }
     fn status(&self) -> IndexStatusDto {
         let (files, symbols, last_scan, root) = self

@@ -34,16 +34,25 @@ fn unique_nonce() -> String {
 }
 
 /// fixture git 仓库（Drop 清理）。`git init -b main`（分支确定性）。
+///
+/// hermetic（Minor 6）：`gitcfg` = 空全局配置文件（**必须存在**——git 对
+/// 不存在的 `GIT_CONFIG_GLOBAL` 路径直接 fatal，实测钉扎）+ `GIT_CONFIG_NOSYSTEM=1`
+/// → 宿主全局/系统配置（aliases、core.excludesFile、init.templatedir、
+/// core.hooksPath 等）无法改变 fixture 行为；跨平台（Windows + WSL）。
 struct FixtureRepo {
     dir: PathBuf,
+    gitcfg: PathBuf,
 }
 
 impl FixtureRepo {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("tessera-t3-{tag}-{}", unique_nonce()));
         std::fs::create_dir_all(&dir).expect("create fixture dir");
-        run_git(&dir, &["init", "-b", "main"]);
-        Self { dir }
+        let gitcfg =
+            std::env::temp_dir().join(format!("tessera-t3-gitcfg-{}.empty", unique_nonce()));
+        std::fs::write(&gitcfg, []).expect("write empty git config");
+        run_git(&dir, &gitcfg, &["init", "-b", "main"]);
+        Self { dir, gitcfg }
     }
 
     /// 写文件（相对 repo 根；父目录自动创建）。
@@ -56,11 +65,22 @@ impl FixtureRepo {
         path
     }
 
-    /// `git add -A` + commit（每提交传 -c 身份——不依赖全局配置）。
+    /// 写**原始字节**（二进制垃圾 fixture——Minor 1 畸形输入测试）。
+    fn write_raw(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, bytes).expect("write fixture file");
+        path
+    }
+
+    /// `git add -A` + commit（每提交传 -c 身份——空全局配置下仍显式）。
     fn commit(&self, msg: &str) {
-        run_git(&self.dir, &["add", "-A"]);
+        run_git(&self.dir, &self.gitcfg, &["add", "-A"]);
         run_git(
             &self.dir,
+            &self.gitcfg,
             &[
                 "-c",
                 "user.name=test",
@@ -75,7 +95,7 @@ impl FixtureRepo {
 
     /// 新分支 + 切换。
     fn branch(&self, name: &str) {
-        run_git(&self.dir, &["checkout", "-b", name]);
+        run_git(&self.dir, &self.gitcfg, &["checkout", "-b", name]);
     }
 
     fn path(&self) -> &Path {
@@ -86,13 +106,16 @@ impl FixtureRepo {
 impl Drop for FixtureRepo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.gitcfg);
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+fn run_git(dir: &Path, gitcfg: &Path, args: &[&str]) -> std::process::Output {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", gitcfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git 二进制应可运行");
     assert!(
@@ -249,7 +272,7 @@ fn incremental_detects_add_modify_delete() {
     // modify：a.rs 改名符号；add：c.rs；delete：b.rs（文件系统删除）。
     repo.write("a.rs", "fn alpha_renamed() {}\n");
     repo.write("c.rs", "fn gamma() {}\n");
-    run_git(repo.path(), &["add", "c.rs"]);
+    run_git(repo.path(), &repo.gitcfg, &["add", "c.rs"]);
     std::fs::remove_file(repo.path().join("b.rs")).expect("remove b.rs");
 
     let stats = index.incremental().expect("incremental");
@@ -442,6 +465,218 @@ fn untracked_files_are_not_indexed() {
         !has_symbol(&index, "stray_fn", SymbolKind::Function),
         "未跟踪文件不入索引（git ls-files 语义，D9）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T3 fix round — Important 1：.tsx/.jsx JSX-aware 语法（RED 先行）
+// ---------------------------------------------------------------------------
+
+/// `.tsx`（JSX-in-TS）必须用 **LANGUAGE_TSX** 语法解析（TypeScript 语法不
+/// 覆盖 JSX——ERROR 节点 → 降级符号）；`.jsx` 用 tree-sitter-javascript
+/// （原生覆盖 JSX）。钉扎：JSX 组件文件 → 组件/接口/常量符号正确提取。
+#[test]
+fn tsx_and_jsx_files_extract_symbols_with_jsx_grammar() {
+    let repo = FixtureRepo::new("tsx");
+    repo.write(
+        "src/Panel.tsx",
+        "export interface PanelProps {\n  title: string;\n}\n\nexport function Panel(props: PanelProps) {\n  return <section className=\"panel\"><h1>{props.title}</h1></section>;\n}\n\nconst Footer = () => <footer>foot</footer>;\n",
+    );
+    repo.write(
+        "src/Card.jsx",
+        "export function Button(props) {\n  return <button className=\"btn\">{props.label}</button>;\n}\n\nconst Card = () => <div className=\"card\">body</div>;\n",
+    );
+    repo.commit("seed");
+
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+    index.full_scan().expect("full_scan");
+
+    // .tsx：interface → Trait；function 组件 → Function；箭头常量 → Const。
+    assert!(
+        has_symbol(&index, "PanelProps", SymbolKind::Trait),
+        ".tsx interface 应提取（TSX 语法）：{:?}",
+        symbol_names(&index)
+    );
+    assert!(
+        has_symbol(&index, "Panel", SymbolKind::Function),
+        ".tsx function 组件应提取（JSX 体不破坏声明）：{:?}",
+        symbol_names(&index)
+    );
+    assert!(
+        has_symbol(&index, "Footer", SymbolKind::Const),
+        ".tsx 箭头 JSX 常量应提取：{:?}",
+        symbol_names(&index)
+    );
+    // .jsx：tree-sitter-javascript 原生 JSX。
+    assert!(
+        has_symbol(&index, "Button", SymbolKind::Function),
+        ".jsx function 组件应提取：{:?}",
+        symbol_names(&index)
+    );
+    assert!(
+        has_symbol(&index, "Card", SymbolKind::Const),
+        ".jsx 箭头 JSX 常量应提取：{:?}",
+        symbol_names(&index)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T3 fix round — Minor 3：扩展名映射钉扎（.mts/.cts/.mjs/.cjs/.bash）
+// ---------------------------------------------------------------------------
+
+/// 每个扩展名 → 预期语言语法 + 符号向量（至少 .mjs/.bash 有符号向量——
+/// controller 要求；此处全量钉扎）。
+#[test]
+fn extension_mappings_extract_expected_symbols() {
+    let repo = FixtureRepo::new("extmap");
+    repo.write("src/a.mts", "export const VERSION_MTS = \"1\";\n");
+    repo.write("src/b.cts", "const MODE_CTS = 2;\n");
+    repo.write("src/c.mjs", "function runMjs(args) {\n  return args;\n}\n");
+    repo.write("src/d.cjs", "const MOD_CJS = { exports: {} };\n");
+    repo.write("scripts/e.bash", "deploy_app() {\n  echo deploying;\n}\n");
+    repo.commit("seed");
+
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+    index.full_scan().expect("full_scan");
+
+    // .mts / .cts → TypeScript 语法（variable_declarator → Const）。
+    assert!(
+        has_symbol(&index, "VERSION_MTS", SymbolKind::Const),
+        ".mts 应提取：{:?}",
+        symbol_names(&index)
+    );
+    assert!(
+        has_symbol(&index, "MODE_CTS", SymbolKind::Const),
+        ".cts 应提取：{:?}",
+        symbol_names(&index)
+    );
+    // .mjs → JavaScript 语法（function_declaration → Function）。
+    assert!(
+        has_symbol(&index, "runMjs", SymbolKind::Function),
+        ".mjs 应提取：{:?}",
+        symbol_names(&index)
+    );
+    // .cjs → JavaScript 语法。
+    assert!(
+        has_symbol(&index, "MOD_CJS", SymbolKind::Const),
+        ".cjs 应提取：{:?}",
+        symbol_names(&index)
+    );
+    // .bash → Bash 语法（function_definition 节点跨语言复用——Minor 2）。
+    assert!(
+        has_symbol(&index, "deploy_app", SymbolKind::Function),
+        ".bash 应提取（function_definition 复用）：{:?}",
+        symbol_names(&index)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T3 fix round — Minor 1：畸形输入 parse-recovery（无 panic 钉扎）
+// ---------------------------------------------------------------------------
+
+/// 二进制垃圾 / 截断源码（Rust + C-family）→ 不 panic，诚实 best-effort
+/// （空或部分符号）。钉扎"结构上无 panic"声明（tree-sitter 错误恢复 +
+/// lossy 文本 + 深度帽）。
+#[test]
+fn malformed_input_parses_without_panic() {
+    let repo = FixtureRepo::new("malformed");
+    // 二进制垃圾（NUL + 高位字节 + 控制字符混排；非 UTF-8）。
+    repo.write_raw(
+        "src/garbage.rs",
+        &[
+            0x00, 0xFF, 0xD7, 0x7F, 0x01, 0xC3, 0x28, 0x00, b'f', b'n', 0x9B, 0x00, 0xFE,
+        ],
+    );
+    // 截断 Rust 源码（未闭合括号/标识符中断）。
+    repo.write("src/truncated.rs", "fn broken(\nstruct Incomplete {\n");
+    // 截断 TypeScript（C-family；接口未闭合 + 类型注解中断）。
+    repo.write("src/truncated.ts", "interface Half {\nfunction f(: {\n");
+    repo.commit("seed");
+
+    // 无 panic 即通过（full_scan 对每个文件走 extract_symbols 错误恢复路径）。
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+    let stats = index
+        .full_scan()
+        .expect("full_scan 不应 Err（畸形 → 空/部分符号）");
+    // 三个畸形文件均入索引（stat 成功；符号 best-effort）。
+    assert_eq!(
+        stats.files, 3,
+        "畸形文件仍入索引（stat 层）：{}",
+        stats.files
+    );
+    // 诚实 best-effort：不伪造符号——truncated.rs 的 `fn broken(` 无完整
+    // function_item → 不产生 Function 符号（错误恢复不猜名称）。
+    assert!(
+        !has_symbol(&index, "broken", SymbolKind::Function),
+        "截断声明不应产生符号（不猜）：{:?}",
+        symbol_names(&index)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T3 fix round — Important 3：分块扫描（批间释放索引锁——collector 可交错）
+// ---------------------------------------------------------------------------
+
+/// 分块全量扫描：批间进度可见（files 增长）、last_scan 仅在完成时设置、
+/// 统计跨批聚合、最终态与 full_scan 等价。钉扎"锁释放窗口"语义的 API
+/// 契约（daemon 后台循环每批调用一次 → 批间锁空闲）。
+#[test]
+fn chunked_scan_commits_progress_per_batch() {
+    let repo = FixtureRepo::new("chunked");
+    for i in 0..6 {
+        repo.write(&format!("src/f{i}.rs"), &format!("fn sym_{i}() {{}}\n"));
+    }
+    repo.commit("seed");
+
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+
+    // 批 1（batch=2）：a/b 入索引；未完成；last_scan 仍 None（诚实：未扫完）。
+    let p1 = index.scan_next_batch(2).expect("batch 1");
+    assert_eq!(p1.processed, 2);
+    assert!(!p1.done, "批 1 不应完成");
+    assert!(p1.stats.is_none(), "未完成 → 无聚合统计");
+    let (files, symbols, last_scan, _) = index.status();
+    assert_eq!(files, 2, "批间进度可见（部分索引——诚实）：{files}");
+    assert_eq!(symbols, 2);
+    assert!(
+        last_scan.is_none(),
+        "扫描中 last_scan 应为 None（完成才设置）"
+    );
+    // 批间查询可见已提交部分。
+    assert!(has_symbol(&index, "sym_0", SymbolKind::Function));
+
+    // 批 2：c/d；仍未完成。
+    let p2 = index.scan_next_batch(2).expect("batch 2");
+    assert_eq!(p2.processed, 2);
+    assert!(!p2.done);
+    assert_eq!(index.status().0, 4);
+
+    // 批 3：e/f → 完成 + 聚合统计（跨批）。
+    let p3 = index.scan_next_batch(2).expect("batch 3");
+    assert_eq!(p3.processed, 2);
+    assert!(p3.done, "批 3 应完成");
+    let stats = p3.stats.expect("完成 → 聚合统计");
+    assert_eq!(stats.files, 6, "跨批聚合文件数");
+    assert_eq!(stats.symbols, 6, "跨批聚合符号数");
+    let (files, _, last_scan, _) = index.status();
+    assert_eq!(files, 6);
+    assert!(last_scan.is_some(), "完成 → last_scan 设置");
+
+    // 完成后再次调用 → 开始新一轮扫描（幂等重启；daemon 循环以 done 退出）。
+    let p4 = index.scan_next_batch(2).expect("restart");
+    assert!(!p4.done, "新一轮扫描从头开始");
+    assert_eq!(index.status().0, 2, "新轮次清空重建");
+
+    // 等价性：分块最终态 == full_scan（整轮同步）。
+    let full = index.full_scan().expect("full_scan");
+    assert_eq!(full.files, 6);
+    assert_eq!(full.symbols, 6);
+    for i in 0..6 {
+        assert!(has_symbol(
+            &index,
+            &format!("sym_{i}"),
+            SymbolKind::Function
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------

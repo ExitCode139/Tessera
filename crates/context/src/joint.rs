@@ -1,8 +1,11 @@
 //! 联合事件 v1（T3；设计基线 D9：命令执行 × 仓库状态融合）。
 //!
-//! 实现要点（brief Step 3 + controller rulings）：
-//! - [`compose`]：CommandBlock × 现场 repo_state × dirty_under_cwd
-//!   （cwd 前缀过滤——[std::path::Path::starts_with] 组件级语义）；
+//! 实现要点（brief Step 3 + controller rulings + fix round）：
+//! - [`compose`]：CommandBlock × repo_state × dirty_under_cwd
+//!   （cwd 前缀过滤——[std::path::Path::starts_with] 组件级语义）。
+//!   **fix round Important 3**：compose 收 `&RepoState`（调用方经
+//!   [context::index::repo_state_at] 锁无关计算——仅需 root，git shell-out
+//!   不读索引状态）→ collector 路径不持索引锁、不排队于后台扫描；
 //! - block.cwd = None → dirty_under_cwd 空（无法归属，诚实——不猜）；
 //! - [`JointStore`]：cap 10_000，淘汰最旧 + [JointStore::dropped] 诚实
 //!   计数（不静默丢弃）；
@@ -13,7 +16,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::CommandBlock;
-use crate::index::{RepoIndex, RepoState};
+use crate::index::RepoState;
 
 /// 联合事件存储容量（brief 钉扎：cap 10_000）。
 const CAP: usize = 10_000;
@@ -23,15 +26,17 @@ const CAP: usize = 10_000;
 pub struct JointEvent {
     /// 命令块（原样）。
     pub block: CommandBlock,
-    /// 组合时刻的仓库状态（现场——[RepoIndex::repo_state] 无缓存）。
+    /// 组合时刻的仓库状态（现场——[context::index::repo_state_at] 无缓存）。
     pub repo: RepoState,
     /// repo.dirty 中位于 block.cwd 前缀下的文件（绝对路径；cwd=None → 空）。
     pub dirty_under_cwd: Vec<PathBuf>,
 }
 
-/// 组合一个联合事件：block × 现场 repo_state × cwd 前缀过滤的 dirty。
-pub fn compose(block: &CommandBlock, index: &RepoIndex) -> JointEvent {
-    let repo = index.repo_state();
+/// 组合一个联合事件：block × repo_state × cwd 前缀过滤的 dirty。
+///
+/// **锁无关**（fix round Important 3）：repo 状态由调用方提供
+/// （[context::index::repo_state_at]——仅需 root）；本函数不持任何索引锁。
+pub fn compose(block: &CommandBlock, repo: &RepoState) -> JointEvent {
     let dirty_under_cwd = match block.cwd.as_deref() {
         // cwd 前缀过滤（组件级——"/a/sub2" 不匹配 "/a/sub"）。
         Some(cwd) => {
@@ -47,7 +52,7 @@ pub fn compose(block: &CommandBlock, index: &RepoIndex) -> JointEvent {
     };
     JointEvent {
         block: block.clone(),
-        repo,
+        repo: repo.clone(),
         dirty_under_cwd,
     }
 }

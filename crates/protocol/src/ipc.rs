@@ -172,10 +172,16 @@ pub enum IpcResponse {
     },
     /// [`IpcRequest::IndexQuery`] 成功（T3）：`kind` 决定 `hits` 载荷形态
     /// （Files → 路径串；Symbols → [`SymbolHitDto`]；Grep → [`LineHitDto`]）。
-    /// 统一变体 + 判别字段（agent 按请求 kind 解读）。
+    /// 统一变体 + 判别字段（agent 按请求 kind 解读）。`truncated` = 响应经
+    /// 行预算封顶（[`fit_index_results`] 自**首个命中**起保留至预算——索引
+    /// 命中无时间序，FIRST-to-budget 确定性选择；诚实标记，仿
+    /// [`IpcResponse::Scrollback`] / [`IpcResponse::JointEventsResponse`]）。
     IndexResults {
         kind: IndexQueryKind,
         hits: Vec<IndexHitDto>,
+        /// 行预算封顶标记（fix round Important 2：超限丢弃更旧命中——
+        /// additive 字段，协议版本保持 2（R22））。
+        truncated: bool,
     },
     /// [`IpcRequest::RepoState`] 成功（T3）：现场仓库状态（无缓存）。
     RepoStateInfo { state: RepoStateDto },
@@ -917,7 +923,15 @@ async fn dispatch(
                     })
                     .collect(),
             };
-            IpcResponse::IndexResults { kind, hits }
+            // 行预算封顶（fix round Important 2，仿 scrollback/joint）：序列化
+            // 响应必须 ≤ MAX_LINE_BYTES（客户端 take 限界——超限响应被截断为
+            // 残缺 JSON → 协议错误；minified 行单命中超预算 → 空集 + truncated）。
+            let (hits, truncated) = fit_index_results(hits);
+            IpcResponse::IndexResults {
+                kind,
+                hits,
+                truncated,
+            }
         }
         IpcRequest::RepoState => {
             if let Err(e) = bridge.log_tool_call(&opts.agent, "index.repo_state", "", None) {
@@ -1039,6 +1053,11 @@ fn fit_scrollback_response(lines: &[String], truncated: bool) -> (Vec<String>, b
 /// 响应行 ≤ [`MAX_LINE_BYTES`]（客户端 `take` 限界）。语义：自**最新事件**起
 /// 累计（精确序列化成本），预算耗尽 → 丢弃更旧事件（保留最新尾部），
 /// `truncated=true`（诚实：有事件未送达）。单事件超预算 → 空集 + truncated。
+///
+/// **blackout 边界**（fix round Minor 10，文档注记——无行为变更）：若**最新
+/// 单个事件**自身即超预算 → 所有查询返回空集 + `truncated=true`（总 blackout
+/// ——诚实：内容存在但无法送达，不伪造部分）。逐事件截断（单事件部分送达，
+/// 如 output 前缀保留）= T5/T8 候选，v1 不实施。
 fn fit_joint_events_response(events: Vec<JointEventDto>) -> (Vec<JointEventDto>, bool) {
     /// 固定帧开销余量：`{"type":"joint_events_response","truncated":false}` + 换行 + 裕量。
     const FIXED_OVERHEAD: usize = 112;
@@ -1075,6 +1094,55 @@ fn evt_serialized_len_fallback(evt: &JointEventDto) -> usize {
         + evt.repo.head.len()
         + evt.dirty_under_cwd.iter().map(|p| p.len()).sum::<usize>()
         + evt.repo.dirty.iter().map(|p| p.len()).sum::<usize>();
+    base * 6 + 256
+}
+
+/// 索引查询响应行预算封顶（fix round Important 2，仿
+/// [`fit_joint_events_response`]）：保证序列化响应行 ≤ [`MAX_LINE_BYTES`]
+/// （客户端 `take` 限界——超限响应被截断为残缺 JSON → 协议错误；MCP schema
+/// 的 `limit` maximum 为纵深防御，本函数为真实守卫）。
+///
+/// 语义：自**首个命中**起累计（精确序列化成本），预算耗尽 → 丢弃后续命中
+/// （保留**前部连续前缀**），`truncated=true`（诚实：有命中未送达）。
+/// **FIRST-to-budget 选择依据**（review 钉扎）：索引命中无时间序（query
+/// 序 = 文件序/符号序——确定性）→ 保留前缀与查询序语义一致；对比
+/// scrollback/joint 的"保留最新尾部"（那两类命中有时间序）。
+///
+/// 单命中超预算（minified 行 > 1 MiB，limit=1 亦超）→ 空集 + `truncated=
+/// true`（连续性优先；不伪造部分送达）。
+fn fit_index_results(hits: Vec<IndexHitDto>) -> (Vec<IndexHitDto>, bool) {
+    /// 固定帧开销余量：`{"type":"index_results","kind":"files","truncated":false}` + 换行 + 裕量。
+    const FIXED_OVERHEAD: usize = 96;
+    /// 每命中分隔符（`,`）+ 裕量。
+    const HIT_SEPARATOR: usize = 2;
+    let mut remaining = (MAX_LINE_BYTES as usize).saturating_sub(FIXED_OVERHEAD);
+    let mut truncated = false;
+    // [0, kept) 为保留前缀；自首向后累计。
+    let mut kept = 0usize;
+    for hit in &hits {
+        // IndexHitDto 序列化必成功；map_or 防御分支 = 最坏转义膨胀 + 引号。
+        let cost = serde_json::to_string(hit).map_or(hit_serialized_len_fallback(hit), |s| s.len())
+            + HIT_SEPARATOR;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        kept += 1;
+    }
+    if kept < hits.len() {
+        truncated = true;
+    }
+    (hits.into_iter().take(kept).collect(), truncated)
+}
+
+/// 单命中序列化长度回退估计（防御分支：理论不可达，serde 对 String 必成功）。
+fn hit_serialized_len_fallback(hit: &IndexHitDto) -> usize {
+    // 字段长度 + 控制字符转义膨胀上界（6 倍）+ JSON 结构引号/逗号裕量。
+    let base = match hit {
+        IndexHitDto::File { path } => path.len(),
+        IndexHitDto::Symbol { path, symbol } => path.len() + symbol.name.len() + 128,
+        IndexHitDto::Line { path, text, .. } => path.len() + text.len(),
+    };
     base * 6 + 256
 }
 
@@ -1143,7 +1211,72 @@ async fn write_response<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LINE_BYTES, fit_scrollback_response};
+    use super::{IndexHitDto, MAX_LINE_BYTES, fit_index_results, fit_scrollback_response};
+
+    #[test]
+    fn fit_index_keeps_whole_result_when_within_budget() {
+        let hits = vec![
+            IndexHitDto::File {
+                path: "src/a.rs".to_owned(),
+            },
+            IndexHitDto::File {
+                path: "src/b.rs".to_owned(),
+            },
+        ];
+        let (kept, truncated) = fit_index_results(hits);
+        assert_eq!(kept.len(), 2, "预算内原样保留");
+        assert!(!truncated, "未丢弃命中 → truncated=false");
+    }
+
+    #[test]
+    fn fit_index_caps_to_first_prefix_and_marks_truncated() {
+        // 单命中 ~600 KiB：预算（≈1 MiB - 96）容纳 ~1 个多 → 保留**前部**
+        // 连续前缀（FIRST-to-budget——索引命中无时间序）、丢弃后续、
+        // truncated=true。
+        let big = "x".repeat(600 * 1024);
+        let hits: Vec<IndexHitDto> = (0..4)
+            .map(|i| IndexHitDto::Line {
+                path: format!("src/f{i}.js"),
+                line_no: i as u32 + 1,
+                text: big.clone(),
+            })
+            .collect();
+        let (kept, truncated) = fit_index_results(hits);
+        assert!(truncated, "丢弃命中 → truncated=true（诚实）");
+        assert!(!kept.is_empty(), "预算内应保留前部前缀");
+        match &kept[0] {
+            IndexHitDto::Line { line_no, .. } => {
+                assert_eq!(*line_no, 1, "保留的是**首个**命中（前缀）");
+            }
+            other => panic!("expected Line hit, got {other:?}"),
+        }
+        // 序列化验证：响应行确实 ≤ MAX_LINE_BYTES（客户端可完整读取）。
+        let resp = super::IpcResponse::IndexResults {
+            kind: super::IndexQueryKind::Grep,
+            hits: kept.clone(),
+            truncated,
+        };
+        let serialized = serde_json::to_string(&resp).unwrap();
+        assert!(
+            serialized.len() < MAX_LINE_BYTES as usize,
+            "封顶后响应必须可被客户端完整读取：{} > {MAX_LINE_BYTES}",
+            serialized.len() + 1
+        );
+    }
+
+    #[test]
+    fn fit_index_huge_single_hit_yields_empty_and_truncated() {
+        // 单命中超预算（minified 行 > 1 MiB，limit=1 亦超）：连续性优先 →
+        // 空集 + truncated=true（fix round Important 2 钉扎）。
+        let huge = "x".repeat(MAX_LINE_BYTES as usize + 1);
+        let (kept, truncated) = fit_index_results(vec![IndexHitDto::Line {
+            path: "bundle.js".to_owned(),
+            line_no: 1,
+            text: huge,
+        }]);
+        assert!(kept.is_empty(), "超预算命中应丢弃（空集）");
+        assert!(truncated, "诚实 truncated=true");
+    }
 
     #[test]
     fn fit_keeps_whole_response_when_within_budget() {

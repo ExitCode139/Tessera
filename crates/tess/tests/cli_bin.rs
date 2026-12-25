@@ -706,16 +706,23 @@ async fn approve_unknown_id_fails_clearly() {
 
 /// fixture git 仓库（与 context/tests/index.rs / protocol/tests/index_tools.rs
 /// 同模式；每提交传 -c 身份）。
+///
+/// hermetic（Minor 6）：`gitcfg` = 空全局配置（必须存在——git 对不存在的
+/// GIT_CONFIG_GLOBAL 路径 fatal）+ GIT_CONFIG_NOSYSTEM=1。
 struct FixtureRepo {
     dir: PathBuf,
+    gitcfg: PathBuf,
 }
 
 impl FixtureRepo {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("tessera-t8b-{tag}-{}", unique_nonce()));
         std::fs::create_dir_all(&dir).expect("create fixture dir");
-        run_git(&dir, &["init", "-b", "main"]);
-        Self { dir }
+        let gitcfg =
+            std::env::temp_dir().join(format!("tessera-t8b-gitcfg-{}.empty", unique_nonce()));
+        std::fs::write(&gitcfg, []).expect("write empty git config");
+        run_git(&dir, &gitcfg, &["init", "-b", "main"]);
+        Self { dir, gitcfg }
     }
     fn write(&self, rel: &str, content: &str) {
         let path = self.dir.join(rel);
@@ -725,9 +732,10 @@ impl FixtureRepo {
         std::fs::write(&path, content).expect("write fixture file");
     }
     fn commit(&self, msg: &str) {
-        run_git(&self.dir, &["add", "-A"]);
+        run_git(&self.dir, &self.gitcfg, &["add", "-A"]);
         run_git(
             &self.dir,
+            &self.gitcfg,
             &[
                 "-c",
                 "user.name=test",
@@ -747,13 +755,16 @@ impl FixtureRepo {
 impl Drop for FixtureRepo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.gitcfg);
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_git(dir: &Path, gitcfg: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", gitcfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git 二进制应可运行");
     assert!(

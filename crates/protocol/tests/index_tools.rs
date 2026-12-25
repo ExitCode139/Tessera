@@ -83,16 +83,23 @@ fn unique_nonce() -> String {
     format!("{}-{}-{}", std::process::id(), nanos, n)
 }
 
+/// hermetic（Minor 6）：`gitcfg` = 空全局配置（必须存在——git 对不存在的
+/// GIT_CONFIG_GLOBAL 路径 fatal）+ GIT_CONFIG_NOSYSTEM=1 → 宿主配置无法
+/// 改变 fixture 行为；跨平台（Windows + WSL）。
 struct FixtureRepo {
     dir: PathBuf,
+    gitcfg: PathBuf,
 }
 
 impl FixtureRepo {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("tessera-t3i-{tag}-{}", unique_nonce()));
         std::fs::create_dir_all(&dir).expect("create fixture dir");
-        run_git(&dir, &["init", "-b", "main"]);
-        Self { dir }
+        let gitcfg =
+            std::env::temp_dir().join(format!("tessera-t3i-gitcfg-{}.empty", unique_nonce()));
+        std::fs::write(&gitcfg, []).expect("write empty git config");
+        run_git(&dir, &gitcfg, &["init", "-b", "main"]);
+        Self { dir, gitcfg }
     }
     fn write(&self, rel: &str, content: &str) -> PathBuf {
         let path = self.dir.join(rel);
@@ -103,9 +110,10 @@ impl FixtureRepo {
         path
     }
     fn commit(&self, msg: &str) {
-        run_git(&self.dir, &["add", "-A"]);
+        run_git(&self.dir, &self.gitcfg, &["add", "-A"]);
         run_git(
             &self.dir,
+            &self.gitcfg,
             &[
                 "-c",
                 "user.name=test",
@@ -125,13 +133,16 @@ impl FixtureRepo {
 impl Drop for FixtureRepo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.gitcfg);
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_git(dir: &Path, gitcfg: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", gitcfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git 二进制应可运行");
     assert!(
@@ -411,8 +422,13 @@ async fn index_files_query_returns_real_paths() {
         .expect("index.files 应成功");
 
     match resp {
-        IpcResponse::IndexResults { kind, hits } => {
+        IpcResponse::IndexResults {
+            kind,
+            hits,
+            truncated,
+        } => {
             assert_eq!(kind, IndexQueryKind::Files);
+            assert!(!truncated, "小结果集 → 不截断");
             let paths: Vec<&str> = hits
                 .iter()
                 .map(|h| match h {
@@ -447,8 +463,13 @@ async fn index_symbols_query_returns_real_symbols() {
         .expect("index.symbols 应成功");
 
     match resp {
-        IpcResponse::IndexResults { kind, hits } => {
+        IpcResponse::IndexResults {
+            kind,
+            hits,
+            truncated,
+        } => {
             assert_eq!(kind, IndexQueryKind::Symbols);
+            assert!(!truncated, "小结果集 → 不截断");
             assert!(!hits.is_empty(), "delta 应命中 compute_delta");
             let hit = &hits[0];
             match hit {
@@ -503,8 +524,13 @@ async fn index_grep_query_returns_line_hits() {
         .expect("index.grep 应成功");
 
     match resp {
-        IpcResponse::IndexResults { kind, hits } => {
+        IpcResponse::IndexResults {
+            kind,
+            hits,
+            truncated,
+        } => {
             assert_eq!(kind, IndexQueryKind::Grep);
+            assert!(!truncated, "小结果集 → 不截断");
             assert_eq!(hits.len(), 1, "NEEDLE 恰一处：{hits:?}");
             match &hits[0] {
                 IndexHitDto::Line {
@@ -535,6 +561,107 @@ async fn index_grep_query_returns_line_hits() {
     match resp {
         IpcResponse::IndexResults { hits, .. } => {
             assert_eq!(hits.len(), 1, "limit=1 → 1 命中");
+        }
+        other => panic!("expected IndexResults, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T3 fix round — Important 2：IndexResults 行预算封顶（fit_index_results）
+// ---------------------------------------------------------------------------
+
+/// 单条 >1MiB 压缩行（minified bundle，limit=1）→ 该命中超行预算 →
+/// **空集 + truncated=true**；响应仍为合法 JSON（客户端 `take` 限界读取
+/// 不产生协议错误——`request` 成功往返本身即证明；fix 前此路径 = 超限
+/// 响应被客户端截断为残缺 JSON → IpcError::Protocol）。
+#[tokio::test]
+async fn index_grep_minified_line_truncates_honestly() {
+    let repo = FixtureRepo::new("minified");
+    // 1.1 MiB 单行（> MAX_LINE_BYTES = 1 MiB）+ NEEDLE 标记。
+    let minified = format!("// NEEDLE {}\n", "x".repeat(1_100_000));
+    repo.write("bundle.js", &minified);
+    repo.commit("seed");
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+    index.full_scan().expect("full_scan");
+    let source = Arc::new(RepoIndexSource::new(index));
+    let h = setup(Some(source), None).await;
+
+    let resp = h
+        .ipc
+        .request(IpcRequest::IndexQuery {
+            kind: IndexQueryKind::Grep,
+            pattern: "NEEDLE".to_owned(),
+            limit: 1,
+        })
+        .await
+        .expect("minified-line grep 不应产生协议错误（fit 封顶保证）");
+    match resp {
+        IpcResponse::IndexResults {
+            hits, truncated, ..
+        } => {
+            assert!(truncated, "单命中超预算 → 诚实 truncated=true");
+            assert!(
+                hits.is_empty(),
+                "超预算命中应丢弃（空集）：{} 条",
+                hits.len()
+            );
+        }
+        other => panic!("expected IndexResults, got {other:?}"),
+    }
+}
+
+/// 大结果集（200 × ~8 KiB NEEDLE 行 ≈ 1.6 MiB > 预算）→ **自首个命中起
+/// 保留至预算**（FIRST-to-budget——索引命中无时间序，确定性选择；与查询
+/// 序语义一致）+ truncated=true；保留前缀仍为合法 JSON。
+#[tokio::test]
+async fn index_grep_large_result_set_drops_to_budget_with_truncated() {
+    let repo = FixtureRepo::new("biggrep");
+    let line = format!("// NEEDLE {}\n", "a".repeat(8_000));
+    repo.write("big.rs", &line.repeat(200));
+    repo.commit("seed");
+    let mut index = RepoIndex::open(repo.path()).expect("open git repo");
+    index.full_scan().expect("full_scan");
+    let source = Arc::new(RepoIndexSource::new(index));
+    let h = setup(Some(source), None).await;
+
+    // limit=1000（>> 200 命中）：grep 全量返回 → fit 封顶裁剪。
+    let resp = h
+        .ipc
+        .request(IpcRequest::IndexQuery {
+            kind: IndexQueryKind::Grep,
+            pattern: "NEEDLE".to_owned(),
+            limit: 1000,
+        })
+        .await
+        .expect("大结果集不应产生协议错误");
+    match resp {
+        IpcResponse::IndexResults {
+            hits, truncated, ..
+        } => {
+            assert!(truncated, "超预算 → truncated=true");
+            assert!(
+                !hits.is_empty() && hits.len() < 200,
+                "应保留预算内前缀（0 < n < 200）：{}",
+                hits.len()
+            );
+            // FIRST-to-budget：保留的是**前部**命中（行号升序前缀）。
+            match &hits[0] {
+                IndexHitDto::Line { line_no, .. } => {
+                    assert_eq!(*line_no, 1, "首命中应为第 1 行（前缀保留）：{line_no}");
+                }
+                other => panic!("expected Line hit, got {other:?}"),
+            }
+            let line_nos: Vec<u32> = hits
+                .iter()
+                .filter_map(|h| match h {
+                    IndexHitDto::Line { line_no, .. } => Some(*line_no),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                line_nos.windows(2).all(|w| w[0] < w[1]),
+                "保留命中应为连续前缀（行号升序）"
+            );
         }
         other => panic!("expected IndexResults, got {other:?}"),
     }
@@ -734,7 +861,7 @@ async fn joint_events_query_returns_composed_events() {
         structured: true,
     };
     let mut store = JointStore::new();
-    store.push(compose(&block, &index));
+    store.push(compose(&block, &index.repo_state()));
     let source = Arc::new(JointStoreSource {
         store: Mutex::new(store),
     });

@@ -283,6 +283,11 @@ fn send_input_route() -> ToolRoute<TesseraMcpHandler> {
 /// 索引查询默认 limit（响应行预算保护；schema 默认值与之对齐）。
 const INDEX_DEFAULT_LIMIT: usize = 100;
 
+/// 索引查询 limit schema 上界（fix round Important 2，纵深防御）：真实守卫 =
+/// dispatch 的 [`protocol::ipc::fit_index_results`] 行预算封顶（诚实
+/// `truncated`）；schema maximum 拒绝明显失控的请求（如 10^9）。
+const INDEX_LIMIT_MAX: i64 = 1000;
+
 fn index_files_tool() -> Tool {
     Tool::new_with_raw(
         "index.files",
@@ -293,7 +298,7 @@ fn index_files_tool() -> Tool {
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "Glob pattern matched against file basenames (e.g. \"*.ts\")." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 100)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": INDEX_LIMIT_MAX, "description": "Max results (default 100, max 1000). Responses are line-budget capped server-side; the result carries an honest `truncated` flag when hits were dropped to fit." },
             },
             "required": ["pattern"],
             "additionalProperties": false,
@@ -313,7 +318,7 @@ fn index_symbols_tool() -> Tool {
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "Case-insensitive substring matched against symbol names." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 100)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": INDEX_LIMIT_MAX, "description": "Max results (default 100, max 1000). Responses are line-budget capped server-side; the result carries an honest `truncated` flag when hits were dropped to fit." },
             },
             "required": ["pattern"],
             "additionalProperties": false,
@@ -333,7 +338,7 @@ fn index_grep_tool() -> Tool {
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "Substring to search for in file contents." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 100)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": INDEX_LIMIT_MAX, "description": "Max results (default 100, max 1000). Responses are line-budget capped server-side; the result carries an honest `truncated` flag when hits were dropped to fit." },
             },
             "required": ["pattern"],
             "additionalProperties": false,
@@ -416,7 +421,9 @@ fn index_files_route() -> ToolRoute<TesseraMcpHandler> {
                     })
                     .await
                 {
-                    Ok(IpcResponse::IndexResults { hits, .. }) => {
+                    Ok(IpcResponse::IndexResults {
+                        hits, truncated, ..
+                    }) => {
                         let files: Vec<&str> = hits
                             .iter()
                             .filter_map(|h| match h {
@@ -424,7 +431,10 @@ fn index_files_route() -> ToolRoute<TesseraMcpHandler> {
                                 _ => None,
                             })
                             .collect();
-                        Ok(CallToolResult::structured(json!({ "files": files })).into())
+                        Ok(CallToolResult::structured(
+                            json!({ "files": files, "truncated": truncated }),
+                        )
+                        .into())
                     }
                     Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
                     Err(e) => Ok(tool_error(e.to_string()).into()),
@@ -453,7 +463,9 @@ fn index_symbols_route() -> ToolRoute<TesseraMcpHandler> {
                     })
                     .await
                 {
-                    Ok(IpcResponse::IndexResults { hits, .. }) => {
+                    Ok(IpcResponse::IndexResults {
+                        hits, truncated, ..
+                    }) => {
                         let symbols: Vec<Value> = hits
                             .iter()
                             .filter_map(|h| match h {
@@ -468,7 +480,10 @@ fn index_symbols_route() -> ToolRoute<TesseraMcpHandler> {
                                 _ => None,
                             })
                             .collect();
-                        Ok(CallToolResult::structured(json!({ "symbols": symbols })).into())
+                        Ok(CallToolResult::structured(
+                            json!({ "symbols": symbols, "truncated": truncated }),
+                        )
+                        .into())
                     }
                     Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
                     Err(e) => Ok(tool_error(e.to_string()).into()),
@@ -497,7 +512,9 @@ fn index_grep_route() -> ToolRoute<TesseraMcpHandler> {
                     })
                     .await
                 {
-                    Ok(IpcResponse::IndexResults { hits, .. }) => {
+                    Ok(IpcResponse::IndexResults {
+                        hits, truncated, ..
+                    }) => {
                         let lines: Vec<Value> = hits
                             .iter()
                             .filter_map(|h| match h {
@@ -513,7 +530,10 @@ fn index_grep_route() -> ToolRoute<TesseraMcpHandler> {
                                 _ => None,
                             })
                             .collect();
-                        Ok(CallToolResult::structured(json!({ "lines": lines })).into())
+                        Ok(CallToolResult::structured(
+                            json!({ "lines": lines, "truncated": truncated }),
+                        )
+                        .into())
                     }
                     Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
                     Err(e) => Ok(tool_error(e.to_string()).into()),

@@ -1,7 +1,9 @@
-//! 联合事件测试（T3 Step 1 RED → Step 3 GREEN）。
+//! 联合事件测试（T3 Step 1 RED → Step 3 GREEN；fix round：compose 签名
+//! `(&CommandBlock, &RepoState)`——锁无关 repo 状态，Important 3）。
 //!
 //! 钉扎内容（brief Step 1/3 + controller rulings）：
-//! - `compose(block, index)`：block × repo_state × dirty_under_cwd（cwd 前缀过滤）；
+//! - `compose(block, repo_state)`：block × repo_state × dirty_under_cwd
+//!   （cwd 前缀过滤）；
 //! - block.cwd = None → dirty_under_cwd 空（无法归属，诚实）；
 //! - JointStore cap 10_000 + 诚实丢弃标记（dropped 计数 + 最旧淘汰）；
 //! - query(pane, since)：pane 过滤 + since（摄入时刻）过滤。
@@ -29,16 +31,22 @@ fn unique_nonce() -> String {
     format!("{}-{}-{}", std::process::id(), nanos, n)
 }
 
+/// hermetic（Minor 6）：`gitcfg` = 空全局配置（必须存在——git 对不存在的
+/// GIT_CONFIG_GLOBAL 路径 fatal）+ GIT_CONFIG_NOSYSTEM=1。
 struct FixtureRepo {
     dir: PathBuf,
+    gitcfg: PathBuf,
 }
 
 impl FixtureRepo {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("tessera-t3j-{tag}-{}", unique_nonce()));
         std::fs::create_dir_all(&dir).expect("create fixture dir");
-        run_git(&dir, &["init", "-b", "main"]);
-        Self { dir }
+        let gitcfg =
+            std::env::temp_dir().join(format!("tessera-t3j-gitcfg-{}.empty", unique_nonce()));
+        std::fs::write(&gitcfg, []).expect("write empty git config");
+        run_git(&dir, &gitcfg, &["init", "-b", "main"]);
+        Self { dir, gitcfg }
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
@@ -51,9 +59,10 @@ impl FixtureRepo {
     }
 
     fn commit(&self, msg: &str) {
-        run_git(&self.dir, &["add", "-A"]);
+        run_git(&self.dir, &self.gitcfg, &["add", "-A"]);
         run_git(
             &self.dir,
+            &self.gitcfg,
             &[
                 "-c",
                 "user.name=test",
@@ -74,13 +83,16 @@ impl FixtureRepo {
 impl Drop for FixtureRepo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.gitcfg);
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_git(dir: &Path, gitcfg: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", gitcfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git 二进制应可运行");
     assert!(
@@ -134,7 +146,10 @@ fn compose_joins_block_with_repo_state_and_dirty_under_cwd() {
     index.full_scan().expect("full_scan");
 
     let cwd = repo.path().to_str().expect("utf8 path").to_owned();
-    let evt = compose(&block("pane-1", "cargo test", Some(&cwd)), &index);
+    let evt = compose(
+        &block("pane-1", "cargo test", Some(&cwd)),
+        &index.repo_state(),
+    );
 
     // block 原样携带。
     assert_eq!(evt.block.pane, "pane-1");
@@ -180,7 +195,10 @@ fn compose_filters_dirty_to_block_cwd_prefix() {
 
     // block cwd = sub/ → 仅 sub 下的 dirty。
     let sub = repo.path().join("sub");
-    let evt = compose(&block("p", "ls", Some(sub.to_str().expect("utf8"))), &index);
+    let evt = compose(
+        &block("p", "ls", Some(sub.to_str().expect("utf8"))),
+        &index.repo_state(),
+    );
     let names: Vec<String> = evt
         .dirty_under_cwd
         .iter()
@@ -190,7 +208,7 @@ fn compose_filters_dirty_to_block_cwd_prefix() {
     assert!(names[0].contains("a-dirty.rs"), "{names:?}");
 
     // block cwd = None → 空（无法归属，诚实）。
-    let evt2 = compose(&block("p", "ls", None), &index);
+    let evt2 = compose(&block("p", "ls", None), &index.repo_state());
     assert!(
         evt2.dirty_under_cwd.is_empty(),
         "cwd = None → 空 dirty_under_cwd"
@@ -235,12 +253,21 @@ fn joint_store_query_filters_by_pane_and_since() {
     let index = RepoIndex::open(repo.path()).expect("open");
     let cwd = repo.path().to_str().expect("utf8").to_owned();
 
-    store.push(compose(&block("pane-a", "one", Some(&cwd)), &index));
+    store.push(compose(
+        &block("pane-a", "one", Some(&cwd)),
+        &index.repo_state(),
+    ));
     tokio_time_sleep(5);
     let mark = SystemTime::now();
     tokio_time_sleep(5);
-    store.push(compose(&block("pane-b", "two", Some(&cwd)), &index));
-    store.push(compose(&block("pane-a", "three", Some(&cwd)), &index));
+    store.push(compose(
+        &block("pane-b", "two", Some(&cwd)),
+        &index.repo_state(),
+    ));
+    store.push(compose(
+        &block("pane-a", "three", Some(&cwd)),
+        &index.repo_state(),
+    ));
 
     // pane 过滤。
     let a = store.query(Some("pane-a"), None);
