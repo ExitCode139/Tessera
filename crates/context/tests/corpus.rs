@@ -460,6 +460,10 @@ fn block_matches(b: &context::CommandBlock, e: &Expected) -> bool {
 /// 语料条目的 shell 族（per-shell 分解口径，T6）：按 id 前缀判别——
 /// `fish-*` → fish；`ps-*` → PowerShell；`zsh-*` → zsh；`tui-*` → 全屏 TUI
 /// 退化；其余 → bash（既有 Phase 0 条目无前缀，默认 bash）。
+///
+/// fix round Minor 3：与 `tests/eval/metrics_harness/src/accuracy.rs::shell_of`
+/// 同口径——跨 crate 重复（测试文件 ↔ harness 库，无共享模块），改动需双边
+/// 同步；新增 id 前缀时两处同改。
 fn shell_of(id: &str) -> &'static str {
     if id.starts_with("fish-") {
         "fish"

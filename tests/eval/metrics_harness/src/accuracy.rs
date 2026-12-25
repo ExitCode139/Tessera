@@ -71,6 +71,9 @@ pub struct ShellStats {
 /// 语料条目的 shell 族（与 corpus.rs `shell_of` 同口径）：
 /// `fish-*` → fish；`ps-*` → powershell；`zsh-*` → zsh；`tui-*` → tui-degraded；
 /// 其余 → bash（既有 Phase 0 条目无前缀，默认 bash）。
+///
+/// fix round Minor 3：与 `crates/context/tests/corpus.rs::shell_of` 跨 crate
+/// 重复（无共享模块）——改动需双边同步；新增 id 前缀时两处同改。
 pub fn shell_of(id: &str) -> &'static str {
     if id.starts_with("fish-") {
         "fish"

@@ -53,6 +53,27 @@
 //! （实证），守护进程须以 `-ExecutionPolicy Bypass` spawn（或用户调整策略）；
 //! PS 7.x 默认 RemoteSigned（本地脚本允许）。被阻止时 shell 从未 source 脚本
 //! → 无标记 → 下游 `structured=false`（诚实退化，不伪造）。
+//!
+//! **已知限制（fix round，PowerShell 静默丢失）**：连续重复命令——PSReadLine
+//! `HistoryNoDuplicates`（默认 ON）在 `AddToHistoryHandler` **之前**短路纯空白与
+//! 连续重复行 → 该命令无 B → 下一 prompt 只发 A → echo+输出累积在开放块 prompt
+//! 段、被下一 PromptStart 替换 → **该块静默丢失**（不发出，甚至非 `structured=false`）。
+//! 无干净的免 dedup 钩子（改 `HistoryNoDuplicates` = 用户可见历史副作用）；
+//! alternate B source = follow-up/T8 候选（功能缓解经评审裁决延期）。
+//!
+//! **已知限制（fix round，fish 版本边界）**：验证范围 = fish 3.x + 4.0–4.2.x
+//! （钉扎 4.2.1）。fish ≥ 4.3 原生发无参数 `133;B`（prompt **末尾**）→ 解析器
+//! 认（严格体匹配）→ 键入前 `seen_b` → echo+输出落 body 段、prompt 段无换行 →
+//! `real_stream=false` → 合成模型（command=echo+输出拼接、output=空——静默
+//! 误归属）。解析器侧原生 vs 脚本 B 判别 = **延期**（T2/T3 `osc133.rs`/
+//! `blocks.rs` 稳定关键面，评审裁决划出 T6；T8 候选）。子情形：fish 4.0.0
+//! 原生 C 早于 `cmdline_url` 参数——裸 `133;C` 被当 OutputEnd → output 字段空
+//! （块仍闭合；command/cwd/exit  intact）。
+//!
+//! **已知限制（fix round，fish 环境依赖）**：prompt 经 `prompt_pwd`（系统函数）
+//! 渲染 cwd——极简 fish 安装缺之则 prompt 渲染失败 → 无 A 标记 → 静默
+//! `structured=false`（诚实退化）。fish e2e 用 `--no-config`（fish 4.x 专属
+//! 选项）：3.x 主机上 spawn 失败而非跳过——有意钉扎的脆弱性，记录在案。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -66,7 +87,9 @@ pub enum Shell {
     Bash,
     /// zsh。
     Zsh,
-    /// fish（T6；钉扎 fish 4.2.1，兼容 fish 3.x——见 [`fish_script`]）。
+    /// fish（T6；验证范围 3.x + 4.0–4.2.x，钉扎 4.2.1——fish ≥ 4.3 原生
+    /// 无参数 B（prompt 末尾）致 echo/输出误归属，解析器侧处理经评审裁决延期
+    /// （T8 候选），见 [`fish_script`]）。
     Fish,
     /// PowerShell（T6；pwsh 7.x 与 Windows PowerShell 5.1 均支持——
     /// PSReadLine `AddToHistoryHandler` 自 2.0.0 起可用，见 [`powershell_script`]）。
@@ -258,12 +281,23 @@ PS1='%~ $ '
 ///   - fish ≥ 4 原生在 `fish_postexec` 事件触发**之前**发 `OSC 133;D;<code>`
 ///     （WSL fish 4.2.1 实证）；解析器在首个 D 处闭合块、对无开放块的第二个
 ///     D 忽略——故本脚本的 D 在 fish 4.x 为 no-op、在 fish 3.x（无原生标记）
-///     闭合块：一份脚本覆盖两代 fish；
+///     闭合块：覆盖 fish 3.x 与 4.0–4.2.x（验证范围，钉扎 4.2.1）；
 ///   - 若在 postexec 发 C，fish 4.x 下原生 D 闭合块后 C 会新开放块、其后的
 ///     D 再发出重复块（计数污染）；C 对真实流提取非必要（B..D = 输出）。
 /// - fish 4.x 原生 `133;A;click_events=1` / `133;C;cmdline_url=...` 携带参数；
 ///   解析器对标记体严格匹配（`context::osc133`）→ 原生参数化标记被忽略，
 ///   与本脚本的无参数标记不冲突（接口测试钉死共存解析）。
+/// - **版本边界（fix round Important 2）**：fish ≥ 4.3 原生发无参数 `133;B`
+///   （prompt **末尾**）——解析器认（严格体匹配）→ 键入前 `seen_b` → echo+
+///   输出落 body 段、prompt 段无换行 → `real_stream=false` → 合成模型
+///   （command=echo+输出拼接、output=空——静默误归属）。解析器侧原生 vs
+///   脚本 B 判别 = 延期（T2/T3 `osc133.rs`/`blocks.rs` 稳定关键面，评审裁决；
+///   T8 候选）。子情形：fish 4.0.0 原生 C 早于 `cmdline_url` 参数——裸
+///   `133;C` 被当 OutputEnd → output 路由至尾部 → output 字段空（块仍闭合；
+///   command/cwd/exit 完好）。
+/// - **环境依赖（fix round Minor 4）**：prompt 经 `prompt_pwd`（系统函数）
+///   渲染 cwd——极简 fish 安装缺之则 prompt 渲染失败 → 无 A 标记 → 静默
+///   `structured=false`（诚实退化，不伪造）。
 /// - `__tessera_loaded` 守卫防双重 source（守护进程重启后重复注入）。
 pub fn fish_script() -> &'static str {
     r#"# Tessera shell integration — fish (design §4.5(1)).
@@ -286,6 +320,12 @@ pub fn fish_script() -> &'static str {
 # - fish 4.x native `133;A;click_events=1` / `133;C;cmdline_url=...` markers
 #   carry parameters; the Tessera parser matches marker bodies strictly and
 #   ignores them — no conflict with the parameter-less markers emitted here.
+# Version boundary (review fix round): verified on fish 3.x + 4.0-4.2.x
+# (pinned 4.2.1). fish >= 4.3 emits a native parameter-less B at prompt END;
+# the parser honors it -> echo/output misattribution (silent). Parser-side
+# handling is deferred (T8 candidate). fish 4.0.0's native C lacks the
+# cmdline_url parameter -> a bare 133;C is honored as OutputEnd -> empty
+# output field (block still closes; command/cwd/exit intact).
 
 # Guard against double-sourcing (re-injection after daemon restart).
 if set -q __tessera_loaded
@@ -316,12 +356,21 @@ end
 ///   再发 `A`，返回 `<cwd> $ ` prompt 文本（镜像 bash PROMPT_COMMAND 的
 ///   C/D/A + PS1 模式；cwd = `(Get-Location).ProviderPath`）；
 /// - PSReadLine `AddToHistoryHandler`（行接受 = 命令开始）：发 `B`、置开放块
-///   标志、**返回 `$true`**（文档化 AddToHistoryOption 语义：`$true` =
-///   MemoryAndFile——历史行为不变；返回值是历史选项而非改写后的行）；
+///   标志、**返回 `GetDefaultAddToHistoryOption($Line)`**——保留 PSReadLine
+///   默认加史决策，含敏感正则 → `MemoryOnly`（fix round 探针实证：
+///   `password=`/`token=`/`secret` 行 → MemoryOnly、普通行 → MemoryAndFile，
+///   PSReadLine 2.0.0 与 2.4.5 一致）。`return $true` 会强制 MemoryAndFile →
+///   敏感行持久化到 history.txt（secret 磁盘泄漏）——fix round Minor 2 修复；
 /// - 退出码：`$?` 于 prompt 体**首件事**捕获（函数调用边界保留 `$?`，但赋值
 ///   会重置它——PS 5.1/7.7 实证）；D 码 = `$?` 为真时 0、否则
 ///   `$LASTEXITCODE`。**已知限制**：失败的 PS cmdlet（管道无原生命令）报告
-///   滞留的 `$LASTEXITCODE`——PS cmdlet 失败不携带退出码（best effort）。
+///   滞留的 `$LASTEXITCODE`——PS cmdlet 失败不携带退出码（best effort）；
+///   Ctrl-C 中断同样报滞留 `$LASTEXITCODE`（fix round Minor 5）。
+/// - **已知限制（fix round Important 1，静默丢失）**：连续重复命令——
+///   PSReadLine `HistoryNoDuplicates`（默认 ON）在 handler **之前**短路 →
+///   无 B → 下一 prompt 只发 A → echo+输出累积在开放块 prompt 段、被下一
+///   PromptStart 替换 → **该块静默丢失**（不发出，甚至非 `structured=false`）。
+///   alternate B source = follow-up/T8 候选（功能缓解经评审裁决延期）。
 /// - **诚实退化**：PSReadLine 或其 `AddToHistoryHandler` 不可用 → 不发任何
 ///   标记（守卫先于钩子注册与 prompt 定义）——收集器见无标记流、产出
 ///   `structured=false` 块。绝不伪造部分结构（silent-exec=0 族不变量）。
@@ -338,13 +387,21 @@ pub fn powershell_script() -> &'static str {
 #   previous block, then A; returns the "<cwd> $ " prompt text (mirrors the
 #   bash PROMPT_COMMAND C/D/A + PS1 pattern);
 # - PSReadLine AddToHistoryHandler (line accepted = command start): emits B,
-#   flags the open block, and returns $true (documented AddToHistoryOption
-#   semantics: $true = MemoryAndFile — history behavior unchanged);
+#   flags the open block, and returns GetDefaultAddToHistoryOption($Line) —
+#   preserving PSReadLine's default add-to-history decision (probed: lines
+#   matching its sensitive regex -> MemoryOnly, NOT written to history.txt;
+#   plain lines -> MemoryAndFile — same on PSReadLine 2.0.0 and 2.4.5);
+# - Known limitation (silent loss): consecutive duplicate commands are
+#   short-circuited by PSReadLine HistoryNoDuplicates BEFORE the handler
+#   runs -> no B marker -> that command's block record may be silently lost
+#   (never emitted, not even structured=false). An alternate B source is a
+#   follow-up/T8 candidate.
 # - exit code: $? is captured as the FIRST thing in prompt (the function-call
 #   boundary preserves it, but assignments reset it — pinned against PS 5.1 +
 #   7.7). D code = 0 when $? else $LASTEXITCODE. Known limitation: a failing
 #   PS cmdlet (no native command in the pipeline) reports a stale
-#   $LASTEXITCODE — PS cmdlet failures carry no exit code (best effort).
+#   $LASTEXITCODE — PS cmdlet failures carry no exit code (best effort);
+#   Ctrl-C interruption likewise reports the stale $LASTEXITCODE.
 # - Honest degradation: if PSReadLine or its AddToHistoryHandler is
 #   unavailable, NO markers are emitted at all — the collector sees an
 #   unmarked stream and produces structured=false blocks. Structure is never
@@ -374,7 +431,7 @@ Set-PSReadLineOption -AddToHistoryHandler {
     param([string]$Line)
     [Console]::Out.Write("`e]133;B`a")
     $global:__tessera_started = $true
-    return $true
+    return [Microsoft.PowerShell.PSConsoleReadLine]::GetDefaultAddToHistoryOption($Line)
 }
 
 function global:prompt {

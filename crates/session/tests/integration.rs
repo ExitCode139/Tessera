@@ -329,10 +329,15 @@ fn fish_script_pins_osc133_contract() {
 /// PowerShell 脚本契约：prompt override（C/D/A + cwd prompt）+ PSReadLine
 /// AddToHistoryHandler（B）+ BEL 终止 OSC 133 + 诚实退化守卫 + 双重 source。
 ///
-/// 钩子钉扎（PSReadLine 文档 + PS 5.1/7.7 实证）：AddToHistoryHandler 于
-/// 行接受（Enter）时调用、入参为命令行文本、返回 AddToHistoryOption 枚举/
-/// 布尔（`$true` = MemoryAndFile——历史行为不变）；PSReadLine 2.0.0（PS 5.1
-/// 内置）与 2.4.5（PS 7.7）均有此参数 → 两版本可用（非 PS7 专属）。
+/// 钩子钉扎（PSReadLine 文档 + PS 5.1/7.7 实证 + fix round 探针）：
+/// AddToHistoryHandler 于行接受（Enter）时调用、入参为命令行文本、返回
+/// AddToHistoryOption；PSReadLine 2.0.0（PS 5.1）与 2.4.5（PS 7.7）均有此
+/// 参数 → 两版本可用（非 PS7 专属）。handler 返回
+/// `GetDefaultAddToHistoryOption($Line)`——保留 PSReadLine 默认加史决策，
+/// 含敏感正则 → `MemoryOnly`（探针实证：`password=`/`token=`/`secret` 行 →
+/// MemoryOnly、普通行 → MemoryAndFile；两版本一致）。`return $true` 会强制
+/// MemoryAndFile → 敏感行持久化到 history.txt（secret 磁盘泄漏）——fix
+/// round Minor 2 修复并钉扎。
 #[test]
 fn powershell_script_pins_osc133_contract() {
     let s = powershell_script();
@@ -401,12 +406,18 @@ fn powershell_script_pins_osc133_contract() {
         "prompt must embed cwd via ProviderPath"
     );
 
-    // 历史保持：handler 返回 `$true`（文档化 AddToHistoryOption 语义），
-    // 而非命令行文本（返回值是历史选项，不是改写后的行）。
+    // 历史保持 + secret 卫生（fix round Minor 2）：handler 返回
+    // GetDefaultAddToHistoryOption($Line)——保留 PSReadLine 默认敏感过滤
+    // （敏感行 → MemoryOnly、不写 history 文件）；`return $true` 会强制
+    // MemoryAndFile → 敏感行落盘（secret 泄漏）——钉扎该回归形态缺席。
     let handler_body = &s[handler_at..prompt_at];
     assert!(
-        handler_body.contains("return $true"),
-        "handler must return $true (documented AddToHistoryOption semantics)"
+        handler_body.contains("GetDefaultAddToHistoryOption($Line)"),
+        "handler must return the default add-to-history option (preserves PSReadLine sensitive filtering)"
+    );
+    assert!(
+        !handler_body.contains("return $true"),
+        "handler must NOT force MemoryAndFile via `return $true` (would persist sensitive lines to history.txt)"
     );
 
     // 双重 source 守卫。
