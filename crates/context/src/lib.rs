@@ -13,6 +13,8 @@
 //! 无标记流退化为 `structured=false` 块（§4.5(5)）。
 
 pub mod blocks;
+pub mod index;
+pub mod joint;
 pub mod osc133;
 
 /// 结构化命令块（设计文档 §4.5(1)）：Context Engine 的基本单元。
