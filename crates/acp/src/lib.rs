@@ -79,7 +79,7 @@ pub use client::{AcpClient, PromptFuture};
 pub use error::AcpError;
 pub use types::{
     AgentCapabilities, AgentRequest, ClientCapabilities, ContentBlock, FsReadTextFileParams,
-    FsWriteTextFileParams, InitializeResult, PROTOCOL_VERSION, PromptResponse, RequestId,
-    RequestPermissionParams, ServerNotification, SessionId, SessionNotification, SessionUpdate,
-    StopReason,
+    FsWriteTextFileParams, InitializeResult, PROTOCOL_VERSION, PermissionOptionKind, PromptResponse,
+    RequestId, RequestPermissionParams, ServerNotification, SessionId, SessionNotification,
+    SessionUpdate, StopReason, ToolKind,
 };

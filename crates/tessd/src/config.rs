@@ -24,6 +24,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::agent_host::AgentCli;
+
 /// per-pane scrollback 环默认帽：8 MiB（D11）。
 pub const DEFAULT_RING_PER_PANE_BYTES: u64 = 8 * 1024 * 1024;
 /// 全局 scrollback 环默认帽：64 MiB（M5）。
@@ -77,12 +79,24 @@ pub enum Command {
         /// → fail-fast（不占端点）。
         #[arg(long, value_name = "PATH")]
         workspace: Option<PathBuf>,
+        /// 托管 ACP agent（T4B；可重复）。spec：`pi-acp` | `opencode` |
+        /// `custom:<cmd>:<args>`。非法 spec → usage 错误（exit 2，clap
+        /// value_parser）。daemon 在 bind/serve **之前**逐一启动（fail-fast：
+        /// 任一失败 → 已启动 agent 全部停止、不占端点）。
+        #[arg(long, value_name = "SPEC", value_parser = parse_agent_spec)]
+        agent: Vec<AgentCli>,
     },
     /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
     ///
     /// 工具集（只读 / 可注入）以守护进程的 `--allow-injection` 为准
     /// （IPC Hello 握手），本代理无注入 flag。
     Mcp,
+}
+
+/// clap `value_parser`：`--agent <spec>` 解析（非法 → clap usage 错误，
+/// 二进制 exit 2——R7 CLI 面）。
+fn parse_agent_spec(spec: &str) -> Result<AgentCli, String> {
+    AgentCli::parse(spec).map_err(|e| e.to_string())
 }
 
 /// 审计 sink（Task 1 v2）：生产轮转目录 vs hermetic 单文件。
@@ -113,6 +127,11 @@ pub struct Config {
     /// daemon 接线 RepoIndex + JointStore（索引/联合事件工具与 CLI 可用）；
     /// `None` → 对应请求结构化错误（诚实报告）。
     pub workspace_root: Option<PathBuf>,
+    /// 托管 ACP agent 列表（T4B；`--agent`，可重复，默认空）。daemon
+    /// 逐一启动（fail-fast）；IPC `agent.*` 臂经 [`crate::agent_host::AgentHost`]
+    /// 控制（daemon 恒接线 AgentHost——零 `--agent` 亦恒有源，`agent list`
+    /// = 空列表）。
+    pub agents: Vec<AgentCli>,
 }
 
 impl Config {
@@ -127,6 +146,7 @@ impl Config {
             ring_per_pane_bytes: DEFAULT_RING_PER_PANE_BYTES,
             ring_global_bytes: DEFAULT_RING_GLOBAL_BYTES,
             workspace_root: None,
+            agents: Vec::new(),
         }
     }
 
@@ -161,9 +181,11 @@ impl Config {
             Command::Daemon {
                 allow_injection,
                 workspace,
+                agent,
             } => {
                 config.allow_injection = *allow_injection;
                 config.workspace_root = workspace.clone();
+                config.agents = agent.clone();
             }
             // MCP 代理：无 flag——allow_injection 以守护进程为准（IPC 握手）。
             Command::Mcp => {}

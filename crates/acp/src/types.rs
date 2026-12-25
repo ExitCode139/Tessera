@@ -70,6 +70,12 @@ pub type FsWriteTextFileParams = agent_client_protocol::v1::schema::WriteTextFil
 /// `session/request_permission` 请求参数（brief 名；= schema
 /// `RequestPermissionRequest`：sessionId/toolCall/options）。
 pub type RequestPermissionParams = agent_client_protocol::v1::schema::RequestPermissionRequest;
+/// 工具种类（schema `ToolKind`；T4B 宿主分类输入：`Execute` → 终端注入类
+/// 权限请求）。线格式 snake_case；`#[non_exhaustive]` + 未知值落 `Other`。
+pub type ToolKind = agent_client_protocol::v1::schema::ToolKind;
+/// 权限选项种类（schema `PermissionOptionKind`；T4B 决策映射：approve →
+/// `AllowOnce`/`AllowAlways`，reject → `RejectOnce`/`RejectAlways`）。
+pub type PermissionOptionKind = agent_client_protocol::v1::schema::PermissionOptionKind;
 
 // ---------------------------------------------------------------------------
 // 库自定义类型

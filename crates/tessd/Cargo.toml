@@ -8,6 +8,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+# ACP v1 客户端（T4B brief：`crates/tessd/Cargo.toml` + acp 依赖）——
+# `agent_host` 消费（spawn/initialize/new_session/prompt_owned/
+# respond_permission/respond_fs_write/shutdown）。
+acp = { path = "../acp" }
 clap = { version = "4", features = ["derive"] }
 # Scrollback ring buffer（T2）：增量解析态 = context::blocks::BlockAssembler
 # （内部持有 Osc133Parser；per-pane 实例化，见 `scrollback`）。
@@ -17,7 +21,8 @@ protocol = { path = "../protocol" }
 session = { path = "../session" }
 # `signal`：T9 Step 0 守护进程优雅终止（ctrl-c / SIGTERM，见 `daemon`）。
 # `net`：Windows 命名管道 bind 失败分类探针（ClientOptions，见 `daemon`）。
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net"] }
+# `fs`：T4B agent_host FsWrite 审批后宿主履约写盘（tokio::fs::write）。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

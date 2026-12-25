@@ -265,3 +265,56 @@ fn ring_flag_invalid_value_is_parse_error() {
     assert!(Cli::try_parse_from(["tessd", "--ring-per-pane-bytes", "-1", "daemon"]).is_err());
     assert!(Cli::try_parse_from(["tessd", "--ring-global-bytes", "abc", "daemon"]).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// T4B：`--agent`（托管 ACP agent；daemon 子命令专属，可重复）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agent_defaults_to_empty() {
+    // 无 --agent → 空列表（daemon 恒接线 AgentHost——`agent list` = 空）。
+    assert!(Config::default_paths().agents.is_empty());
+    let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
+    assert!(Config::from_cli(&cli).agents.is_empty());
+}
+
+#[test]
+fn agent_flag_parses_known_and_custom_specs() {
+    let cli = Cli::try_parse_from([
+        "tessd",
+        "daemon",
+        "--agent",
+        "pi-acp",
+        "--agent",
+        "opencode",
+        "--agent",
+        "custom:my-agent:--flag",
+    ])
+    .unwrap();
+    let config = Config::from_cli(&cli);
+    use tessd::agent_host::AgentCli;
+    assert_eq!(
+        config.agents,
+        vec![
+            AgentCli::PiAcp,
+            AgentCli::OpenCode,
+            AgentCli::Custom {
+                command: "my-agent".to_owned(),
+                args: vec!["--flag".to_owned()],
+            },
+        ]
+    );
+}
+
+#[test]
+fn agent_flag_invalid_spec_is_usage_error() {
+    // 非法 spec → clap value_parser 错误（二进制 exit 2 路径——R7）。
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--agent", "bogus"]).is_err());
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--agent", "custom:"]).is_err());
+}
+
+#[test]
+fn agent_flag_is_daemon_only() {
+    // mcp 代理无 --agent（解析错误——无静默忽略）。
+    assert!(Cli::try_parse_from(["tessd", "mcp", "--agent", "pi-acp"]).is_err());
+}

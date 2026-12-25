@@ -1,5 +1,6 @@
 //! `tessd daemon` 真实托管（T9 Step 0——T7 报告 §8.1 全量交接；T2 接线
-//! scrollback collector + ring store；T3 接线 workspace 索引 + 联合事件）。
+//! scrollback collector + ring store；T3 接线 workspace 索引 + 联合事件；
+//! T4B 接线 ACP agent 宿主——共享 bridge + `--agent` fail-fast spawn）。
 //!
 //! 占位 → 真实托管（brief 行 42-53 伪代码逐条 + T2/T3 增补）：
 //!
@@ -14,18 +15,27 @@
 //!     T3：JointFeed 喂联合事件）
 //!   → 构建后端（Phase 0 Windows 先行：PtyBackend headless 会话）
 //!   → 打开审计链（config.audit sink：Dir = 轮转 / File = hermetic 单文件）
+//!   → （T4B）ApprovalBridge 由本模块构造（daemon 自建——与 AgentHost 共享；
+//!     serve_with_bridge 注入 IPC server）
+//!   → （T4B）--agent 给出 → AgentHost::spawn_agent 逐一启动（spawn /
+//!     initialize / new_session 各 30s 超时；**先于 bind**——fail-fast：
+//!     任一失败 → stop_all 清理已启动 agent + 不占端点）
 //!   → IpcServer::bind(config.socket_path)     // unix 0600 / Windows 命名管道
-//!   → serve(backend, audit_chain_log,
+//!   → serve_with_bridge(bridge,
 //!           ServeOptions { allow_injection, agent: DAEMON_AGENT_LABEL,
 //!                         scrollback: SharedScrollbackStore,
-//!                         index: RepoIndexSource, joint: JointStoreSource })
-//!   → 持有 JoinHandle；运行至进程终止（ctrl-c / SIGTERM）→ abort → 优雅退出
+//!                         index: RepoIndexSource, joint: JointStoreSource,
+//!                         agents: AgentHost })
+//!   → 持有 JoinHandle；运行至进程终止（ctrl-c / SIGTERM）→ agents.stop_all
+//!     → abort → 优雅退出
 //! ```
 //!
-//! **接线注意（§8.1 逐条合规，详表见 task-9-step0-report）**：
+//! **接线注意（§8.1 逐条合规，详表见 task-9-step0-report；T4B 增补 item 1）**：
 //! 1. serve 收 `Box<dyn SessionBackend>`（`: Send` 永久契约）与审计路径；
-//!    **ApprovalBridge 由 serve 内部自建**（ipc.rs `ApprovalBridge::new`）
-//!    ——本模块**不**构造 bridge。
+//!    **ApprovalBridge 由本模块构造**（T4B 起——`ApprovalBridge::new` 后包
+//!    `Arc<tokio::sync::Mutex>`，与 [`AgentHost`] 共享，经 `serve_with_bridge`
+//!    注入；§4.6:262 ACP 原生权限请求与 MCP 注入审批统一 bridge + 审计链。
+//!    T4B 前由 serve 内部自建——`serve` 仍保留该便利入口，daemon 不再走）。
 //! 2. `ServeOptions.allow_injection` 唯一来源 = `tessd daemon --allow-injection`
 //!    （§9.5 门控；[`serve_options`] 直通，默认 `false`）。
 //! 3. Hello 握手硬依赖：IPC server 正确响应（T7 实现，本接线不破坏——
@@ -71,6 +81,7 @@ use context::blocks::rfc3339;
 use context::index::{RepoIndex, RepoState, Symbol, SymbolKind};
 use context::joint::JointStore;
 use protocol::audit_v2::AuditChainLog;
+use protocol::bridge::ApprovalBridge;
 use protocol::ipc::{
     AgentControlSource, CommandBlockDto, IndexSource, IndexStatusDto, IpcServer, JointEventDto,
     JointSource, RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions, SymbolDto,
@@ -80,6 +91,7 @@ use session::SessionBackend;
 use session::bus::EventBus;
 use session::pty::PtyBackend;
 
+use crate::agent_host::AgentHost;
 use crate::config::{AuditSink, Config};
 use crate::host::DEFAULT_CHANNEL_CAPACITY;
 use crate::scrollback::{JointFeed, ScrollbackStore, SharedScrollbackStore, spawn_collector};
@@ -114,6 +126,10 @@ pub enum DaemonError {
     /// workspace 索引初始化失败（T3：`--workspace` 指向非 git 仓库 / git
     /// 不可运行——fail-fast，不占端点；消息含根路径 + 底层原因）。
     Workspace(String),
+    /// agent 启动失败（T4B：`--agent` spawn/initialize/new_session 任一失败
+    /// ——fail-fast，不占端点；已启动 agent 全部 [`AgentHost::stop_all`]
+    /// 清理后返回；消息含 agent id + 底层原因）。
+    Agent(String),
 }
 
 impl fmt::Display for DaemonError {
@@ -125,6 +141,7 @@ impl fmt::Display for DaemonError {
             }
             Self::Serve(e) => write!(f, "ipc serve failed: {e}"),
             Self::Workspace(msg) => write!(f, "workspace index failed: {msg}"),
+            Self::Agent(msg) => write!(f, "agent host failed: {msg}"),
         }
     }
 }
@@ -135,7 +152,7 @@ impl std::error::Error for DaemonError {
             Self::Backend(e) => Some(e),
             Self::Bind { source, .. } => Some(source),
             Self::Serve(e) => Some(e),
-            Self::Workspace(_) => None,
+            Self::Workspace(_) | Self::Agent(_) => None,
         }
     }
 }
@@ -212,15 +229,31 @@ fn spawn_backend(bus: EventBus) -> Result<Box<dyn SessionBackend>, DaemonError> 
     Ok(Box::new(backend))
 }
 
-/// 运行中的守护进程：owning task 句柄 + collector 句柄（停止机制 =
-/// [`JoinHandle::abort`]，§8.1 item 6；collector 亦随 bus 关闭自行退出——
-/// [`run`] 显式 abort + await 求确定性拆除）。
-#[derive(Debug)]
+/// 运行中的守护进程：owning task 句柄 + collector 句柄 + agent 宿主（停止
+/// 机制 = [`JoinHandle::abort`]，§8.1 item 6；collector 亦随 bus 关闭自行
+/// 退出——[`run`] 显式 abort + await 求确定性拆除；T4B：[`AgentHost`]
+/// 关停经 [`AgentHost::stop_all`]——投递 Stop + await 常驻任务退出）。
+///
+/// 注：`Debug` 手工实现——[`AgentHost`]（持 bridge `Arc<Mutex>`）非 Debug；
+/// `agents` 字段以 [`AgentHost::list`] 快照呈现（运行中 agent 摘要——调试
+/// 有用；daemon_audit_v2 守卫仅持有 + Drop abort）。
+impl fmt::Debug for RunningDaemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningDaemon")
+            .field("handle", &self.handle)
+            .field("collector", &self.collector)
+            .field("agents", &self.agents.list())
+            .finish()
+    }
+}
+
 pub struct RunningDaemon {
     /// IPC server owning task 句柄（持有 bridge + 审计 + 后端）。
     pub handle: tokio::task::JoinHandle<()>,
     /// scrollback collector 句柄（T2；订阅 bus → store；T3 兼喂联合事件）。
     pub collector: tokio::task::JoinHandle<()>,
+    /// agent 宿主（T4B；`--agent` 注册表——daemon 关停 [`AgentHost::stop_all`]）。
+    pub agents: Arc<AgentHost>,
 }
 
 /// workspace 源装配（T3）：索引 + 联合事件存储 + 根。
@@ -307,20 +340,25 @@ fn init_workspace(root: &Path) -> Result<WorkspaceSources, DaemonError> {
 }
 
 /// 接线序列（逻辑层可测入口）：总线/store/workspace → collector → 后端 →
-/// 审计链 → bind → serve。
+/// 审计链 → bridge → agent 宿主（T4B：`--agent` spawn，fail-fast）→ bind →
+/// serve。
 ///
-/// 次序按 brief 伪代码 + T2/T3 增补：workspace 初始化（非 git fail-fast）
+/// 次序按 brief 伪代码 + T2/T3/T4B 增补：workspace 初始化（非 git fail-fast）
 /// 先于 collector spawn；collector **同步订阅**先于后端 spawn
 /// （[`spawn_collector`] 在 `tokio::spawn` 前注册订阅——无"后端已发布、
 /// 订阅未注册"丢事件窗口）；后端构建失败先报（不占端点）；审计链打开失败
 /// （目录不可写 / 尾行损坏 fail-closed 等）→ [`DaemonError::Serve`]（不占
-/// 端点）；bind 失败（already running 等）→ [`DaemonError::Bind`]（Windows
-/// 经 [`classify_bind_failure`] 映射清晰消息）。collector spawn 之后的失败
-/// 路径 → abort **+ await** collector（与 [`run`] 关停路径对称——确定性
-/// 拆除，无任务泄漏；fix round Minor 7）。
+/// 端点）；T4B：bridge 由本模块构造（[`ApprovalBridge::new`]——与
+/// [`AgentHost`] 共享，`serve_with_bridge` 注入 IPC server；§4.6:262 两条
+/// 审批流统一）；agent spawn **先于 bind**（fail-fast：任一失败 →
+/// [`AgentHost::stop_all`] 清理已启动 agent + 不占端点）；bind 失败
+/// （already running 等）→ [`DaemonError::Bind`]（Windows 经
+/// [`classify_bind_failure`] 映射清晰消息）。collector spawn 之后的失败
+/// 路径 → agent stop_all + abort **+ await** collector（与 [`run`] 关停路径
+/// 对称——确定性拆除，无任务泄漏；fix round Minor 7）。
 ///
-/// **async**：错误路径需 await collector（同步 fn 无法在 async 调用方上下
-/// 文中安全 block——全部调用方本就在 tokio runtime 内）。
+/// **async**：错误路径需 await collector / agent（同步 fn 无法在 async
+/// 调用方上下文中安全 block——全部调用方本就在 tokio runtime 内）。
 pub async fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError> {
     let bus = EventBus::new(DEFAULT_CHANNEL_CAPACITY);
     let store = Arc::new(Mutex::new(ScrollbackStore::new(
@@ -341,27 +379,89 @@ pub async fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError
         root: w.root.clone(),
     });
     let collector = spawn_collector(bus.clone(), Arc::clone(&store), joint_feed);
-    match hosting_inner(config, bus, store, workspace) {
-        Ok(handle) => Ok(RunningDaemon { handle, collector }),
-        Err(e) => {
-            collector.abort();
-            // 与 run() 关停路径对称：abort + await（abort 后 await 立即返回
-            // Err(cancelled)——确定性 join，无任务泄漏）。
-            let _ = collector.await;
+
+    // 失败路径清理（collector abort+await 在 hosting_after_collector 内统一
+    // 执行；agent stop_all 在此——bridge 仍活，宿主 Arc 携带返回）。
+    match hosting_after_collector(config, bus, store, workspace, collector).await {
+        Ok(daemon) => Ok(daemon),
+        Err((e, Some(host))) => {
+            host.stop_all().await;
             Err(e)
         }
+        Err((e, None)) => Err(e),
     }
 }
 
-/// [`spawn_hosting`] 内层（collector 已订阅）：后端 → 审计 → bind → serve。
-fn hosting_inner(
+/// [`spawn_hosting`] 内层（collector 已订阅）：后端 → 审计 → bridge →
+/// agent 宿主（T4B：`--agent` spawn 先于 bind——fail-fast）→ bind → serve。
+///
+/// 全部失败路径 abort + await collector（与 [`run`] 关停路径对称——确定性
+/// 拆除，无任务泄漏）；返回 `Err((DaemonError, Option<Arc<AgentHost>>))`——
+/// `Option` 携带已构造的 agent 宿主（agent spawn / serve 失败路径：调用方
+/// `stop_all` 清理部分启动的 agent；后端/审计失败路径：宿主尚未构造 →
+/// `None`）。
+async fn hosting_after_collector(
     config: &Config,
     bus: EventBus,
     store: Arc<Mutex<ScrollbackStore>>,
     workspace: Option<WorkspaceSources>,
+    collector: tokio::task::JoinHandle<()>,
+) -> Result<RunningDaemon, (DaemonError, Option<Arc<AgentHost>>)> {
+    let backend = match spawn_backend(bus) {
+        Ok(b) => b,
+        Err(e) => {
+            collector.abort();
+            let _ = collector.await;
+            return Err((e, None));
+        }
+    };
+    let audit = match open_audit_sink(&config.audit) {
+        Ok(a) => a,
+        Err(e) => {
+            collector.abort();
+            let _ = collector.await;
+            return Err((e, None));
+        }
+    };
+    // T4B：bridge 由 daemon 构造（不再由 serve 内部自建）——与 AgentHost
+    // 共享同一实例（ACP 原生权限请求与 MCP 注入审批收敛同一 bridge +
+    // 同一审计链，§4.6:262）；`serve_with_bridge` 注入 IPC server。
+    let bridge = Arc::new(tokio::sync::Mutex::new(ApprovalBridge::new(backend, audit)));
+    let host = Arc::new(AgentHost::new(Arc::clone(&bridge), config.allow_injection));
+
+    // T4B：--agent spawn——**先于 bind**（fail-fast：任一失败 → stop_all
+    // 清理已启动 agent + 不占端点；`DaemonError::Agent`）。
+    for cli in &config.agents {
+        if let Err(e) = host.spawn_agent(cli.clone()).await {
+            collector.abort();
+            let _ = collector.await;
+            return Err((DaemonError::Agent(e.to_string()), Some(host)));
+        }
+    }
+
+    match hosting_inner(config, store, workspace, bridge, Arc::clone(&host) as _).await {
+        Ok(handle) => Ok(RunningDaemon {
+            handle,
+            collector,
+            agents: host,
+        }),
+        Err(e) => {
+            collector.abort();
+            let _ = collector.await;
+            Err((e, Some(host)))
+        }
+    }
+}
+
+/// bind → serve（后端/bridge/agent 已就绪；T4B：`serve_with_bridge`——
+/// daemon 构造的共享 bridge + AgentHost 控制源恒接线）。
+async fn hosting_inner(
+    config: &Config,
+    store: Arc<Mutex<ScrollbackStore>>,
+    workspace: Option<WorkspaceSources>,
+    bridge: Arc<tokio::sync::Mutex<ApprovalBridge>>,
+    agents: Arc<dyn AgentControlSource>,
 ) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
-    let backend = spawn_backend(bus)?;
-    let audit = open_audit_sink(&config.audit)?;
     let server = IpcServer::bind(&config.socket_path).map_err(|source| DaemonError::Bind {
         path: config.socket_path.clone(),
         source: classify_bind_failure(&config.socket_path, source),
@@ -379,19 +479,18 @@ fn hosting_inner(
         None => (None, None),
     };
     server
-        .serve(
-            backend,
-            audit,
+        .serve_with_bridge(
+            bridge,
             serve_options(
                 config,
                 DaemonSources {
                     scrollback: Some(scrollback),
                     index,
                     joint,
-                    // T4B：agent 控制源——`--agent` 接线在 hosting_inner
-                    // 改造时填入（AgentHost）；暂 None（AgentList 空 /
-                    // AgentStop+Prompt 结构化错误）。
-                    agents: None,
+                    // T4B：agent 控制源恒接线（零 `--agent` 亦恒有源——
+                    // `agent list` = 空列表；stop/prompt = 结构化错误路径
+                    // 仅测试/特殊部署可达）。
+                    agents: Some(agents),
                 },
             ),
         )
@@ -622,7 +721,12 @@ pub async fn run(config: &Config) -> Result<(), DaemonError> {
         "tessd daemon started (IPC listener up)"
     );
     shutdown_signal().await;
-    tracing::info!("shutdown signal received; aborting IPC owning task");
+    tracing::info!("shutdown signal received; stopping agents + aborting IPC owning task");
+    // T4B：agent 宿主先行关停（bridge 仍活——常驻任务退出清理的 pending
+    // auto-reject 经 bridge 决议可达；每 agent 优雅 shutdown + 树 kill 兜底，
+    // 无孤儿）。随后 owning task abort → bridge/backend drop → PTY 拆除
+    // （§8.1 item 6）。
+    daemon.agents.stop_all().await;
     // abort → owning task 取消 → bridge/backend drop → PTY 拆除（§8.1 item 6）。
     daemon.handle.abort();
     // 等待取消完成（abort 是协作式的；确定性拆除后再退出）。
