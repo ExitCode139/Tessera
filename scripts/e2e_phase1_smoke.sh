@@ -373,7 +373,16 @@ JSON
             # proof file: best-effort (pane cwd = daemon cwd = agent workdir).
             local pf="$agent_work/tessera_t4b_proof.txt"
             if wait_for 30 test -f "$pf"; then
-                pass "proof file written by injected command: $pf"
+                # Content assertion (fix round Minor 4 — encoding tolerant:
+                # plain grep for ASCII; iconv fallback for UTF-16 BOM files
+                # written by agents' own shell tools). Mismatch = honest WARN.
+                if grep -aq 'T4B_E2E_PROBE' "$pf" 2>/dev/null; then
+                    pass "proof file written by injected command with probe marker: $pf"
+                elif iconv -f UTF-16 -t UTF-8 "$pf" 2>/dev/null | grep -q 'T4B_E2E_PROBE'; then
+                    pass "proof file written by injected command with probe marker (UTF-16): $pf"
+                else
+                    warn "proof file exists but probe marker not found in content (encoding?): $pf"
+                fi
                 cp "$pf" "$evidence/proof.txt" 2>/dev/null
             else
                 warn "proof file not observed (pane execution evidenced by audit decision; LLM-chosen syntax varies)"

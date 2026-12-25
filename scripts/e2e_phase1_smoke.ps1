@@ -137,6 +137,35 @@ function Get-AuditRecords([string]$Path) {
     return $recs
 }
 
+function Stop-DaemonTree([System.Diagnostics.Process]$Daemon) {
+    # fix round Minor 3: force-killing tessd can orphan agent processes on
+    # Windows (children survive the parent). Graceful first where possible —
+    # mirror of the .sh SIGTERM-graceful model: if the daemon IPC is reachable,
+    # stop agents via the daemon itself (host shutdown = ACP graceful shutdown
+    # + per-agent tree-kill), best-effort drain wait, then force-kill.
+    # Orphan backstop (always): taskkill /T kills the whole process tree
+    # rooted at the daemon PID (.sh process-group SIGTERM analog) — covers
+    # daemon-not-ready paths (IPC down) and any race where an agent survived.
+    if ((Invoke-Tess @('status')).Code -eq 0) {
+        $lr = Invoke-Tess @('agent', 'list')
+        if ($lr.Code -eq 0) {
+            foreach ($line in ($lr.Output -split "`r?`n" | Select-Object -Skip 1)) {
+                if ($line -match '^(\S+)\s') { $null = Invoke-Tess @('agent', 'stop', $Matches[1]) }
+            }
+            $drainDeadline = (Get-Date).AddSeconds(10)
+            while ((Get-Date) -lt $drainDeadline) {
+                $lr2 = Invoke-Tess @('agent', 'list')
+                $rows = @($lr2.Output -split "`r?`n" | Select-Object -Skip 1 | Where-Object { $_ -match '^\S+\s' })
+                if ($rows.Count -eq 0) { break }
+                Start-Sleep -Seconds 1
+            }
+        }
+    }
+    Stop-Process -Id $Daemon.Id -Force -ErrorAction SilentlyContinue
+    $null = taskkill /PID $Daemon.Id /T /F 2>$null
+    Wait-Process -Id $Daemon.Id -Timeout 10 -ErrorAction SilentlyContinue
+}
+
 # ------------------------------------------------------------------ main ----
 Write-Host 'Tessera Phase 1 e2e smoke (Task 4B: real ACP agents, unified bridge)'
 Write-Host "repo:      $RepoRoot"
@@ -303,7 +332,9 @@ foreach ($agent in $Agents) {
         $hint = if ($alive) { 'daemon still starting (agent boot >120s?)' } else { 'daemon exited (agent spawn is fail-fast)' }
         Fail "daemon not ready on $Socket - $hint; see evidence: $StderrLog`n--- daemon stderr (tail) ---`n$($err -split "`n" | Select-Object -Last 10 | Out-String)"
         $script:LegSummary += "${agent}: FAILED (daemon did not become ready)"
-        Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+        # IPC unreachable (daemon never bound) — graceful stop impossible;
+        # Stop-DaemonTree falls through to force-kill + taskkill /T backstop.
+        Stop-DaemonTree $daemon
         continue
     }
     Pass "daemon ready (PID $($daemon.Id), --agent $agent)"
@@ -318,7 +349,7 @@ foreach ($agent in $Agents) {
     if (-not $agentListed) {
         Fail "agent '$agent' not listed within ${listTimeout}s (spawn/initialize/new_session failed? evidence: $StderrLog)"
         $script:LegSummary += "${agent}: FAILED (agent never listed)"
-        Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+        Stop-DaemonTree $daemon
         continue
     }
     $al = Invoke-Tess @('agent', 'list')
@@ -452,7 +483,19 @@ foreach ($agent in $Agents) {
             } 30 'proof file'
             if ($proofFound) {
                 $pf = $proofCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-                Pass "proof file written by the injected command: $pf"
+                # Content assertion (fix round Minor 4 — report §5.2 claimed
+                # file content, script asserted existence only). Encoding-
+                # tolerant: ReadAllText auto-detects BOM (cmd.exe pane writes
+                # ASCII/ANSI; opencode's PowerShell bash tool writes UTF-16
+                # LE + BOM — run 2 evidence). Mismatch = honest WARN (the
+                # injection itself is evidenced by the audit decision record).
+                $proofContent = $null
+                try { $proofContent = [System.IO.File]::ReadAllText($pf) } catch { }
+                if ($proofContent -and $proofContent.Contains('T4B_E2E_PROBE')) {
+                    Pass "proof file written by the injected command with probe marker: $pf"
+                } else {
+                    Warn "proof file exists but probe marker not found in content (encoding?): $pf"
+                }
                 Copy-Item $pf (Join-Path $Evidence 'proof.txt') -Force -ErrorAction SilentlyContinue
             } else {
                 Warn "proof file not observed (pane execution evidenced by the audit decision record; LLM-chosen command syntax varies)"
@@ -519,8 +562,10 @@ foreach ($agent in $Agents) {
     $sr.Output | Set-Content (Join-Path $Evidence 'agent-stop.txt') -Encoding UTF8
 
     # ---- teardown: daemon (script-started PID only) -------------------------
-    Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
-    Wait-Process -Id $daemon.Id -Timeout 10 -ErrorAction SilentlyContinue
+    # Graceful agent stop already attempted above (step 7); Stop-DaemonTree
+    # re-tries via IPC (covers failure paths where agents survived) + the
+    # taskkill /T orphan backstop (fix round Minor 3).
+    Stop-DaemonTree $daemon
 
     # evidence copies
     Copy-Item $Audit (Join-Path $Evidence 'audit.jsonl') -Force -ErrorAction SilentlyContinue
