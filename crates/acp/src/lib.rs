@@ -11,9 +11,10 @@
 //!   `ByteStreams` 桥接子进程管道（`tokio-util` compat）。不用 SDK 的
 //!   `AcpAgent`——其 Windows 路径只 kill 直接子进程，进程树保证归本库
 //!   （Review Focus #1 / Phase 0 minor #2）。
-//! - **进程树 kill**：unix = `killpg` SIGTERM → 宽限 → `killpg` SIGKILL；
-//!   Windows = `taskkill /pid <child> /T /F`（无新依赖）。`Drop` 兜底同样
-//!   kill 树（防孤儿）。
+//! - **进程树 kill**：unix = `killpg` SIGTERM → 宽限 → **无条件** `killpg`
+//!   SIGKILL 整组清扫（child 宽限内提前退出也清扫——忽略 SIGTERM 的
+//!   descendant 不留孤儿窗口，Review Important 1）；Windows = `taskkill /pid
+//!   <child> /T /F`（无新依赖）。`Drop` 兜底同样 kill 树（防孤儿）。
 //! - **SDK 模型映射**：SDK `connect_with` 为 run-to-completion；本库在驱动
 //!   任务里运行连接（闭包发 `initialize` 后驻留至 EOF），入站通知/请求经
 //!   builder 类型化 handler 转发到 `tokio::mpsc` channel，形成 brief 的
@@ -24,6 +25,12 @@
 //! NDJSON 帧；`protocolVersion` 整数（v1 = [`PROTOCOL_VERSION`]）；
 //! `session/update` 判别字段 `sessionUpdate`；permission 响应
 //! `{outcome:{outcome:"selected",optionId}}`；stopReason `end_turn`。
+//!
+//! **JSON-RPC id 必须逐字回显**：SDK 生成的请求 id 是 **UUID 字符串**
+//! （非整数）；agent 端响应/通知必须把收到的 `id` 原样带回。整数强转
+//! （如 `as_i64`）是悬挂陷阱——响应 id 不匹配 → 请求永久挂起（T4A 开发
+//! 期实证，见 task-4A-report.md §5）。T4B/T8 写 fake/真实 agent 侧代码时
+//! 以 id 值直传（serde `Value` 级别），勿做类型归一。
 //!
 //! ## fake-agent 复用契约（T4B / T8）
 //!
@@ -41,7 +48,9 @@
 //!   （initialize 位置畸形帧 + 退出）、`exit_mid`（会话中途退出码 3）、
 //!   `bad_version`（initialize 响应 v2）、`version_error`（initialize 错误
 //!   -32022）、`agent_error`（session/new 错误响应）、`exotic`（terminal/未知
-//!   方法请求）、`tree`（派生孙进程 + 最小生命周期）。
+//!   方法请求）、`tree`（派生孙进程 + 最小生命周期）、`trap_term`（**unix
+//!   only**：派生忽略 SIGTERM 的孙进程且 child 立即退出——树 kill 无条件
+//!   清扫钉扎；Windows 下退出码 2）。
 //! - 协议行为：stdio NDJSON；initialize/session/new/session/prompt 应答、
 //!   `session/update` 流、`session/request_permission` / `fs/*` 请求发射；
 //!   对未知客户端请求回 `-32601`；stdin EOF 后退出码 0。

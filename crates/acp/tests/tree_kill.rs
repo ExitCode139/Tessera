@@ -67,6 +67,94 @@ async fn tree_kill_after_shutdown() {
     );
 }
 
+/// Important 1 钉扎（unix）：孙进程**忽略 SIGTERM**（trap "" TERM）+ child
+/// **立即退出** → shutdown 走 `Ok(Ok(_))` 分支（child 宽限内退出）。修复前：
+/// 该分支不 SIGKILL → trap 孙进程成永久孤儿（RED）。修复后：无条件
+/// `killpg(SIGKILL)` 整组清扫 → 孙进程必死（GREEN）。
+#[cfg(unix)]
+#[tokio::test]
+async fn trap_term_grandchild_dies_after_shutdown() {
+    let dir = common::temp_dir("trap_unix");
+    let pid_file = dir.join("grandchild.pid");
+    let client = AcpClient::spawn(
+        &common::fake_agent_bin().display().to_string(),
+        &["trap_term", "--pid-file", &pid_file.display().to_string()],
+        None,
+        ClientCapabilities::default(),
+    )
+    .await
+    .expect("spawn trap_term fake agent");
+    let grandchild = grandchild_pid(&pid_file).await;
+    assert!(
+        common::pid_alive(grandchild),
+        "trapping grandchild must be alive before shutdown"
+    );
+
+    client.shutdown().await.expect("shutdown");
+
+    let gone = common::wait_until(|| !common::pid_alive(grandchild), Duration::from_secs(5)).await;
+    assert!(
+        gone,
+        "SIGTERM-trapping grandchild {grandchild} must die (unconditional SIGKILL group sweep)"
+    );
+}
+
+/// Minor 5：drop 未经 shutdown → Drop 兜底树 kill 必须清树（跨平台）。
+/// `tree` 场景（child 存活至 drop；Windows taskkill /T 需 root 存活）。
+#[tokio::test]
+async fn drop_without_shutdown_kills_tree() {
+    let dir = common::temp_dir("drop");
+    let pid_file = dir.join("grandchild.pid");
+    let client = AcpClient::spawn(
+        &common::fake_agent_bin().display().to_string(),
+        &["tree", "--pid-file", &pid_file.display().to_string()],
+        None,
+        ClientCapabilities::default(),
+    )
+    .await
+    .expect("spawn tree fake agent");
+    let grandchild = grandchild_pid(&pid_file).await;
+    assert!(
+        common::pid_alive(grandchild),
+        "grandchild must be alive before drop"
+    );
+
+    drop(client); // 无 shutdown——Drop 兜底路径。
+
+    let gone = common::wait_until(|| !common::pid_alive(grandchild), Duration::from_secs(10)).await;
+    assert!(
+        gone,
+        "grandchild {grandchild} must die after drop (Drop sweep)"
+    );
+}
+
+/// Minor 5（unix）：drop + **trap 孙进程**——Drop 的 `killpg(SIGKILL)` 组语义
+/// 不依赖 root 存活（child 已立即退出仍清到孤儿孙进程；Windows taskkill /T
+/// 无此性质——平台差异记录于 report）。
+#[cfg(unix)]
+#[tokio::test]
+async fn drop_with_trap_term_grandchild_is_swept() {
+    let dir = common::temp_dir("drop_trap_unix");
+    let pid_file = dir.join("grandchild.pid");
+    let client = AcpClient::spawn(
+        &common::fake_agent_bin().display().to_string(),
+        &["trap_term", "--pid-file", &pid_file.display().to_string()],
+        None,
+        ClientCapabilities::default(),
+    )
+    .await
+    .expect("spawn trap_term fake agent");
+    let grandchild = grandchild_pid(&pid_file).await;
+
+    drop(client);
+
+    let gone = common::wait_until(|| !common::pid_alive(grandchild), Duration::from_secs(5)).await;
+    assert!(
+        gone,
+        "trapping grandchild {grandchild} must die after drop (Drop killpg group sweep)"
+    );
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn tree_kill_after_shutdown() {

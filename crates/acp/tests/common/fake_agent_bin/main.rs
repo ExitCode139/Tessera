@@ -33,7 +33,43 @@ fn main() {
         spawn_grandchild(pid_file.as_deref());
     }
 
+    if scenario == "trap_term" {
+        // Important 1 钉扎（unix only）：孙进程忽略 SIGTERM（SIG_IGN 跨 exec
+        // 保持）；**child 自身立即退出**——shutdown 的 child.wait() 即刻返回
+        // （Ok(Ok(_)) 分支），trap 孙进程存活 → 钉扎「无条件 SIGKILL 整组
+        // 清扫」。Drop 路径同场景复用（组语义不依赖 root 存活）。
+        #[cfg(unix)]
+        {
+            spawn_term_trapping_grandchild(pid_file.as_deref());
+            std::process::exit(0);
+        }
+        #[cfg(not(unix))]
+        {
+            eprintln!("fake-agent: trap_term is unix-only");
+            std::process::exit(2);
+        }
+    }
+
     Agent { scenario, fs_dir }.run();
+}
+
+/// 派生**忽略 SIGTERM** 的孙进程（Important 1 钉扎）：`trap "" TERM` 置
+/// SIG_IGN，`exec sleep` 跨 execve 保持忽略——SIGTERM 杀不死，唯 SIGKILL。
+#[cfg(unix)]
+fn spawn_term_trapping_grandchild(pid_file: Option<&Path>) {
+    let spawned = std::process::Command::new("sh")
+        .args(["-c", "trap \"\" TERM; exec sleep 60"])
+        .spawn();
+    match spawned {
+        Ok(child) => {
+            if let Some(p) = pid_file
+                && let Err(e) = std::fs::write(p, child.id().to_string())
+            {
+                eprintln!("fake-agent: cannot write pid file: {e}");
+            }
+        }
+        Err(e) => eprintln!("fake-agent: grandchild spawn failed: {e}"),
+    }
 }
 
 fn flag_value(argv: &[String], flag: &str) -> Option<String> {

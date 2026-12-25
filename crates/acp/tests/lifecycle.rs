@@ -357,6 +357,70 @@ async fn fs_requests_auto_served_and_observed() {
     client.shutdown().await.expect("shutdown");
 }
 
+/// Minor 1 钉扎：能力未通告（fs_read/fs_write = false）→ fs 请求得 -32601，
+/// 不读/写盘（fake agent 收到错误响应 → 回显 read:error / write:error；
+/// 修复前 handler 无视 caps → read 成功回显 read:... 块、out.txt 落盘）。
+#[tokio::test]
+async fn fs_requests_rejected_when_capability_not_advertised() {
+    let dir = common::temp_dir("fs_nocaps");
+    // 读目标存在：若 handler 越权履约，read 会成功（判别力来源）。
+    std::fs::write(dir.join("hello.txt"), "line one\nline two\n").expect("write fixture");
+    let dir_arg = dir.display().to_string();
+    let args = vec!["fs", "--fs-dir", &dir_arg];
+    let mut client = AcpClient::spawn(
+        &common::fake_agent_bin().display().to_string(),
+        &args,
+        None,
+        ClientCapabilities::default(), // fs_read=false, fs_write=false
+    )
+    .await
+    .expect("spawn fake agent");
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    // fake agent 收到错误响应 → 回显 error 块（而非 read 内容 / wrote）。
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(texts.iter().any(|t| t == "read:error"), "got {texts:?}");
+    assert!(texts.iter().any(|t| t == "write:error"), "got {texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.starts_with("read:line") || t == "wrote"),
+        "fs must not be served when caps not advertised, got {texts:?}"
+    );
+
+    // 不写盘：out.txt 不得出现。
+    assert!(
+        !dir.join("out.txt").exists(),
+        "write must not hit disk when fs_write not advertised"
+    );
+
+    // 越权请求仍转发观测（AgentRequest::Other，方法名可审计）。
+    let mut seen_methods = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        if let AgentRequest::Other(_, method, _) = request {
+            seen_methods.push(method);
+        } else {
+            panic!("fs request without capability must not surface as FsRead/FsWrite: {request:?}");
+        }
+    }
+    assert!(
+        seen_methods.contains(&"fs/read_text_file".to_string())
+            && seen_methods.contains(&"fs/write_text_file".to_string()),
+        "rejected fs requests must stay observable, got {seen_methods:?}"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn exotic_requests_forwarded_and_rejected() {
     // terminal/*（v1 无）与未知方法：转发观测 + -32601 应答（agent 不挂起）。

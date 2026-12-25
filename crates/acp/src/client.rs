@@ -118,6 +118,8 @@ impl AcpClient {
         // responder；terminal/other 转发后 -32601。
         let req_requests = requests_tx.clone();
         let req_responders = Arc::clone(&responders);
+        // Minor 1：fs handler 必须按通告能力门控（caps 为 Copy，handler 捕获）。
+        let req_caps = caps;
 
         let builder = Client
             .v1()
@@ -180,6 +182,20 @@ impl AcpClient {
                         let id = responder.id().clone();
                         let raw_params = req.params.clone();
                         match req.method.as_str() {
+                            // Minor 1：能力未通告 → -32601（不读盘）；转发观测
+                            // （越权请求审计）。fs/write 同构。
+                            "fs/read_text_file" if !req_caps.fs_read => {
+                                let _ = requests_tx
+                                    .send(AgentRequest::Other(
+                                        id.clone(),
+                                        req.method.clone(),
+                                        raw_params,
+                                    ))
+                                    .await;
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::method_not_found(),
+                                );
+                            }
                             "fs/read_text_file" => {
                                 match serde_json::from_value::<schema::ReadTextFileRequest>(
                                     raw_params.clone(),
@@ -189,8 +205,20 @@ impl AcpClient {
                                             .send(AgentRequest::FsRead(id.clone(), params.clone()))
                                             .await;
                                         // 能力已通告 → 必须真实履约（否则 agent 挂起）。
-                                        let result = read_text_file(&params)
-                                            .map(|content| json!({"content": content}));
+                                        // Minor 2：阻塞磁盘 IO 经 spawn_blocking
+                                        // （大文件不阻塞 driver worker 线程）。
+                                        let result = match tokio::task::spawn_blocking(move || {
+                                            read_text_file(&params)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(content)) => Ok(json!({"content": content})),
+                                            Ok(Err(e)) => Err(e),
+                                            Err(e) => {
+                                                Err(agent_client_protocol::Error::internal_error()
+                                                    .data(format!("fs read task failed: {e}")))
+                                            }
+                                        };
                                         send_result_or_error(responder, result)?;
                                     }
                                     Err(e) => {
@@ -208,6 +236,18 @@ impl AcpClient {
                                     }
                                 }
                             }
+                            "fs/write_text_file" if !req_caps.fs_write => {
+                                let _ = requests_tx
+                                    .send(AgentRequest::Other(
+                                        id.clone(),
+                                        req.method.clone(),
+                                        raw_params,
+                                    ))
+                                    .await;
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::method_not_found(),
+                                );
+                            }
                             "fs/write_text_file" => {
                                 match serde_json::from_value::<schema::WriteTextFileRequest>(
                                     raw_params.clone(),
@@ -216,7 +256,18 @@ impl AcpClient {
                                         let _ = requests_tx
                                             .send(AgentRequest::FsWrite(id.clone(), params.clone()))
                                             .await;
-                                        let result = write_text_file(&params).map(|_| json!({}));
+                                        let result = match tokio::task::spawn_blocking(move || {
+                                            write_text_file(&params)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => Ok(json!({})),
+                                            Ok(Err(e)) => Err(e),
+                                            Err(e) => {
+                                                Err(agent_client_protocol::Error::internal_error()
+                                                    .data(format!("fs write task failed: {e}")))
+                                            }
+                                        };
                                         send_result_or_error(responder, result)?;
                                     }
                                     Err(e) => {
@@ -324,6 +375,17 @@ impl AcpClient {
     /// 拒绝（→ [`AcpError::Agent`]）；本方法的 `Version(选定版本)` 检查为
     /// v2 opt-in 构建下的防御路径（见 [`AcpError`] 模块文档）。
     ///
+    /// # 超时契约（T4B 继承项）
+    ///
+    /// 无内部超时：agent「保持连接但不回应」会使调用方永久挂起（断连/退出
+    /// → [`AcpError::Protocol`] 已覆盖；静默不覆盖）。host 须以
+    /// `tokio::time::timeout` 包裹本调用。超时即 drop `block_task` future：
+    /// SDK 自动向 agent 发 `$/cancel_request`（`SentRequestCancellation`
+    /// drop，`cancel_on_drop` 默认 true），迟到响应按每请求唯一 UUID id
+    /// 匹配、不会误路由到新请求（SDK `jsonrpc.rs`：`block_task` 文档 +
+    /// `SentRequest::drop` 语义；详见 task-4A-report.md Fix round
+    /// Important 2）。
+    ///
     /// # Errors
     ///
     /// 连接/传输失败 → [`AcpError::Protocol`]/[`AcpError::Agent`]；版本不符 →
@@ -365,16 +427,23 @@ impl AcpClient {
 
     /// 新建会话（`session/new`）。
     ///
+    /// # 超时契约
+    ///
+    /// 无内部超时——host 须以 `tokio::time::timeout` 包裹（同
+    /// [`Self::initialize`]；drop 后 SDK 自动 `$/cancel_request`）。
+    ///
     /// # Errors
     ///
     /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
     /// [`AcpError::Agent`]。
     pub async fn new_session(&mut self, cwd: &Path) -> Result<SessionId, AcpError> {
         self.require_initialized()?;
+        // Minor 3：产品路径禁 expect——require_initialized 已保证 conn 就位，
+        // 此处 ok_or_else 为不可达防御（违反契约时落 Protocol 而非 panic）。
         let cx = self
             .conn
             .as_ref()
-            .expect("require_initialized sets conn")
+            .ok_or_else(|| AcpError::Protocol("connection handle unavailable".into()))?
             .clone();
         let response = cx
             .send_request(schema::NewSessionRequest::new(cwd))
@@ -409,6 +478,12 @@ impl AcpClient {
     /// 中途发 permission 请求的场景需 T4B 经 channel 顺序驱动或库改 `&self`
     /// （见 report concerns）。
     ///
+    /// # 超时契约
+    ///
+    /// 无内部超时——host 须以 `tokio::time::timeout` 包裹（同
+    /// [`Self::initialize`]；drop 后 SDK 自动 `$/cancel_request`）。流式
+    /// prompt 的耗时上界由 agent 决定，host 侧须自定预算。
+    ///
     /// # Errors
     ///
     /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
@@ -419,10 +494,11 @@ impl AcpClient {
         blocks: Vec<ContentBlock>,
     ) -> Result<PromptResponse, AcpError> {
         self.require_initialized()?;
+        // Minor 3：同上——不可达防御，落 Protocol 而非 panic。
         let cx = self
             .conn
             .as_ref()
-            .expect("require_initialized sets conn")
+            .ok_or_else(|| AcpError::Protocol("connection handle unavailable".into()))?
             .clone();
         let response = cx
             .send_request(schema::PromptRequest::new(session.clone(), blocks))
@@ -524,6 +600,11 @@ impl AcpClient {
             let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
             match tokio::time::timeout_at(deadline, self.child.wait()).await {
                 Ok(Ok(_status)) => {
+                    // Review Important 1：child 宽限内退出 ≠ 组已清——忽略/
+                    // 捕获 SIGTERM 的 descendant 会存活成永久孤儿（钉扎：
+                    // trap_term 场景）。无条件 SIGKILL 整组清扫；空组 ESRCH
+                    // 无害、幂等、无副作用。与 Drop 兜底路径同语义。
+                    unsafe { libc::killpg(self.pid as libc::pid_t, libc::SIGKILL) };
                     self.reaped = true;
                     Ok(())
                 }
