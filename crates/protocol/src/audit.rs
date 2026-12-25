@@ -1,8 +1,16 @@
-//! append-only 审计日志（设计文档 §4.6、§9.2）。
+//! append-only 审计日志 v1（设计文档 §4.6、§9.2）——**legacy 只读历史**。
 //!
-//! 内容边界（Phase 0）：**只记命令文本 + 用户决策，绝不记命令输出**——避免
-//! 敏感数据大规模落盘。脱敏规则与静态加密属 Phase 1（§9.2、风险 6）；
-//! "不可变"的哈希链实现口径（§4.6）亦属 Phase 1。
+//! Phase 1（Task 1）起，写入路径全面切换到 [`crate::audit_v2`]（SHA-256
+//! 哈希链 + 脱敏，§4.6 "不可变"口径与 §9.2 风险 6 的实现）：daemon 永不
+//! 再写 v1 格式。本模块保留两类用途：
+//! - [`verify_chain`](crate::audit_v2::verify_chain) 的 legacy 前缀段报告
+//!   （历史 `audit.jsonl` 只读验证；文件名常量
+//!   [`LEGACY_AUDIT_FILENAME`](crate::audit_v2::LEGACY_AUDIT_FILENAME)）；
+//! - 共享工具：`now_rfc3339`（时间戳同源）、`truncate_args_summary`
+//!   （200 字符参数摘要边界，v2 ToolCall 沿用）。
+//!
+//! 内容边界（Phase 0 起始终有效）：**只记命令文本 + 用户决策，绝不记命令
+//! 输出**——避免敏感数据大规模落盘。
 //!
 //! 格式：JSONL（每行一个 JSON 对象），append-only；每次写入后立即 flush
 //! （brief Step 3）。无网络监听：仅本地文件。

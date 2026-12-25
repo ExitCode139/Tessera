@@ -14,6 +14,7 @@
 //! MCP server 最小工具集 + IPC 行协议已实现（Task 7，见 [`ipc`] / [`mcp`]）。
 
 pub mod audit;
+pub mod audit_v2;
 pub mod bridge;
 pub mod ipc;
 pub mod mcp;

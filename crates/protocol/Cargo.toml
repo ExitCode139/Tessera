@@ -24,6 +24,17 @@ tracing = "0.1"
 # features：server + stdio 传输（transport-io）；不引入 auth/reqwest/
 # transport-streamable-http-*/skills-fs 等重依赖。
 rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
+# 不可变审计链 v2（Task 1）：SHA-256 哈希链 + 脱敏。精确钉版（R13 先例）；
+# 许可/MSRV 复核（T0 方法论，crates.io 版本级 API，2026-12-25）——lock 新增
+# 8 包全部 "MIT OR Apache-2.0"（const-oid 为 "Apache-2.0 OR MIT"，同义），
+# MSRV 最高 = sha2 1.88（= workspace rust-version；其余 1.85/1.41）：
+#   sha2 0.11.3 / digest 0.11.3 / block-buffer 0.12.3 / crypto-common 0.2.2 /
+#   hybrid-array 0.4.16 / const-oid 0.10.3 / typenum 1.20.1 / cpufeatures 0.3.2。
+# regex 1.13.2："MIT OR Apache-2.0"（brief 写 "MIT OR Unlicense" 为旧版声明；
+# MIT 侧合规），MSRV 1.65；lock 树已有 1.13.2（predicates 传递）——直接依赖
+# 不新增包版本。features：模式全 ASCII 显式，去 unicode 重依赖。
+sha2 = "=0.11.3"
+regex = { version = "=1.13.2", default-features = false, features = ["std", "perf"] }
 
 [dev-dependencies]
 # #[tokio::test]：bridge / IPC / MCP 测试为 async。
