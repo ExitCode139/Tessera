@@ -83,6 +83,7 @@ Phase 1 建造系统的两大 wedge——**Context Engine**（代码库索引 ×
 
 **D8 ACP 实现 = 新 crate `crates/acp`；SDK 取舍待 T0 定案。**
 优先官方 agent-client-protocol Rust SDK（许可 MIT/Apache + MSRV 兼容则用，跟踪版本钉版）；否则手写 JSON-RPC 2.0 over stdio（ACP 本质是 JSON-RPC，Phase 0 rmcp 经验表明手工协议层可控）。宿主 = tessd（daemon 管理 agent 会话生命周期）；CLI 面（tess）暴露 agent 会话命令。
+**定案（T0 spike，2026-12-25）：包装官方 SDK `agent-client-protocol = "=5.10.0"`（Apache-2.0，MSRV 1.88.0 = 工作区 rust-version，edition 2024；`Client.v1()` + `process`/`stdio` feature 覆盖 client 托管与子进程生命周期；v2 隔离于 `unstable_protocol_v2` opt-in feature，符合 D6）。不手写。** 证据与 wire 钉扎：`docs/plans/spike-results-phase1.md` §1/§7（crates.io API 输出、docs.rs client quick start、双 agent NDJSON 往返帧样本）。回退路径（SDK 许可/MSRV 恶化时手写 JSON-RPC over NDJSON）的成本已被 spike 探明（wire 面 = initialize/session-new/session-prompt/session-update/request_permission/fs×2）。
 
 **D9 索引 = 嵌入 tessd（§10 问题 1 建议采认），Git 跟踪文件 ∩ tree-sitter 符号提取。**
 - 文件集：`git ls-files`（尊重 .gitignore；worktree 感知）。
