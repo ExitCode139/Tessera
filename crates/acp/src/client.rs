@@ -513,6 +513,25 @@ impl AcpClient {
         Ok(response.session_id)
     }
 
+    /// 取走 `session/new` 记录的 pi-acp startup-info（`_meta.piAcp.startupInfo`）。
+    ///
+    /// **宿主侧第二道防线（T4B e2e run 3 实证）**：lib 首块过滤（通知处理器
+    /// 查本 map）与 [`Self::new_session`] 的 meta 落存存在**时序竞态**——真
+    /// pi-acp 于 session/new 返回后立即发 startup chunk（pi-acp dist 钉扎
+    /// `sendStartupInfoIfPending`），若 chunk 先于响应处理到达，map 为空 →
+    /// 块穿透（run 2 过滤 / run 3 穿透 = 非确定）。宿主消费 updates 在
+    /// `new_session` 返回**之后**（确定性）——经本方法逐字比对并抑制即闭环。
+    ///
+    /// take-on-read：首次读取移除条目（单次抑制——与 lib 过滤 match 后移除
+    /// 同约定）；lib 已过滤的会话本方法返回 `None`（无二次抑制需求）。
+    #[must_use]
+    pub fn take_startup_info(&self, session: &SessionId) -> Option<String> {
+        self.startup_infos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session)
+    }
+
     /// 发送 prompt（`session/prompt`），等待本轮 `stopReason`。
     ///
     /// **`&self`（T4B 继承项 #1，较 brief `&mut self` 的收敛变更）**：本方法

@@ -231,7 +231,7 @@ impl Agent {
         }
         *session_id = "sess-1".to_string();
         let mut result = json!({"sessionId": *session_id});
-        if self.scenario == "startup_info" {
+        if self.scenario == "startup_info" || self.scenario == "startup_meta" {
             result["_meta"] = json!({"piAcp": {"startupInfo": STARTUP_INFO}});
         }
         write_frame(out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -278,6 +278,13 @@ impl Agent {
             "startup_info" => {
                 // 首块 = startupInfo 逐字（client 应过滤），次块为真实回答。
                 self.chunk(out, &session_id, STARTUP_INFO);
+                self.chunk(out, &session_id, "real answer");
+            }
+            "startup_meta" => {
+                // T4B accessor 测试用：session/new 响应携带 _meta.piAcp.startupInfo
+                // 但**不发** startup chunk——lib 过滤 map 永不被 match 移除，
+                // `take_startup_info` 读取确定性（绕开 run 3 实证的 chunk/响应
+                // 处理时序竞态）。
                 self.chunk(out, &session_id, "real answer");
             }
             "fs" => {

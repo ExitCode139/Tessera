@@ -121,6 +121,28 @@ async fn startup_info_first_chunk_filtered() {
 }
 
 #[tokio::test]
+async fn take_startup_info_accessor() {
+    // T4B e2e 实证（run 3）：lib 首块过滤依赖 new_session meta 落存时序——
+    // 真 pi-acp 于 session/new 返回后立即发 startup chunk（dist 钉扎
+    // `sendStartupInfoIfPending`），若 chunk 先于响应处理到达，过滤 map 为空
+    // → 块穿透（run 2 过滤 / run 3 穿透 = 竞态非确定）。宿主侧第二道防线：
+    // new_session 返回后（确定性）经本 accessor 逐字比对抑制。take-on-read
+    // 语义（单次抑制——与 lib 过滤 match 后移除同约定）。
+    // `startup_meta` 场景（_meta 有、chunk 无）→ 读取确定性（绕开竞态）。
+    let dir = common::temp_dir("startup_acc");
+    let mut client = spawn("startup_meta").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+
+    let info = client.take_startup_info(&session);
+    assert_eq!(info.as_deref(), Some(STARTUP_INFO));
+    // take 语义：二次读取 = None（单次抑制）。
+    assert!(client.take_startup_info(&session).is_none());
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn unknown_update_types_tolerated() {
     // T0 handoff #2：未知 sessionUpdate 判别类型 → 不 panic，落 UnknownUpdate。
     let dir = common::temp_dir("unknown");

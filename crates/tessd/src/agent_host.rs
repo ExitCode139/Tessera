@@ -727,11 +727,28 @@ async fn run_agent(args: RunArgs) {
                         match &n.update {
                             SessionUpdate::AgentMessageChunk(chunk) => {
                                 if let ContentBlock::Text(text) = &chunk.content {
-                                    tracing::debug!(
-                                        agent = %id,
-                                        text = %text.text,
-                                        "agent message chunk"
-                                    );
+                                    // T4B e2e run 3 实证：lib 首块过滤存在 chunk/响应
+                                    // 处理时序竞态（startup 块先于 new_session meta
+                                    // 落存到达 → 穿透）。宿主侧第二道防线：宿主消费
+                                    // updates 在 new_session 返回之后（确定性）——
+                                    // 逐字比对 take-on-read 抑制（继承裁决 #5：
+                                    // startup-info 零泄漏用户面）。
+                                    if client
+                                        .take_startup_info(&n.session_id)
+                                        .as_deref()
+                                        == Some(text.text.as_str())
+                                    {
+                                        tracing::debug!(
+                                            agent = %id,
+                                            "startup-info chunk suppressed (host-side race guard)"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            agent = %id,
+                                            text = %text.text,
+                                            "agent message chunk"
+                                        );
+                                    }
                                 }
                             }
                             other => {
