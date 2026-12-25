@@ -2,9 +2,9 @@
 //!
 //! 子命令：`accuracy` / `latency` / `memory` / `eval-selftest` / `all`。
 //! 退出码：0 = 全部已测指标达标（或跳过并注明）；1 = 任一基线阈值未达
-//! （如实报告，不弱化阈值——Step 3 明文）。95% 识别准确率愿景口径单独
-//! 报告（不入门禁退出码——plan/T5 基线 = 90%，设计文档 §8 Phase 0 退出
-//! 标准 = ≥90%，Phase 1 提至 95%）。
+//! （如实报告，不弱化阈值——Step 3 明文）。T6 退出标准（设计文档 §8:327）：
+//! 识别准确率 ≥95% **含 fish**——accuracy 门禁阈值自 Phase 0 基线 90% 提至
+//! 95%（fish/PowerShell 语料条目计入该数字；per-shell 分解单列输出）。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -154,22 +154,23 @@ fn accuracy_cmd(dir: &Path) -> ExitCode {
         report.expected_blocks
     );
 
-    // 双口径判定（简报：90% plan/T5 基线 + 95% 设计文档 §8 愿景都报）。
+    // per-shell 分解（T6）：条目维度（条目数 | 正确条目数）——fish/
+    // PowerShell 识别质量单列可见（§8:327 口径含 fish）。
+    println!("per-shell breakdown（entries | correct）:");
+    for (name, stats) in &report.per_shell {
+        println!("  {name:<14} {} | {}", stats.entries, stats.correct);
+    }
+
+    // T6 退出标准（§8:327）：≥95% 含 fish——门禁阈值自 Phase 0 基线 90%
+    // 提至 95%。fish/PowerShell 条目在语料内即计入该数字；per-shell 分解
+    // 如实输出（分解不单独门禁——口径为总体）。
     let entry = report.entry_accuracy();
     println!(
-        "判定（plan/T5 基线 ≥90%）: {}",
-        if entry >= 0.90 {
-            "PASS"
-        } else {
-            "FAIL（如实）"
-        }
-    );
-    println!(
-        "判定（设计文档 §8 愿景 ≥95%）: {}",
+        "判定（T6 退出标准 ≥95%，§8:327 含 fish；Phase 0 基线 ≥90% 已覆盖）: {}",
         if entry >= 0.95 {
             "PASS"
         } else {
-            "未达（如实报告——Phase 1 目标）"
+            "FAIL（如实）"
         }
     );
 
@@ -181,7 +182,7 @@ fn accuracy_cmd(dir: &Path) -> ExitCode {
          （cargo test -p context --test corpus -- --nocapture）"
     );
 
-    if entry >= 0.90 {
+    if entry >= 0.95 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

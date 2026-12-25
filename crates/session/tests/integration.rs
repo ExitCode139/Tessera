@@ -1,14 +1,15 @@
-//! `session::integration` 测试（Task 3）。
+//! `session::integration` 测试（Task 3；T6 扩展 fish/PowerShell）。
 //!
 //! 分两层：
 //! 1. **脚本内容契约**（跨平台运行，Windows 本地执行）：`bash_script()`/
-//!    `zsh_script()` 字符串必须含 brief §4.5(1) 规定的 OSC 133 标记序列
-//!    （BEL 终止）、退出码占位、cwd 嵌入与 PROMPT_COMMAND/precmd+preexec
-//!    机制——钉死 Task 5 解析器的跨任务契约；
-//! 2. **PTY 端到端**（brief Step 1，`#[cfg(unix)]` 门控）：spawn /bin/bash
-//!    注入 integration，发送 `pwd` 与 `false`，断言 bus 字节流按序含
-//!    `]133;A`、`]133;B`、`]133;C`、`]133;D;1`。Windows 本地 SKIP
-//!    （与 `tests/pty_backend.rs` 同模式），首跑在 GitHub Actions CI (ubuntu)。
+//!    `zsh_script()`/`fish_script()`/`powershell_script()` 字符串必须含
+//!    brief §4.5(1) 规定的 OSC 133 标记序列（BEL 终止）、退出码占位、cwd
+//!    嵌入与各自 shell 的钩子机制——钉死 Task 5 解析器的跨任务契约；
+//! 2. **PTY 端到端**（brief Step 1，平台门控）：spawn shell 注入 integration，
+//!    发送命令，断言 bus 字节流按序含 `]133;A`、`]133;B`、`]133;C`、
+//!    `]133;D;1`（fish 无 C 针——设计有意不发 C，见 `fish_script` 文档）。
+//!    Windows 本地 SKIP unix 腿（与 `tests/pty_backend.rs` 同模式），首跑在
+//!    GitHub Actions CI (ubuntu) / WSL；PowerShell 腿 `#[cfg(windows)]`。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -16,8 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use session::SessionBackend;
 use session::integration::{
-    IntegrationError, Shell, bash_script, bootstrap_command, detect_shell, inject_into,
-    integration_script_path, zsh_script,
+    IntegrationError, Shell, bash_script, bootstrap_command, detect_shell, fish_script,
+    inject_into, integration_script_path, powershell_script, zsh_script,
 };
 
 /// 写同一用户缓存脚本的测试互斥锁（进程级）。
@@ -184,18 +185,308 @@ fn zsh_script_pins_osc133_contract() {
 // ---------------------------------------------------------------------------
 
 /// 按 shell 二进制名/路径分类：basename、大小写不敏感、精确匹配。
+/// T6：新增 fish / pwsh / powershell（含 `.exe` 后缀）识别。
 #[test]
-fn detect_shell_classifies_bash_and_zsh() {
+fn detect_shell_classifies_all_supported_shells() {
     assert_eq!(detect_shell("/bin/bash"), Some(Shell::Bash));
     assert_eq!(detect_shell("bash"), Some(Shell::Bash));
     assert_eq!(detect_shell("BASH"), Some(Shell::Bash));
     assert_eq!(detect_shell("/usr/local/bin/zsh"), Some(Shell::Zsh));
     assert_eq!(detect_shell("zsh"), Some(Shell::Zsh));
 
-    // 未识别 → None（调用方跳过注入；Shell::Unknown 留给后端原生报告）。
-    assert_eq!(detect_shell("/bin/fish"), None);
-    assert_eq!(detect_shell("powershell"), None);
+    // T6：fish（Ubuntu/Debian /usr/bin/fish、macOS homebrew 路径等）。
+    assert_eq!(detect_shell("/usr/bin/fish"), Some(Shell::Fish));
+    assert_eq!(detect_shell("/bin/fish"), Some(Shell::Fish));
+    assert_eq!(detect_shell("fish"), Some(Shell::Fish));
+    assert_eq!(detect_shell("FISH"), Some(Shell::Fish));
+    assert_eq!(detect_shell("/opt/homebrew/bin/fish"), Some(Shell::Fish));
+
+    // T6：PowerShell（pwsh 7+ / Windows PowerShell 5.1，带/不带 .exe）。
+    assert_eq!(detect_shell("pwsh"), Some(Shell::PowerShell));
+    assert_eq!(detect_shell("pwsh.exe"), Some(Shell::PowerShell));
+    assert_eq!(detect_shell("PWSH.EXE"), Some(Shell::PowerShell));
+    assert_eq!(detect_shell("powershell"), Some(Shell::PowerShell));
+    assert_eq!(detect_shell("powershell.exe"), Some(Shell::PowerShell));
+    // Unix 风格 pwsh 路径（pwsh 亦运行于 Linux/macOS）——跨平台一致。
+    assert_eq!(detect_shell("/usr/bin/pwsh"), Some(Shell::PowerShell));
+    // Windows 绝对路径：basename 切分依平台（Unix 下反斜杠非分隔符，
+    // `std::path::Path` 为平台原生语义；spawn 路径必为本地平台形态）——
+    // 仅 Windows 腿断言。
+    #[cfg(windows)]
+    assert_eq!(
+        detect_shell(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        Some(Shell::PowerShell)
+    );
+
+    // 仍未识别 → None（调用方跳过注入；Shell::Unknown 留给后端原生报告）。
+    // cmd.exe 无集成脚本（Phase 1 范围外；\r 注入约定见 integration.rs 文档）。
+    assert_eq!(detect_shell("cmd"), None);
+    assert_eq!(detect_shell("cmd.exe"), None);
+    assert_eq!(detect_shell("sh"), None);
     assert_eq!(detect_shell(""), None);
+}
+
+// ---------------------------------------------------------------------------
+// fish / PowerShell 脚本内容契约（T6 Step 1；钉死 Task 5 解析器标记格式）
+// ---------------------------------------------------------------------------
+
+/// fish 脚本契约：fish_prompt override（A + cwd prompt）+ fish_preexec（B）+
+/// fish_postexec（D;$status）+ BEL 终止 OSC 133 + 双重 source 守卫。
+///
+/// C 有意不发（设计决策，非遗漏）：fish ≥ 4 原生在 fish_postexec 事件前发
+/// `OSC 133;D;<code>`；解析器在首个 D 处闭合块、对无开放块的第二个 D 忽略
+/// ——故本脚本的 D 在 fish 4.x 为 no-op、在 fish 3.x（无原生标记）闭合块；
+/// 若在 postexec 发 C 反而会在 fish 4.x 产生重复块。C 对真实流提取非必要
+/// （B..D = 输出）。详见 `fish_script` 文档。
+#[test]
+fn fish_script_pins_osc133_contract() {
+    let s = fish_script();
+
+    // 机制：fish_prompt override + fish_preexec/fish_postexec 事件钩子。
+    assert!(
+        s.contains("function fish_prompt"),
+        "fish must override fish_prompt"
+    );
+    assert!(
+        s.contains("--on-event fish_preexec"),
+        "fish must hook fish_preexec"
+    );
+    assert!(
+        s.contains("--on-event fish_postexec"),
+        "fish must hook fish_postexec"
+    );
+
+    // 标记序列：与 bash/zsh 完全一致（Task 5 解析器只认一种格式）；
+    // fish printf 用 \033（ESC）/ \a（BEL）转义。
+    assert!(
+        s.contains(r"printf '\033]133;A\a'"),
+        "missing prompt-start marker ESC]133;A"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;B\a'"),
+        "missing command-start marker ESC]133;B"
+    );
+    assert!(
+        s.contains(r"printf '\033]133;D;%d\a' $status"),
+        "missing exit-code marker ESC]133;D;<code> from $status"
+    );
+
+    // cwd 嵌入 prompt：prompt_pwd（home 缩写 cwd）+ `$ ` 后缀（解析器
+    // find_prompt_suffix 的分界符）。
+    assert!(
+        s.contains(r"printf '%s $ ' (prompt_pwd)"),
+        "prompt must embed cwd via prompt_pwd"
+    );
+
+    // 钩子体定位（按定义顺序切段，避免头部注释误中）：
+    // preexec 体含 B；postexec 体含 D 且**不含 C**（设计决策，见上）。
+    let preexec_at = s
+        .find("function __tessera_preexec")
+        .expect("preexec fn def");
+    let postexec_at = s
+        .find("function __tessera_postexec")
+        .expect("postexec fn def");
+    let prompt_at = s.find("function fish_prompt").expect("fish_prompt fn def");
+    assert!(
+        preexec_at < postexec_at && postexec_at < prompt_at,
+        "hook defs must be ordered preexec < postexec < fish_prompt"
+    );
+    let preexec_body = &s[preexec_at..postexec_at];
+    assert!(
+        preexec_body.contains(r"133;B"),
+        "B marker must live in the fish_preexec body"
+    );
+    let postexec_body = &s[postexec_at..prompt_at];
+    assert!(
+        postexec_body.contains(r"133;D"),
+        "D marker must live in the fish_postexec body"
+    );
+    assert!(
+        !postexec_body.contains("133;C"),
+        "C must NOT be emitted in fish_postexec (duplicate blocks on fish 4.x)"
+    );
+
+    // fish_prompt 体内：A 先于 cwd prompt 渲染（块序 A → prompt 文本）。
+    let prompt_body = &s[prompt_at..];
+    let a = prompt_body
+        .find("133;A")
+        .expect("A marker in fish_prompt body");
+    let cwd = prompt_body
+        .find("prompt_pwd")
+        .expect("cwd rendering in fish_prompt body");
+    assert!(
+        a < cwd,
+        "fish_prompt must emit A before the cwd prompt text"
+    );
+
+    // 双重 source 守卫（守护进程重启后重复注入不重复挂钩子）。
+    assert!(
+        s.contains("__tessera_loaded"),
+        "missing double-source guard"
+    );
+}
+
+/// PowerShell 脚本契约：prompt override（C/D/A + cwd prompt）+ PSReadLine
+/// AddToHistoryHandler（B）+ BEL 终止 OSC 133 + 诚实退化守卫 + 双重 source。
+///
+/// 钩子钉扎（PSReadLine 文档 + PS 5.1/7.7 实证）：AddToHistoryHandler 于
+/// 行接受（Enter）时调用、入参为命令行文本、返回 AddToHistoryOption 枚举/
+/// 布尔（`$true` = MemoryAndFile——历史行为不变）；PSReadLine 2.0.0（PS 5.1
+/// 内置）与 2.4.5（PS 7.7）均有此参数 → 两版本可用（非 PS7 专属）。
+#[test]
+fn powershell_script_pins_osc133_contract() {
+    let s = powershell_script();
+
+    // 机制：prompt override + PSReadLine AddToHistoryHandler。
+    assert!(
+        s.contains("function global:prompt"),
+        "PS must override prompt"
+    );
+    assert!(
+        s.contains("AddToHistoryHandler"),
+        "PS must hook PSReadLine AddToHistoryHandler"
+    );
+
+    // 标记序列：与 bash/zsh 完全一致；PS 转义风格（`e = ESC、`a = BEL）。
+    assert!(
+        s.contains("`e]133;A`a"),
+        "missing prompt-start marker ESC]133;A"
+    );
+    assert!(
+        s.contains("`e]133;B`a"),
+        "missing command-start marker ESC]133;B"
+    );
+    assert!(
+        s.contains("`e]133;C`a"),
+        "missing output-end marker ESC]133;C"
+    );
+    assert!(
+        s.contains("`e]133;D;$code`a"),
+        "missing exit-code marker ESC]133;D;<code>"
+    );
+
+    // 诚实退化：PSReadLine / AddToHistoryHandler 可用性检查 + 提前 return
+    // （B 钩子不可用 → 不发任何标记 → 下游 structured=false，绝不伪造）。
+    // 检查必须先于钩子注册与 prompt 定义（否则退化路径下 A/C/D 仍会发出）。
+    let first_check = s
+        .find("Get-Command Set-PSReadLineOption")
+        .expect("availability check");
+    let param_check = s
+        .find("ContainsKey('AddToHistoryHandler')")
+        .expect("AddToHistoryHandler parameter check");
+    let handler_at = s
+        .find("Set-PSReadLineOption -AddToHistoryHandler")
+        .expect("handler registration");
+    let prompt_at = s.find("function global:prompt").expect("prompt fn def");
+    assert!(
+        first_check < param_check && param_check < handler_at && handler_at < prompt_at,
+        "degradation guards must precede handler registration and prompt override"
+    );
+
+    // prompt 体内顺序：C → D（闭合上一块）→ A（开启新块）。
+    let body = &s[prompt_at..];
+    let c = body.find("133;C").expect("C marker in prompt body");
+    let d = body.find("133;D").expect("D marker in prompt body");
+    let a = body.find("133;A").expect("A marker in prompt body");
+    assert!(c < d && d < a, "prompt body must emit C, then D, then A");
+
+    // $? 捕获必须是 prompt 体首条语句之后的第一件事：赋值会重置 $?，
+    // 函数调用边界保留它（PS 5.1/7.7 实证）——先捕获再用于 D 码。
+    let capture = body.find("$ok = $?").expect("dollar-question capture");
+    assert!(capture < c, "$? must be captured before the C/D emission");
+
+    // cwd 嵌入 prompt：ProviderPath + `$ ` 后缀（解析器分界符）。
+    assert!(
+        body.contains("(Get-Location).ProviderPath"),
+        "prompt must embed cwd via ProviderPath"
+    );
+
+    // 历史保持：handler 返回 `$true`（文档化 AddToHistoryOption 语义），
+    // 而非命令行文本（返回值是历史选项，不是改写后的行）。
+    let handler_body = &s[handler_at..prompt_at];
+    assert!(
+        handler_body.contains("return $true"),
+        "handler must return $true (documented AddToHistoryOption semantics)"
+    );
+
+    // 双重 source 守卫。
+    assert!(
+        s.contains("__tessera_loaded"),
+        "missing double-source guard"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// integration_script_path / bootstrap_command（T6 映射 + 逐 shell 适配）
+// ---------------------------------------------------------------------------
+
+/// `integration_script_path`：fish → `integration.fish`；PowerShell →
+/// `integration.ps1`；Unknown → None。
+#[test]
+fn integration_script_path_maps_fish_and_powershell() {
+    let fish = integration_script_path(Shell::Fish).expect("fish has a script path");
+    assert_eq!(
+        fish.file_name().and_then(|n| n.to_str()),
+        Some("integration.fish")
+    );
+    let ps = integration_script_path(Shell::PowerShell).expect("powershell has a script path");
+    assert_eq!(
+        ps.file_name().and_then(|n| n.to_str()),
+        Some("integration.ps1")
+    );
+    assert!(integration_script_path(Shell::Unknown).is_none());
+}
+
+/// `bootstrap_command(shell, path)`：逐 shell 引导命令 + 行终结符约定。
+///
+/// - bash/zsh：`test -f && source` + `\n`（Unix PTY：LF = Enter，既有 e2e 钉死）；
+/// - fish：`test -f; and source` + `\n`（fish 4.2.1 实证 LF/CR 均接受）；
+/// - PowerShell：`Test-Path` 守卫 + dot-source + `\r`（Windows 控制台行输入
+///   Enter = CR；ConPTY e2e 钉死——LF 不终结 PS 行）；
+/// - Unknown：None（inject_into 先行 UnsupportedShell 拒绝，此处保 total）。
+#[test]
+fn bootstrap_command_adapts_per_shell() {
+    use std::path::Path;
+
+    let bash_p = Path::new("/home/dev/.tessera/integration.bash");
+    assert_eq!(
+        bootstrap_command(Shell::Bash, bash_p),
+        Some("test -f '/home/dev/.tessera/integration.bash' && source '/home/dev/.tessera/integration.bash'\n".to_string())
+    );
+    let zsh_p = Path::new("/home/dev/.tessera/integration.zsh");
+    assert_eq!(
+        bootstrap_command(Shell::Zsh, zsh_p),
+        Some("test -f '/home/dev/.tessera/integration.zsh' && source '/home/dev/.tessera/integration.zsh'\n".to_string())
+    );
+
+    let fish_p = Path::new("/home/dev/.tessera/integration.fish");
+    assert_eq!(
+        bootstrap_command(Shell::Fish, fish_p),
+        Some("test -f '/home/dev/.tessera/integration.fish'; and source '/home/dev/.tessera/integration.fish'\n".to_string())
+    );
+
+    let ps_p = Path::new(r"C:\Users\dev\AppData\Local\tessera\integration.ps1");
+    assert_eq!(
+        bootstrap_command(Shell::PowerShell, ps_p),
+        Some("if (Test-Path -LiteralPath 'C:\\Users\\dev\\AppData\\Local\\tessera\\integration.ps1') { . 'C:\\Users\\dev\\AppData\\Local\\tessera\\integration.ps1' }\r".to_string())
+    );
+
+    // 终结符约定：PS 以 CR 终结（Windows 控制台 Enter = CR）。
+    assert!(
+        bootstrap_command(Shell::PowerShell, ps_p)
+            .unwrap()
+            .ends_with('\r')
+    );
+    // 守卫 + 引用：所有 shell 的引导都带存在性守卫与单引号路径。
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+        let b = bootstrap_command(shell, bash_p).unwrap();
+        assert!(
+            b.contains("integration.bash"),
+            "path must appear in bootstrap"
+        );
+    }
+
+    assert_eq!(bootstrap_command(Shell::Unknown, bash_p), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +511,10 @@ async fn inject_into_writes_script_and_sends_bootstrap() {
     let recorded = inputs.lock().unwrap().clone();
     assert_eq!(recorded.len(), 1, "exactly one send_input call");
     assert_eq!(recorded[0].0, pane);
-    assert_eq!(recorded[0].1, bootstrap_command(&path));
+    assert_eq!(
+        recorded[0].1,
+        bootstrap_command(Shell::Bash, &path).expect("bash has a bootstrap")
+    );
     assert!(
         recorded[0].1.contains("test -f '"),
         "bootstrap guards with test -f"
@@ -251,6 +545,68 @@ async fn inject_into_zsh_writes_zsh_script() {
         Some("integration.zsh")
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), zsh_script());
+}
+
+/// fish 注入写 `integration.fish`，内容一致；引导命令为 fish 形态
+/// （`test -f; and source` + LF 终结）。
+#[tokio::test]
+async fn inject_into_fish_writes_fish_script() {
+    let (backend, inputs) = mock_backend(Ok(()));
+    let pane = "pane-1".to_string();
+    let _guard = INTEGRATION_LOCK.lock().await;
+
+    inject_into(&backend, &pane, Shell::Fish).await.unwrap();
+
+    let path = integration_script_path(Shell::Fish).expect("fish has a script path");
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("integration.fish")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), fish_script());
+    let recorded = inputs.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].1,
+        bootstrap_command(Shell::Fish, &path).expect("fish has a bootstrap")
+    );
+    assert!(
+        recorded[0].1.contains("; and source '"),
+        "fish bootstrap uses `and` chaining"
+    );
+}
+
+/// PowerShell 注入写 `integration.ps1`，内容一致；引导命令为 PS 形态
+/// （`Test-Path` 守卫 + dot-source + CR 终结——Windows 控制台 Enter = CR）。
+#[tokio::test]
+async fn inject_into_powershell_writes_powershell_script() {
+    let (backend, inputs) = mock_backend(Ok(()));
+    let pane = "pane-1".to_string();
+    let _guard = INTEGRATION_LOCK.lock().await;
+
+    inject_into(&backend, &pane, Shell::PowerShell)
+        .await
+        .unwrap();
+
+    let path = integration_script_path(Shell::PowerShell).expect("powershell has a script path");
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("integration.ps1")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), powershell_script());
+    let recorded = inputs.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].1,
+        bootstrap_command(Shell::PowerShell, &path).expect("powershell has a bootstrap")
+    );
+    assert!(
+        recorded[0].1.contains("Test-Path -LiteralPath '"),
+        "PS bootstrap guards with Test-Path -LiteralPath"
+    );
+    assert!(
+        recorded[0].1.ends_with('\r'),
+        "PS bootstrap ends with CR (Windows console Enter)"
+    );
 }
 
 /// `Shell::Unknown` 无对应脚本：显式报错，且不发送任何输入。
@@ -292,7 +648,9 @@ async fn inject_into_propagates_send_input_error() {
 // ---------------------------------------------------------------------------
 
 /// 在字节流中查找子串首次出现位置。
-#[cfg(unix)]
+///
+/// unix e2e（bash/zsh/fish）与 windows e2e（PowerShell）共用——纯函数，
+/// 不做平台门控。
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -307,7 +665,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// run #20/#21 ubuntu 红 + WSL 复现一致；macOS zsh 无前缀，故彼处绿）。
 /// 直接对原始字节 `starts_with('~')` 必被前导 ESC 破坏——跨环境健壮断言
 /// 须先剥离控制序列，再检查可见文本以展开 cwd（`~` 或 `/`）起始。
-#[cfg(unix)]
+///
+/// unix（zsh/fish）与 windows（PowerShell/PSReadLine 重绘）e2e 共用——
+/// 纯函数，不做平台门控。
 fn strip_terminal_controls(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -556,4 +916,217 @@ async fn zsh_block_markers_reach_the_bus() {
         !prompt.contains("\\w"),
         "literal bash escape \\w must not leak into zsh prompt: {trimmed:?}"
     );
+}
+
+/// fish 端到端（T6 Step 4 / M7 机制层）：spawn /usr/bin/fish（`--no-config`
+/// 密封启动——fish 4.x 选项；3.x 无此选项时 spawn 报错、测试如实失败而非
+/// 静默跳过）→ 注入 integration → 发送 `pwd` 与 `false`（退出码 1），断言
+/// 字节流按序含 `]133;A`、`]133;B`、`]133;D;1`。
+///
+/// **无 C 针**：fish 集成有意不发 C（fish ≥ 4 原生 `133;D;<code>` 先闭合块、
+/// 冗余 D 被忽略——见 `fish_script` 文档）；且 fish 原生 `133;C;cmdline_url=`
+/// 携带参数、被解析器忽略——原始流中的 `133;C` 子串属原生标记，不作断言。
+/// `133;D;1` 在 fish 4.x 流中出现两次（原生先、集成脚本后），均满足针。
+///
+/// `/usr/bin/fish` 缺失时干净 SKIP（与 zsh e2e 同模式）。其余防御模式与
+/// bash/zsh e2e 相同（先订阅、超时+流 dump、跨事件分片重扫）。
+#[cfg(unix)]
+#[tokio::test]
+async fn fish_block_markers_reach_the_bus() {
+    use std::time::Duration;
+
+    use session::SessionEvent;
+    use session::bus::EventBus;
+
+    if !std::path::Path::new("/usr/bin/fish").exists() {
+        eprintln!("skipping fish e2e: /usr/bin/fish not present on this system");
+        return;
+    }
+
+    // 持锁全程：shell source integration.fish 期间并发 truncate 会损坏脚本。
+    let _guard = INTEGRATION_LOCK.lock().await;
+
+    const NEEDLES: [&[u8]; 3] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;D;1"];
+    // 带 BEL 终止符的完整 A 标记：用于切出 A 与 B 之间的 prompt 文本。
+    const A_FULL: &[u8] = b"\x1b]133;A\x07";
+    const B_FULL: &[u8] = b"\x1b]133;B\x07";
+
+    let bus = EventBus::new(64);
+    // 先订阅再 spawn/注入：总线无历史回放，避免错过标记。
+    let mut rx = bus.subscribe();
+    // `--no-config`：密封启动——跳过用户/系统配置文件（fish 4.x 选项名；
+    // 集成脚本本就经 bootstrap 显式 source，跳过 rc 不影响被测契约）。
+    let backend = session::pty::PtyBackend::spawn("/usr/bin/fish", &["--no-config"], bus.clone())
+        .expect("spawn /usr/bin/fish");
+    let pane = backend.list_panes().await.remove(0);
+
+    inject_into(&backend, &pane, Shell::Fish)
+        .await
+        .expect("inject integration");
+
+    // 注入与命令按序写入 PTY：fish 顺序处理 source → pwd → false。
+    backend.send_input(&pane, "pwd\n").await.unwrap();
+    backend.send_input(&pane, "false\n").await.unwrap();
+
+    // 累积 Output 字节（标记可能跨事件分片），10 秒内确认三个标记齐备。
+    let mut received: Vec<u8> = Vec::new();
+    let mut positions: [Option<usize>; 3] = [None; 3];
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(SessionEvent::Output { bytes, .. }) = rx.recv().await {
+                received.extend_from_slice(&bytes);
+                for (i, needle) in NEEDLES.iter().enumerate() {
+                    if positions[i].is_none() && received.len() >= needle.len() {
+                        positions[i] = find_subslice(&received, needle);
+                    }
+                }
+                if positions.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+
+    assert!(
+        done,
+        "timed out waiting for OSC 133 markers; stream so far: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+
+    // 每块时序：A（prompt）< B（命令开始）< D;1（退出码）。
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2],
+        "marker order A < B < D;1 violated: {positions:?}"
+    );
+
+    // prompt 装饰运行时证明：A 与 B 之间的 prompt 文本是展开后的 cwd
+    // （prompt_pwd：以 `~` 或 `/` 起始）。完整标记必然已在流中。
+    let a_end = find_subslice(&received, A_FULL).map(|p| p + A_FULL.len());
+    let b_start = find_subslice(&received, B_FULL);
+    let (Some(a_end), Some(b_start)) = (a_end, b_start) else {
+        panic!(
+            "A/B full markers must be present (short needles found); stream: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    };
+    let prompt = String::from_utf8_lossy(&received[a_end..b_start]);
+    let visible = strip_terminal_controls(&prompt);
+    let trimmed = visible.trim();
+    assert!(
+        trimmed.starts_with('~') || trimmed.starts_with('/'),
+        "fish prompt between A and B must show expanded cwd (prompt_pwd), got visible: {trimmed:?} (raw: {prompt:?})"
+    );
+}
+
+/// PowerShell 端到端（T6 Step 4 / M4）：spawn pwsh（7.x，`-NoProfile`）→
+/// 注入 integration → 发送 `cmd /c exit 1`（原生命令退出码 1），断言字节流
+/// 按序含 `]133;A`、`]133;B`、`]133;C`、`]133;D;1`，且 A→B prompt 段含
+/// cwd 装饰（`<cwd> $ `）。
+///
+/// pwsh 缺失时干净 SKIP（本机经 winget 安装 Microsoft.PowerShell 7.x；
+/// CI Windows 腿同理）。PS 5.1 best-effort（M4）不入门禁——单独探针记录。
+///
+/// 注入终结符：PS 引导命令以 CR 终结（Windows 控制台 Enter = CR；
+/// `bootstrap_command` 钉死）。测试命令同样以 CR 发送。
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_block_markers_reach_the_bus() {
+    use std::time::Duration;
+
+    use session::SessionEvent;
+    use session::bus::EventBus;
+
+    // pwsh 解析：PATH 上的 pwsh（WindowsApps 别名）优先；缺失则 SKIP。
+    let pwsh = match shell_which("pwsh") {
+        Some(p) => p,
+        None => {
+            eprintln!(
+                "skipping powershell e2e: pwsh not on PATH (install Microsoft.PowerShell 7.x)"
+            );
+            return;
+        }
+    };
+
+    // 持锁全程：shell dot-source integration.ps1 期间并发 truncate 会损坏脚本。
+    let _guard = INTEGRATION_LOCK.lock().await;
+
+    const NEEDLES: [&[u8]; 4] = [b"\x1b]133;A", b"\x1b]133;B", b"\x1b]133;C", b"\x1b]133;D;1"];
+    const A_FULL: &[u8] = b"\x1b]133;A\x07";
+    const B_FULL: &[u8] = b"\x1b]133;B\x07";
+
+    let bus = EventBus::new(64);
+    let mut rx = bus.subscribe();
+    // `-NoProfile`：密封启动——跳过 profile（PSReadLine 仍自动加载；
+    // 集成脚本经 bootstrap 显式 dot-source，不受影响）。
+    let backend =
+        session::pty::PtyBackend::spawn(&pwsh, &["-NoProfile"], bus.clone()).expect("spawn pwsh");
+    let pane = backend.list_panes().await.remove(0);
+
+    inject_into(&backend, &pane, Shell::PowerShell)
+        .await
+        .expect("inject integration");
+
+    // 命令：原生命令退出码 1（`$?` = False、`$LASTEXITCODE` = 1 → D;1）。
+    backend.send_input(&pane, "cmd /c exit 1\r").await.unwrap();
+
+    let mut received: Vec<u8> = Vec::new();
+    let mut positions: [Option<usize>; 4] = [None; 4];
+    let done = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(SessionEvent::Output { bytes, .. }) = rx.recv().await {
+                received.extend_from_slice(&bytes);
+                for (i, needle) in NEEDLES.iter().enumerate() {
+                    if positions[i].is_none() && received.len() >= needle.len() {
+                        positions[i] = find_subslice(&received, needle);
+                    }
+                }
+                if positions.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+
+    assert!(
+        done,
+        "timed out waiting for OSC 133 markers; stream so far: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+
+    // 每块时序：A（prompt）< B（命令开始）< C（输出结束）< D;1（退出码）。
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2] && positions[2] < positions[3],
+        "marker order A < B < C < D;1 violated: {positions:?}"
+    );
+
+    // prompt 装饰运行时证明：A 与 B 之间的 prompt 文本含 cwd + `$ ` 装饰。
+    let a_end = find_subslice(&received, A_FULL).map(|p| p + A_FULL.len());
+    let b_start = find_subslice(&received, B_FULL);
+    let (Some(a_end), Some(b_start)) = (a_end, b_start) else {
+        panic!(
+            "A/B full markers must be present (short needles found); stream: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    };
+    let prompt = String::from_utf8_lossy(&received[a_end..b_start]);
+    let visible = strip_terminal_controls(&prompt);
+    assert!(
+        visible.contains("$ "),
+        "PS prompt between A and B must carry the `<cwd> $ ` decoration, got visible: {visible:?} (raw: {prompt:?})"
+    );
+}
+
+/// 在 PATH 中查找可执行文件（Windows：逐个候选名尝试 `where` 语义的
+/// 简化——直接试 spawn 不可行时，用 PATH 扫描）。
+#[cfg(windows)]
+fn shell_which(name: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(format!("{name}.exe")))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }

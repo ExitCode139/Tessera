@@ -1,11 +1,12 @@
-//! 识别准确率语料（Task 5，brief Step 5；Task 10 复用）。
+//! 识别准确率语料（Task 5，brief Step 5；Task 10 复用；T6 扩展 fish/PowerShell）。
 //!
-//! 语料 = ≥20 组真实 bash/zsh 命令序列。每组以 Rust 字节字面量构造字节流
+//! 语料 = ≥20 组真实 bash/zsh/fish/PowerShell 命令序列。每组以 Rust 字节字面量构造字节流
 //! （`stream`）+ 期望块（`expected`）。本文件的测试：
 //!
 //! - [`corpus_identification_accuracy`]：对每组跑 `Osc133Parser` +
 //!   `BlockAssembler::feed_all`，比对实际块与期望块（command/cwd/exit_code/
-//!   structured），计算**真实**识别准确率并断言 ≥ 90%。
+//!   structured），计算**真实**识别准确率并断言 ≥ 95%（T6 退出标准，§8:327
+//!   口径含 fish；Phase 0 基线为 90%）+ per-shell 分解输出。
 //! - [`generate_corpus_json`]（`#[ignore]`）：把同一语料序列化为 JSON 落盘到
 //!   `tests/eval/command_sequences/`（Task 10 消费的交付物）。Rust 数据是
 //!   source of truth；JSON 由本生成器派生（`cargo test -p context --test
@@ -13,8 +14,12 @@
 //!
 //! 语料构造方法学：真实流遵循 Task 3 契约 + PTY 实际行为——命令 echo 落在
 //! A→B prompt 段（以 `\r\n` 结尾），B→C 为命令输出，C→D 间无内容；prompt
-//! 装饰 `<cwd> $ `（bash/zsh 集成 PS1）。详见 `tests/eval/command_sequences/
-//! README.md`。
+//! 装饰 `<cwd> $ `（bash/zsh/fish/PS 集成脚本统一）。**fish 例外**：集成
+//! 脚本有意不发 C（fish 4.x 原生 `133;D;<code>` 与脚本 D 同处输出末位、解析
+//! 等价——见 `session::integration::fish_script` 文档），故 fish 块 =
+//! `A prompt echo B output D;rc`（无 C）；fish 4.x 原生参数化标记的共存解析
+//! 由 [`fish4_native_osc133_coexists_with_tessera_markers`] 接口测试钉死。
+//! 详见 `tests/eval/command_sequences/README.md`。
 
 use std::path::Path;
 
@@ -53,6 +58,23 @@ fn user_prompt(cwd: &str) -> String {
 /// root prompt 装饰：`<cwd> # `。
 fn root_prompt(cwd: &str) -> String {
     format!("{cwd} # ")
+}
+
+/// fish 真实流命令块：`A <prompt> <cmd>\r\n B <output> D;<rc>`——**无 C**。
+///
+/// fish 集成脚本有意不发 C（fish ≥ 4 原生 `133;D;<code>` 与脚本 D 同处输出
+/// 末位、解析等价；C 对真实流提取非必要——B..D = 输出）。fish 4.x 原生
+/// 参数化标记（`133;A;click_events=1` / `133;C;cmdline_url=...`）被解析器
+/// 忽略，共存解析由接口测试 `fish4_native_osc133_coexists_with_tessera_markers`
+/// 钉死；本语料采用解析等价的规范形态。
+fn fish_block(prompt: &str, cmd: &str, output: &str, rc: i32) -> Vec<u8> {
+    let mut v = mark(b'A');
+    v.extend(prompt.as_bytes());
+    v.extend_from_slice(format!("{cmd}\r\n").as_bytes());
+    v.extend_from_slice(&mark(b'B'));
+    v.extend_from_slice(output.as_bytes());
+    v.extend_from_slice(&mark_d(rc));
+    v
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +330,91 @@ fn corpus() -> Vec<Case> {
         vec![ok("git commit -m msg", "~/repo", 0)],
     );
 
+    // -- fish（T6；块形态无 C，见 fish_block 文档）------------------------
+    add(
+        "fish-simple-ls",
+        "fish ls in a project dir",
+        fish_block(&user_prompt("/home/dev/proj"), "ls", "f1\nf2\n", 0),
+        vec![ok("ls", "/home/dev/proj", 0)],
+    );
+    add(
+        "fish-cd-then-ls",
+        "fish cd proj then ls: two blocks, cwd updates",
+        [
+            fish_block(&user_prompt("/home/dev"), "cd proj", "", 0),
+            fish_block(&user_prompt("/home/dev/proj"), "ls", "a\nb\n", 0),
+        ]
+        .concat(),
+        vec![ok("cd proj", "/home/dev", 0), ok("ls", "/home/dev/proj", 0)],
+    );
+    add(
+        "fish-false-rc1",
+        "fish false exits 1 (native D;code == script D, parse-equivalent)",
+        fish_block(&user_prompt("/tmp"), "false", "", 1),
+        vec![ok("false", "/tmp", 1)],
+    );
+    add(
+        "fish-multiline-for",
+        "fish multi-line for loop is one block, command keeps newlines",
+        fish_block(
+            &user_prompt("/home/dev"),
+            "for i in 1 2\n    echo $i\nend",
+            "1\n2\n",
+            0,
+        ),
+        vec![ok("for i in 1 2\n    echo $i\nend", "/home/dev", 0)],
+    );
+    add(
+        "fish-tilde-ls",
+        "fish prompt_pwd home-abbreviated ~ cwd",
+        fish_block(&user_prompt("~/proj"), "ls", "src\nCargo.toml\n", 0),
+        vec![ok("ls", "~/proj", 0)],
+    );
+
+    // -- PowerShell（T6；prompt 装饰同为 `<cwd> $ `，块形态含 C）----------
+    // 注：PSReadLine 多行续行提示（`>> `）重绘属 PTY 渲染细节、不在语料
+    // 模型内（与既有 bash 多行条目的理想化口径一致）；识别四字段照常验证。
+    add(
+        "ps-simple-ls",
+        "PowerShell ls in a project dir (Windows cwd)",
+        block(&user_prompt(r"C:\Users\dev\proj"), "ls", "f1\nf2\n", 0),
+        vec![ok("ls", r"C:\Users\dev\proj", 0)],
+    );
+    add(
+        "ps-cd-then-ls",
+        "PowerShell Set-Location then ls: two blocks, cwd updates",
+        [
+            block(&user_prompt(r"C:\Users\dev"), "Set-Location proj", "", 0),
+            block(&user_prompt(r"C:\Users\dev\proj"), "ls", "a\nb\n", 0),
+        ]
+        .concat(),
+        vec![
+            ok("Set-Location proj", r"C:\Users\dev", 0),
+            ok("ls", r"C:\Users\dev\proj", 0),
+        ],
+    );
+    add(
+        "ps-cmd-exit-rc1",
+        "PowerShell native command exit code via $LASTEXITCODE (D;1)",
+        block(&user_prompt(r"C:\Users\dev"), "cmd /c exit 1", "", 1),
+        vec![ok("cmd /c exit 1", r"C:\Users\dev", 1)],
+    );
+    add(
+        "ps-multiline-foreach",
+        "PowerShell multi-line foreach is one block, command keeps newlines",
+        block(
+            &user_prompt(r"C:\Users\dev"),
+            "foreach ($i in 1,2) {\n    Write-Output $i\n}",
+            "1\n2\n",
+            0,
+        ),
+        vec![ok(
+            "foreach ($i in 1,2) {\n    Write-Output $i\n}",
+            r"C:\Users\dev",
+            0,
+        )],
+    );
+
     // -- root prompt (#) ----------------------------------------------------
     add(
         "root-apt",
@@ -350,7 +457,35 @@ fn block_matches(b: &context::CommandBlock, e: &Expected) -> bool {
         && b.structured == e.structured
 }
 
-/// 对全语料跑解析 + 组装，计算真实识别准确率并断言 ≥ 90%。
+/// 语料条目的 shell 族（per-shell 分解口径，T6）：按 id 前缀判别——
+/// `fish-*` → fish；`ps-*` → PowerShell；`zsh-*` → zsh；`tui-*` → 全屏 TUI
+/// 退化；其余 → bash（既有 Phase 0 条目无前缀，默认 bash）。
+fn shell_of(id: &str) -> &'static str {
+    if id.starts_with("fish-") {
+        "fish"
+    } else if id.starts_with("ps-") {
+        "powershell"
+    } else if id.starts_with("zsh-") {
+        "zsh"
+    } else if id.starts_with("tui-") {
+        "tui-degraded"
+    } else {
+        "bash"
+    }
+}
+
+/// per-shell 识别统计（条目维度）。
+#[derive(Debug, Default)]
+struct ShellStats {
+    entries: usize,
+    correct: usize,
+    expected_blocks: usize,
+    correct_blocks: usize,
+}
+
+/// 对全语料跑解析 + 组装，计算真实识别准确率并断言 ≥ 95%（T6 退出标准，
+/// §8:327 口径含 fish；Phase 0 基线 90% 已被本阈值覆盖）。输出 per-shell
+/// 分解（条目/块两维度）。
 #[test]
 fn corpus_identification_accuracy() {
     let cases = corpus();
@@ -364,6 +499,14 @@ fn corpus_identification_accuracy() {
     let mut total_expected_blocks = 0usize;
     let mut correct_blocks = 0usize;
     let mut mismatches = Vec::new();
+    // per-shell 分解（T6）：固定族序保证输出确定性。
+    let mut per_shell: Vec<(&'static str, ShellStats)> = vec![
+        ("bash", ShellStats::default()),
+        ("zsh", ShellStats::default()),
+        ("fish", ShellStats::default()),
+        ("powershell", ShellStats::default()),
+        ("tui-degraded", ShellStats::default()),
+    ];
 
     for case in &cases {
         let mut parser = Osc133Parser::new();
@@ -373,9 +516,11 @@ fn corpus_identification_accuracy() {
         total_expected_blocks += case.expected.len();
         let count_ok = actual.len() == case.expected.len();
         let mut entry_ok = count_ok;
+        let mut case_correct_blocks = 0usize;
         for (a, e) in actual.iter().zip(&case.expected) {
             if block_matches(a, e) {
                 correct_blocks += 1;
+                case_correct_blocks += 1;
             } else {
                 entry_ok = false;
             }
@@ -392,6 +537,17 @@ fn corpus_identification_accuracy() {
                     .collect::<Vec<_>>(),
             ));
         }
+
+        // per-shell 累计。
+        let shell = shell_of(case.id);
+        if let Some((_, stats)) = per_shell.iter_mut().find(|(name, _)| *name == shell) {
+            stats.entries += 1;
+            stats.expected_blocks += case.expected.len();
+            if count_ok && entry_ok {
+                stats.correct += 1;
+            }
+            stats.correct_blocks += case_correct_blocks;
+        }
     }
 
     let entry_accuracy = correct_entries as f64 / cases.len() as f64;
@@ -403,16 +559,80 @@ fn corpus_identification_accuracy() {
         entry_accuracy * 100.0,
         block_accuracy * 100.0
     );
+    eprintln!("per-shell breakdown (entries | correct | blocks | correct_blocks):");
+    for (name, stats) in &per_shell {
+        if stats.entries > 0 {
+            eprintln!(
+                "  {name:<14} {} | {} | {} | {}",
+                stats.entries, stats.correct, stats.expected_blocks, stats.correct_blocks
+            );
+        }
+    }
     for (id, exp, got) in &mismatches {
         eprintln!("  MISMATCH [{id}]\n    expected: {exp:?}\n    got:      {got:?}");
     }
 
+    // T6 退出标准：≥ 95% 含 fish（§8:327 口径）。fish/PS 条目在语料内即
+    // 计入本数字；per-shell 分解如实输出（分解不单独门禁——口径为总体）。
     assert!(
-        entry_accuracy >= 0.90,
-        "entry identification accuracy {:.1}% < 90% ({} mismatches)",
+        entry_accuracy >= 0.95,
+        "entry identification accuracy {:.1}% < 95% ({} mismatches)",
         entry_accuracy * 100.0,
         mismatches.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// T6 接口测试：fish 4.x 原生 OSC 133 与集成脚本标记共存解析（controller
+// 裁决 #1 的接口层端到端验证——fish 块 → 结构化块 → 收集器）
+// ---------------------------------------------------------------------------
+
+/// fish ≥ 4 原生发出参数化 OSC 133 标记（`133;A;click_events=1` /
+/// `133;C;cmdline_url=...` / `133;D;<code>`；WSL fish 4.2.1 实证字节形态）。
+/// 解析器（`context::osc133`）对标记体严格匹配 → 参数化标记被忽略；集成
+/// 脚本（`session::integration::fish_script`）发无参数 A/B/D。
+///
+/// 本测试按真实顺序喂入共存流（原生 A → 脚本 A → prompt+echo → 脚本 B →
+/// 原生 C → 输出 → 原生 D → 脚本 D），断言：恰产出 1 个结构化块、四字段
+/// 全对——原生 D 先闭合块、脚本冗余 D 因无开放块被忽略（组装器语义），
+/// 不产生重复块/退化块污染。
+#[test]
+fn fish4_native_osc133_coexists_with_tessera_markers() {
+    let mut stream = Vec::new();
+    // 原生 A（click_events 参数）——解析器忽略（标记体非严格 `133;A`）。
+    stream.extend_from_slice(b"\x1b]133;A;click_events=1\x07");
+    // 集成脚本 A（PromptStart）。
+    stream.extend_from_slice(&mark(b'A'));
+    // prompt 装饰 + 多行命令 echo（A→B 段）。
+    stream.extend_from_slice(b"/home/dev/proj $ for i in 1 2\r\n    echo $i\r\nend\r\n");
+    // 集成脚本 B（CommandStart）。
+    stream.extend_from_slice(&mark(b'B'));
+    // 原生 C（cmdline_url 参数，URL 编码命令行）——解析器忽略。
+    stream.extend_from_slice(b"\x1b]133;C;cmdline_url=for%20i%20in%201%202\x07");
+    // 命令输出（B→D 段）。
+    stream.extend_from_slice(b"1\n2\n");
+    // 原生 D;0——首个 ExitCode，闭合块。
+    stream.extend_from_slice(&mark_d(0));
+    // 集成脚本 D;0——无开放块 → 忽略（fish 4.x no-op 语义）。
+    stream.extend_from_slice(&mark_d(0));
+
+    let mut parser = Osc133Parser::new();
+    let mut asm = BlockAssembler::new();
+    let actual = asm.feed_all(&mut parser, &stream);
+
+    assert_eq!(
+        actual.len(),
+        1,
+        "exactly one block; native+script D must not duplicate or pollute: {actual:?}"
+    );
+    let b = &actual[0];
+    assert!(
+        b.structured,
+        "fish 4.x coexistence must yield a structured block"
+    );
+    assert_eq!(b.command, "for i in 1 2\n    echo $i\nend");
+    assert_eq!(b.cwd.as_deref(), Some("/home/dev/proj"));
+    assert_eq!(b.exit_code, Some(0));
 }
 
 // ---------------------------------------------------------------------------

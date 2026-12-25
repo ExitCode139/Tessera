@@ -1,18 +1,21 @@
-//! 指标 1：命令块识别准确率（设计文档 §8：plan/T5 基线 ≥90%，愿景 ≥95%）。
+//! 指标 1：命令块识别准确率（设计文档 §8：Phase 0 基线 ≥90%；T6 退出标准
+//! = ≥95% 含 fish，§8:327——门禁阈值随之提至 95%，见 `main.rs`）。
 //!
 //! 消费 `tests/eval/command_sequences/*.json`（Task 5 Rust 语料的 JSON 派生，
-//! source of truth = `crates/context/tests/corpus.rs`），对每条流跑
-//! `Osc133Parser` + `BlockAssembler::feed_all`（与既有
+//! source of truth = `crates/context/tests/corpus.rs`；T6 增 fish/PowerShell
+//! 条目），对每条流跑 `Osc133Parser` + `BlockAssembler::feed_all`（与既有
 //! `corpus_identification_accuracy` 测试同一解析路径），计算：
 //!
 //! - **ENTRY accuracy**：块数一致且全字段匹配的条目 / 总条目（既有测试口径）；
 //! - **BLOCK accuracy**：匹配块 / 期望块总数（既有测试口径）；
 //! - **块数命中率**：实际块数 == 期望块数的条目 / 总条目；
 //! - **字段命中率**：command/cwd/exit_code/structured 分列（匹配块字段 /
-//!   期望块总数；zip 对齐后缺失的实际块 = 该块全字段 miss）。
+//!   期望块总数；zip 对齐后缺失的实际块 = 该块全字段 miss）；
+//! - **per-shell 分解**（T6）：按条目 id 前缀族聚合（与 corpus.rs `shell_of`
+//!   同口径）——fish/PowerShell 识别质量单列可见。
 //!
 //! 交叉验证：同源语料 → 数字须与 `corpus_identification_accuracy` 一致
-//! （100% / 100% @ 24 条目 / 28 块，2026-12-24）；不一致 = 发现，报告之。
+//! （100% / 100% @ 33 条目 / 39 块，2026-12-25 T6）；不一致 = 发现，报告之。
 
 use std::path::Path;
 
@@ -58,6 +61,30 @@ pub struct FieldHits {
     pub structured: usize,
 }
 
+/// per-shell 识别统计（条目维度；T6 分解，与 corpus.rs `ShellStats` 同口径）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShellStats {
+    pub entries: usize,
+    pub correct: usize,
+}
+
+/// 语料条目的 shell 族（与 corpus.rs `shell_of` 同口径）：
+/// `fish-*` → fish；`ps-*` → powershell；`zsh-*` → zsh；`tui-*` → tui-degraded；
+/// 其余 → bash（既有 Phase 0 条目无前缀，默认 bash）。
+pub fn shell_of(id: &str) -> &'static str {
+    if id.starts_with("fish-") {
+        "fish"
+    } else if id.starts_with("ps-") {
+        "powershell"
+    } else if id.starts_with("zsh-") {
+        "zsh"
+    } else if id.starts_with("tui-") {
+        "tui-degraded"
+    } else {
+        "bash"
+    }
+}
+
 /// 准确率报告。
 #[derive(Debug, Clone)]
 pub struct AccuracyReport {
@@ -71,6 +98,8 @@ pub struct AccuracyReport {
     pub field_hits: FieldHits,
     /// 不一致条目明细（id + 期望/实际摘要）。
     pub mismatches: Vec<String>,
+    /// per-shell 分解（固定族序，仅保留有条目的族；T6）。
+    pub per_shell: Vec<(&'static str, ShellStats)>,
 }
 
 impl AccuracyReport {
@@ -159,6 +188,14 @@ pub fn evaluate(entries: &[CorpusEntry]) -> AccuracyReport {
     let mut actual_blocks = 0usize;
     let mut field_hits = FieldHits::default();
     let mut mismatches = Vec::new();
+    // per-shell 分解（T6）：固定族序保证输出确定性。
+    let mut per_shell: Vec<(&'static str, ShellStats)> = vec![
+        ("bash", ShellStats::default()),
+        ("zsh", ShellStats::default()),
+        ("fish", ShellStats::default()),
+        ("powershell", ShellStats::default()),
+        ("tui-degraded", ShellStats::default()),
+    ];
 
     for entry in entries {
         // 与 corpus.rs 同一解析路径：Osc133Parser + BlockAssembler::feed_all。
@@ -218,7 +255,20 @@ pub fn evaluate(entries: &[CorpusEntry]) -> AccuracyReport {
                     .collect::<Vec<_>>()
             ));
         }
+
+        // per-shell 累计（T6，条目维度）。
+        if let Some((_, stats)) = per_shell
+            .iter_mut()
+            .find(|(name, _)| *name == shell_of(&entry.id))
+        {
+            stats.entries += 1;
+            if entry_ok {
+                stats.correct += 1;
+            }
+        }
     }
+
+    per_shell.retain(|(_, stats)| stats.entries > 0);
 
     AccuracyReport {
         entries: entries.len(),
@@ -229,6 +279,7 @@ pub fn evaluate(entries: &[CorpusEntry]) -> AccuracyReport {
         count_hit_entries,
         field_hits,
         mismatches,
+        per_shell,
     }
 }
 
