@@ -141,6 +141,11 @@ pub struct AuditRecordV2 {
 
 /// canonical JSON（compact，字段序 = [`AuditRecordV2`] 声明序，不含 `hash`
 /// 字段）+ sha256 → 小写 hex。公开供测试钉扎已知向量（brief Step 1）。
+///
+/// 8 参数 = brief 哈希口径钉扎的 canonical 字段集（seq/ts/agent_id/
+/// session_id/pane_id/kind/payload/prev_hash）——打包参数 struct 只会
+/// 在全部调用点增加噪音，故 allow。
+#[allow(clippy::too_many_arguments)]
 pub fn record_hash(
     seq: u64,
     ts: &str,
@@ -160,6 +165,8 @@ pub fn record_hash(
 
 /// canonical JSON 对象（完整 `{...}`，字段序 = 声明序）。serde_json 转义
 /// 确定性：同一输入字符串 → 同一字节序列（写入/验证两侧一致的前提）。
+/// 参数集 = [`record_hash`] 同一钉扎（allow 理由同彼）。
+#[allow(clippy::too_many_arguments)]
 fn canonical_record_json(
     seq: u64,
     ts: &str,
@@ -376,7 +383,7 @@ impl AuditChainLog {
         };
         if path.exists() {
             let text = std::fs::read_to_string(&path)?;
-            if let Some(last) = text.lines().filter(|l| !l.trim().is_empty()).last() {
+            if let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) {
                 let record = parse_v2_line(last).ok_or_else(|| corrupt_tail_error(&path))?;
                 log.seq = record.seq;
                 log.head_hash = record.hash;
@@ -434,7 +441,7 @@ impl AuditChainLog {
         let mut segments = audit_segment_paths(&dir)?;
         while let Some(path) = segments.pop() {
             let text = std::fs::read_to_string(&path)?;
-            let Some(last) = text.lines().filter(|l| !l.trim().is_empty()).last() else {
+            let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) else {
                 continue; // 空段 → 回退更小的段。
             };
             let record = parse_v2_line(last).ok_or_else(|| corrupt_tail_error(&path))?;
@@ -490,12 +497,14 @@ impl AuditChainLog {
             let name = entry?.file_name().into_string().map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "非 utf8 审计段文件名")
             })?;
-            if let Some(rest) = name.strip_prefix(&prefix) {
-                if let Some(num) = rest.strip_suffix(".jsonl") {
-                    if let Ok(n) = num.parse::<u32>() {
-                        max_index = max_index.max(n);
-                    }
-                }
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(num) = rest.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if let Ok(n) = num.parse::<u32>() {
+                max_index = max_index.max(n);
             }
         }
         Ok(max_index + 1)
@@ -571,9 +580,7 @@ fn today_date() -> String {
 /// （调用方 fail-closed 或跳过）。
 fn parse_v2_line(line: &str) -> Option<AuditRecordV2> {
     let value: Value = serde_json::from_str(line).ok()?;
-    if value.get("seq").is_none() {
-        return None;
-    }
+    value.get("seq")?;
     serde_json::from_value(value).ok()
 }
 

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
+use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
     IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ServeOptions,
 };
@@ -104,7 +105,7 @@ async fn setup(allow_injection: bool) -> Harness {
     let server_handle = server
         .serve(
             Box::new(backend),
-            &audit_path,
+            AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
                 allow_injection,
                 agent: TEST_AGENT.to_owned(),
@@ -210,7 +211,7 @@ async fn read_scrollback_reports_phase0_boundary_error_with_real_backend() {
     let lines = audit_lines(&h.audit_path);
     let entries: Vec<&serde_json::Value> = lines
         .iter()
-        .filter(|v| v.get("record").and_then(serde_json::Value::as_str) == Some("tool_call"))
+        .filter(|v| v.get("kind").and_then(serde_json::Value::as_str) == Some("tool_call"))
         .collect();
     assert_eq!(
         entries.len(),
@@ -218,7 +219,7 @@ async fn read_scrollback_reports_phase0_boundary_error_with_real_backend() {
         "read_scrollback 调用应恰写一条 tool_call 审计"
     );
     assert_eq!(
-        entries[0]["tool"],
+        entries[0]["payload"]["tool_call"]["tool"],
         serde_json::json!("terminal.read_scrollback")
     );
 }

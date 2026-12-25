@@ -5,8 +5,9 @@
 //! ```text
 //! tessd daemon
 //!   → 构建后端（Phase 0 Windows 先行：PtyBackend headless 会话）
+//!   → 打开审计链（config.audit sink：Dir = 轮转 / File = hermetic 单文件）
 //!   → IpcServer::bind(config.socket_path)     // unix 0600 / Windows 命名管道
-//!   → serve(backend, config.audit_log_path,
+//!   → serve(backend, audit_chain_log,
 //!           ServeOptions { allow_injection, agent: DAEMON_AGENT_LABEL })
 //!   → 持有 JoinHandle；运行至进程终止（ctrl-c / SIGTERM）→ abort → 优雅退出
 //! ```
@@ -43,12 +44,13 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{IpcServer, ServeOptions};
 use session::SessionBackend;
 use session::bus::EventBus;
 use session::pty::PtyBackend;
 
-use crate::config::Config;
+use crate::config::{AuditSink, Config};
 use crate::host::DEFAULT_CHANNEL_CAPACITY;
 
 /// 守护进程实例级审计标签（[`ServeOptions::agent`]）。
@@ -71,7 +73,7 @@ pub enum DaemonError {
         /// 底层 IO 错误（Windows 经 [`classify_bind_failure`] 映射）。
         source: std::io::Error,
     },
-    /// serve 失败（审计日志打开失败等）。
+    /// 审计链打开 / serve 失败（目录不可写、尾行损坏 fail-closed 等）。
     Serve(std::io::Error),
 }
 
@@ -144,22 +146,32 @@ pub struct RunningDaemon {
     pub handle: tokio::task::JoinHandle<()>,
 }
 
-/// 接线序列（逻辑层可测入口）：构建后端 → bind → serve。
+/// 接线序列（逻辑层可测入口）：构建后端 → 打开审计链 → bind → serve。
 ///
-/// 次序按 brief 伪代码（行 46-53）：后端构建失败先报（不占端点）；bind
-/// 失败（already running 等）→ [`DaemonError::Bind`]（Windows 经
-/// [`classify_bind_failure`] 映射清晰消息）；serve 失败（审计打开等）→
-/// [`DaemonError::Serve`]。
+/// 次序按 brief 伪代码：后端构建失败先报（不占端点）；审计链打开失败
+/// （目录不可写 / 尾行损坏 fail-closed 等）→ [`DaemonError::Serve`]（不占
+/// 端点）；bind 失败（already running 等）→ [`DaemonError::Bind`]（Windows
+/// 经 [`classify_bind_failure`] 映射清晰消息）。
 pub fn spawn_hosting(config: &Config) -> Result<RunningDaemon, DaemonError> {
     let backend = spawn_backend()?;
+    let audit = open_audit_sink(&config.audit)?;
     let server = IpcServer::bind(&config.socket_path).map_err(|source| DaemonError::Bind {
         path: config.socket_path.clone(),
         source: classify_bind_failure(&config.socket_path, source),
     })?;
     let handle = server
-        .serve(backend, &config.audit_log_path, serve_options(config))
+        .serve(backend, audit, serve_options(config))
         .map_err(DaemonError::Serve)?;
     Ok(RunningDaemon { handle })
+}
+
+/// 按 config sink 打开审计链（Task 1 v2）：Dir = 生产轮转模式；File =
+/// hermetic 单文件。失败 → [`DaemonError::Serve`]（调用方映射；不占端点）。
+fn open_audit_sink(sink: &AuditSink) -> Result<AuditChainLog, DaemonError> {
+    match sink {
+        AuditSink::Dir(dir) => AuditChainLog::open(dir).map_err(DaemonError::Serve),
+        AuditSink::File(path) => AuditChainLog::open_file(path).map_err(DaemonError::Serve),
+    }
 }
 
 /// Windows bind 失败分类（§8.1 item 4）：`first_pipe_instance(true)` 冲突的
@@ -192,9 +204,13 @@ fn classify_bind_failure(path: &Path, source: std::io::Error) -> std::io::Error 
 /// 后端 drop → PTY master 句柄关闭 → shell 退出（优雅拆除）→ 进程退出。
 pub async fn run(config: &Config) -> Result<(), DaemonError> {
     let daemon = spawn_hosting(config)?;
+    let audit_desc = match &config.audit {
+        AuditSink::Dir(dir) => format!("dir:{}", dir.display()),
+        AuditSink::File(path) => format!("file:{}", path.display()),
+    };
     tracing::info!(
         socket_path = %config.socket_path.display(),
-        audit_log_path = %config.audit_log_path.display(),
+        audit_sink = %audit_desc,
         allow_injection = config.allow_injection,
         agent = DAEMON_AGENT_LABEL,
         "tessd daemon started (IPC listener up)"

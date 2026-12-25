@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use tessd::config::{Cli, Command, Config};
+use tessd::config::{AuditSink, Cli, Command, Config};
 
 #[test]
 #[cfg(unix)]
@@ -24,15 +24,16 @@ fn default_paths_unix_respects_xdg_dirs() {
     };
     assert_eq!(config.socket_path, expected_socket);
 
-    // audit：$XDG_DATA_HOME/tessera/audit.jsonl，缺失时回退 ~/.tessera/。
-    let expected_audit = match std::env::var_os("XDG_DATA_HOME") {
-        Some(dir) => PathBuf::from(dir).join("tessera").join("audit.jsonl"),
+    // audit（Task 1 v2）：$XDG_STATE_HOME/tessera/audit/，缺失时回退
+    // ~/.tessera/audit/（状态目录语义——轮转链段落在用户私有目录）。
+    let expected_audit = match std::env::var_os("XDG_STATE_HOME") {
+        Some(dir) => PathBuf::from(dir).join("tessera").join("audit"),
         None => {
             let home = std::env::var_os("HOME").expect("HOME is set on Unix");
-            PathBuf::from(home).join(".tessera").join("audit.jsonl")
+            PathBuf::from(home).join(".tessera").join("audit")
         }
     };
-    assert_eq!(config.audit_log_path, expected_audit);
+    assert_eq!(config.audit, AuditSink::Dir(expected_audit));
 }
 
 #[test]
@@ -43,11 +44,11 @@ fn default_paths_windows_uses_named_pipe_and_localappdata() {
     // Windows IPC 端点为命名管道路径。
     assert_eq!(config.socket_path, PathBuf::from(r"\\.\pipe\tessera-tessd"));
 
-    // audit：%LOCALAPPDATA%\tessera\audit.jsonl。
+    // audit：%LOCALAPPDATA%\tessera\audit\（目录模式，Task 1 v2）。
     let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set on Windows");
     assert_eq!(
-        config.audit_log_path,
-        PathBuf::from(local).join("tessera").join("audit.jsonl")
+        config.audit,
+        AuditSink::Dir(PathBuf::from(local).join("tessera").join("audit"))
     );
 }
 
@@ -96,21 +97,51 @@ fn socket_override_applies_to_config() {
     let cli = Cli::try_parse_from(["tessd", "--socket", "/tmp/t9-custom.sock", "daemon"]).unwrap();
     let config = Config::from_cli(&cli);
     assert_eq!(config.socket_path, PathBuf::from("/tmp/t9-custom.sock"));
-    // 审计路径不受影响（默认）。
-    assert_eq!(
-        config.audit_log_path,
-        Config::default_paths().audit_log_path
-    );
+    // 审计 sink 不受影响（默认）。
+    assert_eq!(config.audit, Config::default_paths().audit);
 }
 
 #[test]
 fn audit_log_override_applies_to_config() {
+    // hermetic 单文件模式（Task 1 v2 文件 sink）。
     let cli =
         Cli::try_parse_from(["tessd", "--audit-log", "/tmp/t9-audit.jsonl", "daemon"]).unwrap();
     let config = Config::from_cli(&cli);
-    assert_eq!(config.audit_log_path, PathBuf::from("/tmp/t9-audit.jsonl"));
+    assert_eq!(
+        config.audit,
+        AuditSink::File(PathBuf::from("/tmp/t9-audit.jsonl"))
+    );
     // socket 路径不受影响（默认）。
     assert_eq!(config.socket_path, Config::default_paths().socket_path);
+}
+
+#[test]
+fn audit_dir_override_applies_to_config() {
+    // 生产轮转模式（Task 1 v2 目录 sink）。
+    let cli = Cli::try_parse_from(["tessd", "--audit-dir", "/tmp/t9-audit-dir", "daemon"]).unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(
+        config.audit,
+        AuditSink::Dir(PathBuf::from("/tmp/t9-audit-dir"))
+    );
+}
+
+#[test]
+fn audit_dir_and_audit_log_conflict_is_usage_error() {
+    // controller 裁决 R23：双 flag 同时给出 = usage 错误（无静默优先级）。
+    let err = Cli::try_parse_from([
+        "tessd",
+        "--audit-dir",
+        "/tmp/t9-audit-dir",
+        "--audit-log",
+        "/tmp/t9-audit.jsonl",
+        "daemon",
+    ])
+    .expect_err("conflicts_with 必须拒绝双 flag");
+    assert!(
+        err.to_string().contains("cannot be used with"),
+        "clap 冲突错误消息：{err}"
+    );
 }
 
 #[test]
@@ -127,9 +158,6 @@ fn defaults_unchanged_without_overrides() {
     let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
     let config = Config::from_cli(&cli);
     assert_eq!(config.socket_path, Config::default_paths().socket_path);
-    assert_eq!(
-        config.audit_log_path,
-        Config::default_paths().audit_log_path
-    );
+    assert_eq!(config.audit, Config::default_paths().audit);
     assert!(!config.allow_injection);
 }

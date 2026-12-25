@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use session::{PaneId, SessionBackend};
 
 use crate::ApprovalDecision;
-use crate::audit::{self, AuditEntry, AuditLog};
+use crate::audit::truncate_args_summary;
+use crate::audit_v2::{AuditChainLog, AuditKind, AuditPayload};
 
 /// 单次审批请求的唯一标识：单个 [`ApprovalBridge`] 实例内单调递增（从 1 起）。
 /// 内值私有——防止伪造越界 id。
@@ -101,10 +102,10 @@ pub struct PendingApprovalSummary {
     pub command: String,
 }
 
-/// 审批 bridge：pending 队列 + 审计日志 + 后端注入执行者。
+/// 审批 bridge：pending 队列 + 审计链日志（v2）+ 后端注入执行者。
 pub struct ApprovalBridge {
     backend: Box<dyn SessionBackend>,
-    audit: AuditLog,
+    audit: AuditChainLog,
     /// 单调递增 id 计数器（controller note 5：每实例从 1 起）。
     next_id: u64,
     /// approval id → pending 记录。
@@ -115,8 +116,9 @@ pub struct ApprovalBridge {
 
 impl ApprovalBridge {
     /// 构造 bridge。`backend` 为注入执行者（R9 消费模式，同 tessd::host），
-    /// `audit` 为已打开的 append-only 审计日志。
-    pub fn new(backend: Box<dyn SessionBackend>, audit: AuditLog) -> Self {
+    /// `audit` 为已打开的审计链日志（v2：哈希链 + 脱敏；单写者所有权——
+    /// bridge 独占，工具调用记录经 [`Self::log_tool_call`] 同一日志串行写入）。
+    pub fn new(backend: Box<dyn SessionBackend>, audit: AuditChainLog) -> Self {
         Self {
             backend,
             audit,
@@ -144,8 +146,9 @@ impl ApprovalBridge {
     /// 按 id 升序（= 请求顺序——确定性表格，`tess approve list` 消费）。
     ///
     /// 只读、无审计（与 [`Self::list_panes`] 同一约定：审计由 IPC 层只读臂
-    /// 写 [`crate::audit::ToolCallEntry`]）。已决策但未执行的审批（非队首
-    /// 等待级联）**仍在列表中**——用户已决策但注入未发生，列表如实反映。
+    /// 经 [`Self::log_tool_call`] 写 v2 ToolCall 记录）。已决策但未执行的
+    /// 审批（非队首等待级联）**仍在列表中**——用户已决策但注入未发生，
+    /// 列表如实反映。
     ///
     /// **同步 `&self`**（而非 [`Self::list_panes`] 的 `&mut self` + async）：
     /// 纯内存读（HashMap 投影 + 排序），无 future——`list_panes` 的 `&mut`
@@ -166,14 +169,44 @@ impl ApprovalBridge {
         summaries
     }
 
+    /// 工具调用审计直通（P4 / §9.1：全部工具调用——含只读——均审计）。
+    ///
+    /// **单写者链**：IPC server 的全部工具调用记录经本方法写入 bridge 独占
+    /// 的同一 [`AuditChainLog`]（owning task 内串行——无第二句柄、seq/哈希
+    /// 不分叉）。args 摘要在此截断至 200 字符（[`truncate_args_summary`]，
+    /// 边界维持）；**绝不携带输出内容**（§9.2 内容边界）。
+    ///
+    /// fail-closed 语义由调用方（IPC 层）决定：写入失败 → 拒绝调用。
+    pub fn log_tool_call(
+        &mut self,
+        agent: &str,
+        tool: &str,
+        args_summary: &str,
+        pane: Option<&str>,
+    ) -> std::io::Result<()> {
+        self.audit.log(
+            AuditKind::ToolCall,
+            agent,
+            // Phase 0 MCP 流无会话上下文（与 v1 ToolCallEntry.session = None
+            // 同一约定；逐调用身份属 Phase 1）。
+            None,
+            pane,
+            AuditPayload::ToolCall {
+                tool: tool.to_owned(),
+                args: truncate_args_summary(args_summary),
+            },
+        )
+    }
+
     /// agent 请求向 `pane` 注入 `text`。**不注入**（安全不变量 §3.3）：
-    /// 创建 pending 审批、写入 pending 审计记录（decision = null）、返回
-    /// 审批 id。
+    /// 创建 pending 审批、写入 pending 审计记录（`Injection` 载荷，
+    /// decision = null）、返回审批 id。
     ///
     /// **fail-closed（R15）**：pending 审计记录是不变量的一部分——审计写入
     /// 失败时返回 `Err`，**不插入 pending、绝不注入**：宁可拒绝请求也不让
     /// 未审计的审批存在。审计先于插入：失败路径不残留任何状态（id 计数器
-    /// 也不消耗，无序号空洞）。
+    /// 也不消耗，无序号空洞；v2 链的 seq/head_hash 同样只在 flush 成功后
+    /// 推进——见 [`AuditChainLog::log`]）。
     ///
     /// 错误类型选 [`std::io::Error`] 而非 String（与 `resolve` 的 String 不
     /// 对称，是有意为之）：本方法唯一失败源是审计 IO，io::Error 保留 kind /
@@ -192,16 +225,22 @@ impl ApprovalBridge {
             session: source.session,
             decision: None,
         };
-        let entry = AuditEntry {
-            ts: audit::now_rfc3339(),
-            agent: record.agent.clone(),
-            session: record.session.clone(),
-            pane: record.pane.clone(),
-            command: record.text.clone(),
-            decision: None,
-        };
         // fail-closed（§3.3）：审计先于插入，写入失败 → Err，无未审计状态残留。
-        self.audit.log(entry)?;
+        // 脱敏在 AuditChainLog::log 内部执行（写入前；明文 secret 不落盘）。
+        self.audit.log(
+            AuditKind::Injection,
+            &record.agent,
+            record.session.as_deref(),
+            Some(&record.pane),
+            AuditPayload::Injection {
+                command: record.text.clone(),
+                // 前向兼容字段：请求时恒 None（exit_code 回填属 Phase 2+）。
+                exit_code: None,
+                cwd: None,
+                // pending 语义：决策经 PermissionDecision 记录承载。
+                decision: None,
+            },
+        )?;
         self.next_id += 1;
         let id = ApprovalId(self.next_id);
         self.pending.insert(id, record);
@@ -229,6 +268,8 @@ impl ApprovalBridge {
         decision: ApprovalDecision,
     ) -> Result<(), String> {
         // Phase 1：记录决策 + 追加决策审计记录（原子：审计失败则回滚）。
+        // v2：决策记录 = PermissionDecision 载荷（approval_id + decision +
+        // action = 被决策命令文本，脱敏在 AuditChainLog::log 内部执行）。
         let pane = {
             let record = self
                 .pending
@@ -238,15 +279,17 @@ impl ApprovalBridge {
                 return Err(format!("approval already resolved: {id:?}"));
             }
             record.decision = Some(decision.clone());
-            let entry = AuditEntry {
-                ts: audit::now_rfc3339(),
-                agent: record.agent.clone(),
-                session: record.session.clone(),
-                pane: record.pane.clone(),
-                command: record.text.clone(),
-                decision: Some(decision),
-            };
-            match self.audit.log(entry) {
+            match self.audit.log(
+                AuditKind::PermissionDecision,
+                &record.agent,
+                record.session.as_deref(),
+                Some(&record.pane),
+                AuditPayload::PermissionDecision {
+                    approval_id: id.as_u64(),
+                    decision,
+                    action: record.text.clone(),
+                },
+            ) {
                 Ok(()) => record.pane.clone(),
                 Err(e) => {
                     record.decision = None;

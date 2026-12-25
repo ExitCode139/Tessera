@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, ServeOptions};
 use serde_json::Value;
 use session::{PaneId, SessionBackend};
@@ -151,7 +152,7 @@ async fn setup() -> Harness {
     let server_handle = server
         .serve(
             Box::new(backend),
-            &audit_path,
+            AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
                 allow_injection: true,
                 agent: TEST_AGENT.to_owned(),
@@ -243,11 +244,14 @@ async fn approve_yes_resolves_pending_and_injects() {
         &[("pane-1".to_owned(), "ls -la\n".to_owned())][..],
         "approve 后注入应发生且内容原样（经 bridge，绝不直接注入）"
     );
-    // 审计：approve 决策记录。
+    // 审计：approve 决策记录（v2 PermissionDecision 载荷）。
     let lines = audit_lines(&h.audit_path);
     let decided: Vec<&Value> = lines
         .iter()
-        .filter(|v| v.get("record").is_none() && v["decision"] == serde_json::json!("approve"))
+        .filter(|v| {
+            v.get("kind").and_then(Value::as_str) == Some("permission_decision")
+                && v["payload"]["permission_decision"]["decision"] == serde_json::json!("approve")
+        })
         .collect();
     assert_eq!(decided.len(), 1, "应追加一条 approve 决策记录");
 }
@@ -276,7 +280,10 @@ async fn approve_no_resolves_without_injection() {
     let lines = audit_lines(&h.audit_path);
     let rejected = lines
         .iter()
-        .filter(|v| v["decision"] == serde_json::json!("reject"))
+        .filter(|v| {
+            v.get("kind").and_then(Value::as_str) == Some("permission_decision")
+                && v["payload"]["permission_decision"]["decision"] == serde_json::json!("reject")
+        })
         .count();
     assert_eq!(rejected, 1, "应追加一条 reject 决策记录");
 }

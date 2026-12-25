@@ -1,9 +1,15 @@
 //! `tessd` 配置：平台特定默认路径 + CLI flag 覆盖。
 //!
 //! 默认路径均指向用户私有目录：
-//! - Unix：`$XDG_RUNTIME_DIR/tessera/tessd.sock`、`$XDG_DATA_HOME/tessera/audit.jsonl`，
-//!   对应 XDG 变量缺失时回退 `~/.tessera/`；
-//! - Windows：命名管道 `\\.\pipe\tessera-tessd`、`%LOCALAPPDATA%\tessera\audit.jsonl`。
+//! - Unix：`$XDG_RUNTIME_DIR/tessera/tessd.sock`、`$XDG_STATE_HOME/tessera/audit/`
+//!   （XDG 变量缺失时回退 `~/.tessera/`）；
+//! - Windows：命名管道 `\\.\pipe\tessera-tessd`、`%LOCALAPPDATA%\tessera\audit\`。
+//!
+//! 审计 sink（Task 1 v2，controller 裁决 R23 双 flag）：`--audit-dir` =
+//! 生产轮转模式（按日 + 64 MiB 帽，链跨文件）；`--audit-log` = hermetic
+//! 单文件 v2 链（测试/特殊部署）。两者 `conflicts_with`——同时给出 =
+//! usage 错误（无静默优先级）。legacy v1 `audit.jsonl` = 只读历史
+//! （验证器消费，daemon 永不再写）。
 
 use std::path::PathBuf;
 
@@ -19,8 +25,13 @@ pub struct Cli {
     /// 镜像同一约定——T8 §7.1 同步义务）。
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
-    /// 审计日志覆盖（JSONL 路径）。默认 = 平台默认路径。
-    #[arg(long, value_name = "PATH")]
+    /// 审计目录（生产轮转模式：按日 + 64 MiB 帽，链跨文件延续）。
+    /// 与 `--audit-log` 互斥（同时给出 = usage 错误）。
+    #[arg(long, value_name = "PATH", conflicts_with = "audit_log")]
+    pub audit_dir: Option<PathBuf>,
+    /// 审计单文件（hermetic v2 链：无轮转）。测试/特殊部署用；生产默认
+    /// `--audit-dir`。与 `--audit-dir` 互斥。
+    #[arg(long, value_name = "PATH", conflicts_with = "audit_dir")]
     pub audit_log: Option<PathBuf>,
     /// 子命令。
     #[command(subcommand)]
@@ -43,13 +54,23 @@ pub enum Command {
     Mcp,
 }
 
+/// 审计 sink（Task 1 v2）：生产轮转目录 vs hermetic 单文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditSink {
+    /// 生产轮转模式：目录（`audit-<YYYY-MM-DD>-<NNN>.jsonl` 段序列，
+    /// 按日 + 64 MiB 帽轮转，链跨文件延续）。
+    Dir(PathBuf),
+    /// hermetic 单文件 v2 链（无轮转）：测试 / 特殊部署。
+    File(PathBuf),
+}
+
 /// 守护进程运行配置。
 #[derive(Debug)]
 pub struct Config {
     /// IPC 端点：Unix socket 路径或 Windows 命名管道路径。
     pub socket_path: PathBuf,
-    /// 审计日志（JSONL；设计文档 §3.3 工具调用审计、§9.5）。
-    pub audit_log_path: PathBuf,
+    /// 审计 sink（设计文档 §3.3 工具调用审计、§9.5；Task 1 v2 哈希链）。
+    pub audit: AuditSink,
     /// 是否允许输入注入工具。默认 `false`——§9.5 最小权限：注入工具注册
     /// 以此门控（Task 7 消费）。
     pub allow_injection: bool,
@@ -60,7 +81,7 @@ impl Config {
     pub fn default_paths() -> Self {
         Self {
             socket_path: default_socket_path(),
-            audit_log_path: default_audit_log_path(),
+            audit: AuditSink::Dir(default_audit_dir()),
             allow_injection: false,
         }
     }
@@ -72,15 +93,19 @@ impl Config {
 
     /// 从已解析的 CLI 构建配置。可测试入口（见 `tests/config.rs`）。
     ///
-    /// `--socket` / `--audit-log` 覆盖优先于平台默认路径（T9 Step 0：
-    /// hermetic 测试唯一端点/审计文件；镜像 tess `--socket` 约定）。
+    /// `--socket` / `--audit-dir` / `--audit-log` 覆盖优先于平台默认路径
+    /// （T9 Step 0：hermetic 测试唯一端点/审计；镜像 tess `--socket` 约定）。
+    /// `--audit-dir` 与 `--audit-log` 互斥由 clap `conflicts_with` 保证
+    /// （同时给出 = usage 错误，无静默优先级）。
     pub fn from_cli(cli: &Cli) -> Self {
         let mut config = Self::default_paths();
         if let Some(socket) = &cli.socket {
             config.socket_path = socket.clone();
         }
-        if let Some(audit_log) = &cli.audit_log {
-            config.audit_log_path = audit_log.clone();
+        if let Some(dir) = &cli.audit_dir {
+            config.audit = AuditSink::Dir(dir.clone());
+        } else if let Some(file) = &cli.audit_log {
+            config.audit = AuditSink::File(file.clone());
         }
         match &cli.command {
             Command::Daemon { allow_injection } => {
@@ -116,20 +141,23 @@ fn default_socket_path() -> PathBuf {
     PathBuf::from(r"\\.\pipe\tessera-tessd")
 }
 
-/// Unix：`$XDG_DATA_HOME/tessera/audit.jsonl`；`XDG_DATA_HOME` 缺失时
-/// 回退 `~/.tessera/audit.jsonl`。
+/// Unix：`$XDG_STATE_HOME/tessera/audit/`；`XDG_STATE_HOME` 缺失时回退
+/// `~/.tessera/audit/`（Task 1 存储默认；audit 状态非用户数据——XDG_STATE
+/// 语义归属）。**与 `tess::default_audit_dir` 镜像同一约定（改一处必须
+/// 改另一处——socket_path_consistency 测试钉扎）。**
 #[cfg(unix)]
-fn default_audit_log_path() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(|dir| PathBuf::from(dir).join("tessera").join("audit.jsonl"))
-        .unwrap_or_else(|| home_dir().join(".tessera").join("audit.jsonl"))
+fn default_audit_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(|dir| PathBuf::from(dir).join("tessera").join("audit"))
+        .unwrap_or_else(|| home_dir().join(".tessera").join("audit"))
 }
 
-/// Windows：`%LOCALAPPDATA%\tessera\audit.jsonl`；`LOCALAPPDATA` 缺失时
-/// 回退 `~\.tessera\`（仍为用户私有目录）。
+/// Windows：`%LOCALAPPDATA%\tessera\audit\`；`LOCALAPPDATA` 缺失时回退
+/// `~\.tessera\audit\`（仍为用户私有目录）。**与 `tess::default_audit_dir`
+/// 镜像同一约定（改一处必须改另一处）。**
 #[cfg(windows)]
-fn default_audit_log_path() -> PathBuf {
+fn default_audit_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
-        .map(|dir| PathBuf::from(dir).join("tessera").join("audit.jsonl"))
-        .unwrap_or_else(|| home_dir().join(".tessera").join("audit.jsonl"))
+        .map(|dir| PathBuf::from(dir).join("tessera").join("audit"))
+        .unwrap_or_else(|| home_dir().join(".tessera").join("audit"))
 }

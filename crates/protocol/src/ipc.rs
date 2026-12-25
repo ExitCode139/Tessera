@@ -29,10 +29,14 @@
 //! 总线不阻塞（T7 无总线交互）。在途请求的**取消**（断开即跳过未处理
 //! 请求）需要取消信道，属 Phase 1 候选——已记录。
 //!
-//! **审计（P4 / §9.1）**：只读工具调用（`session.list` /
-//! `terminal.read_scrollback` / `approval.list`）由 owning task 写 [`ToolCallEntry`]；
+//! **审计（P4 / §9.1，Task 1 v2）**：只读工具调用（`session.list` /
+//! `terminal.read_scrollback` / `approval.list`）由 owning task 经
+//! [`ApprovalBridge::log_tool_call`] 写 v2 ToolCall 记录（哈希链 + 脱敏）；
 //! `terminal.send_input` 的审计由 bridge 的 pending / 决策记录覆盖
-//! （不重复）。审计写失败 → fail-closed 拒绝调用（与 R15 同一哲学）。
+//! （不重复）。**单写者链**：serve 接收调用方打开的**唯一**
+//! [`AuditChainLog`]（bridge 独占）——审批记录与工具调用记录同一日志串行
+//! 写入，seq / 哈希不分叉。审计写失败 → fail-closed 拒绝调用（与 R15 同一
+//! 哲学）。
 //!
 //! **allow_injection（§9.5）**：[`ServeOptions::allow_injection`] = false
 //! 时 [`IpcRequest::RequestInjection`] 一律拒绝（defense in depth；MCP 侧
@@ -54,7 +58,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::ApprovalDecision;
-use crate::audit::{self, AuditLog, ToolCallEntry, truncate_args_summary};
+use crate::audit_v2::AuditChainLog;
 use crate::bridge::{AgentSource, ApprovalBridge, ApprovalId, PendingApprovalSummary};
 use session::SessionBackend;
 
@@ -95,8 +99,8 @@ pub enum IpcRequest {
     /// 用户对审批作出决策（tess CLI 路径）。
     ResolveApproval { id: u64, decision: ApprovalDecision },
     /// 列出 pending 审批（tess CLI `approve list`，Task 8/R16）。只读；
-    /// 审计约定与其余只读臂一致（owning task 写 [`ToolCallEntry`]，
-    /// fail-closed 次序）。brief 的 `approve list` 需求在 T7 线协议上
+    /// 审计约定与其余只读臂一致（owning task 经 bridge 写 v2 ToolCall
+    /// 记录，fail-closed 次序）。brief 的 `approve list` 需求在 T7 线协议上
     /// 不可实现（无 list-pending 变体 + bridge pending 表私有）——本变体
     /// 为 controller 批准的最小协议扩展。
     ListPendingApprovals,
@@ -120,7 +124,7 @@ pub enum IpcResponse {
     Resolved,
     /// [`IpcRequest::ListPendingApprovals`] 成功：pending 审批摘要
     /// （id 升序）。命令文本进入**响应**是合法的（CLI 需展示用户批准
-    /// 什么）——审计内容边界（§9.2）由只读臂的 [`ToolCallEntry`] 约定
+    /// 什么）——审计内容边界（§9.2）由只读臂的 v2 ToolCall 记录约定
     /// 独立维持（审计记录绝不携带命令文本）。
     PendingApprovals {
         approvals: Vec<PendingApprovalSummary>,
@@ -340,22 +344,22 @@ impl IpcServer {
         bind_platform(path.as_ref())
     }
 
-    /// 拉起 server：单一 owning task（bridge + 审计，串行处理全部请求），
+    /// 拉起 server：单一 owning task（bridge + 审计链，串行处理全部请求），
     /// 外加 accept 循环（每连接一个任务）。返回 owning task 的句柄
     /// （[`JoinHandle`]）——`abort()` 是停止机制；server 本体随进程生命周期。
     ///
-    /// `audit_path` 打开**两个** append 句柄（bridge 审批记录 / 工具调用
-    /// 记录）：写全部发生在 owning task 内（串行），两句柄不并发交错；
-    /// JSONL 行完整性由单行写入 + flush 保证。
+    /// `audit` 为调用方打开的**唯一** [`AuditChainLog`]（Task 1 v2 单写者
+    /// 链）：bridge 独占持有，审批记录（Injection / PermissionDecision）与
+    /// 工具调用记录（ToolCall）经同一日志在 owning task 内串行写入——
+    /// 无第二句柄、seq / 哈希不分叉。打开语义（目录轮转 / hermetic 单文件）
+    /// 由调用方决定（daemon 经 config sink；测试经 `open_file`）。
     pub fn serve(
         self,
         backend: Box<dyn SessionBackend>,
-        audit_path: impl AsRef<Path>,
+        audit: AuditChainLog,
         opts: ServeOptions,
     ) -> io::Result<JoinHandle<()>> {
-        let bridge_audit = AuditLog::open(audit_path.as_ref())?;
-        let tool_audit = AuditLog::open(audit_path.as_ref())?;
-        let bridge = ApprovalBridge::new(backend, bridge_audit);
+        let bridge = ApprovalBridge::new(backend, audit);
         let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
         // keepalive：owning task 持有一个 sender——全部连接断开时 rx 不关闭
         // （server 随进程生命周期存活；停止机制 = JoinHandle::abort）。
@@ -384,9 +388,7 @@ impl IpcServer {
             });
         }
 
-        Ok(tokio::spawn(owning_task(
-            bridge, tool_audit, rx, keepalive, opts,
-        )))
+        Ok(tokio::spawn(owning_task(bridge, rx, keepalive, opts)))
     }
 }
 
@@ -469,28 +471,26 @@ async fn accept_loop(
     }
 }
 
-/// 单一 owning task：串行处理全部 IPC 请求（一个 bridge、一个审计日志、
+/// 单一 owning task：串行处理全部 IPC 请求（一个 bridge、一条审计链、
 /// 决策串行——安全不变量）。
 async fn owning_task(
     mut bridge: ApprovalBridge,
-    mut tool_audit: AuditLog,
     mut req_rx: mpsc::Receiver<IpcMessage>,
     keepalive: mpsc::Sender<IpcMessage>,
     opts: ServeOptions,
 ) {
     let _keepalive = keepalive;
     while let Some((req, tx)) = req_rx.recv().await {
-        let resp = dispatch(&mut bridge, &mut tool_audit, req, &opts).await;
+        let resp = dispatch(&mut bridge, req, &opts).await;
         // 响应发送失败（连接已断开）：请求副作用已应用（pending 审批保留
         // 待决策）——Phase 0 断开语义（模块文档）。
         let _ = tx.send(resp);
     }
 }
 
-/// 请求分发：全部经 bridge / 审计（Mediated Host Bridge，§3.3）。
+/// 请求分发：全部经 bridge / 审计链（Mediated Host Bridge，§3.3）。
 async fn dispatch(
     bridge: &mut ApprovalBridge,
-    tool_audit: &mut AuditLog,
     req: IpcRequest,
     opts: &ServeOptions,
 ) -> IpcResponse {
@@ -501,7 +501,7 @@ async fn dispatch(
         },
         IpcRequest::ListSessions => {
             // P4：只读调用同样审计；fail-closed（审计失败 → 拒绝调用）。
-            if let Err(e) = log_tool_call(tool_audit, opts, "session.list", "", None) {
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "session.list", "", None) {
                 return IpcResponse::Error {
                     message: format!("audit write failed (fail-closed): {e}"),
                 };
@@ -514,9 +514,8 @@ async fn dispatch(
                 "pane={pane} range={}",
                 range.map_or_else(|| "all".to_owned(), |r| r.to_string())
             );
-            if let Err(e) = log_tool_call(
-                tool_audit,
-                opts,
+            if let Err(e) = bridge.log_tool_call(
+                &opts.agent,
                 "terminal.read_scrollback",
                 &summary,
                 Some(&pane),
@@ -540,13 +539,9 @@ async fn dispatch(
                 // 次序：审计写失败 → 以审计错误拒绝）。args 摘要 = pane
                 // （与只读臂一致；注入文本不进摘要通道——内容边界 §9.2）。
                 let summary = format!("pane={pane}");
-                if let Err(e) = log_tool_call(
-                    tool_audit,
-                    opts,
-                    "terminal.send_input",
-                    &summary,
-                    Some(&pane),
-                ) {
+                if let Err(e) =
+                    bridge.log_tool_call(&opts.agent, "terminal.send_input", &summary, Some(&pane))
+                {
                     return IpcResponse::Error {
                         message: format!("audit write failed (fail-closed): {e}"),
                     };
@@ -580,11 +575,11 @@ async fn dispatch(
             }
         }
         IpcRequest::ListPendingApprovals => {
-            // 只读调用约定（Task 8/R16）：先写 ToolCallEntry（tool=
+            // 只读调用约定（Task 8/R16）：先写 v2 ToolCall 记录（tool=
             // `approval.list`），fail-closed 次序与其余只读臂一致（审计写
             // 失败 → 拒绝调用）。args 摘要为空（无参数）；命令文本**不进**
             // 审计（内容边界 §9.2——响应携带合法，审计记录不携带）。
-            if let Err(e) = log_tool_call(tool_audit, opts, "approval.list", "", None) {
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "approval.list", "", None) {
                 return IpcResponse::Error {
                     message: format!("audit write failed (fail-closed): {e}"),
                 };
@@ -594,25 +589,6 @@ async fn dispatch(
             }
         }
     }
-}
-
-/// 写工具调用审计记录（P4）。失败向上传播（调用方 fail-closed）。
-fn log_tool_call(
-    audit: &mut AuditLog,
-    opts: &ServeOptions,
-    tool: &str,
-    args_summary: &str,
-    pane: Option<&str>,
-) -> io::Result<()> {
-    audit.log_tool_call(ToolCallEntry {
-        ts: audit::now_rfc3339(),
-        agent: opts.agent.clone(),
-        session: None,
-        pane: pane.map(str::to_owned),
-        record: "tool_call",
-        tool: tool.to_owned(),
-        args: truncate_args_summary(args_summary),
-    })
 }
 
 /// 连接任务：行协议读写循环。畸形行 → 错误响应并**继续服务**（R7：不

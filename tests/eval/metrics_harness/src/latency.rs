@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 use protocol::ApprovalDecision;
+use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{IpcClient, IpcRequest, IpcServer, ServeOptions};
 use protocol::mcp::run_mcp_server_on;
 use rmcp::ServiceExt;
@@ -164,7 +165,7 @@ async fn setup() -> Result<Harness, String> {
     let server_handle = server
         .serve(
             Box::new(backend),
-            &audit_path,
+            AuditChainLog::open_file(&audit_path).map_err(|e| format!("open audit chain: {e}"))?,
             ServeOptions {
                 allow_injection: true,
                 agent: HARNESS_AGENT.to_owned(),

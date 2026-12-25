@@ -88,6 +88,8 @@ fn tool_call_payload(tool: &str, args: &str) -> AuditPayload {
 }
 
 /// 构造合法 v2 记录（hash 经 [`record_hash`] 计算——测试不重复实现哈希）。
+/// 8 参数 = [`record_hash`] 钉扎字段集（allow 理由同彼）。
+#[allow(clippy::too_many_arguments)]
 fn make_record(
     seq: u64,
     ts: &str,
@@ -264,6 +266,44 @@ fn stored_line_field_order_and_tagging() {
         hash.chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     );
+}
+
+#[test]
+fn redact_builtins_covers_all_secret_patterns() {
+    let r = Redactor::with_builtins();
+    // AWS access key（AKIA + 16 位大写alnum）。
+    assert_eq!(
+        r.redact("key=AKIAIOSFODNN7EXAMPLE!"),
+        "key=[REDACTED:aws_access_key]!"
+    );
+    // GitHub token（ghp_ + 恰 36 位）。
+    let gh = format!("ghp_{}", "123456789012345678901234567890123456");
+    assert_eq!(
+        r.redact(&format!("token:{gh}")),
+        "token:[REDACTED:github_token]"
+    );
+    // JWT（三段 base64url，首段 eyJ 起）。
+    let jwt =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    assert_eq!(r.redact(&format!("Bearer {jwt}")), "Bearer [REDACTED:jwt]");
+    // 私钥头（含 OPENSSH 变体）。
+    assert_eq!(
+        r.redact("-----BEGIN OPENSSH PRIVATE KEY-----"),
+        "[REDACTED:private_key]"
+    );
+    // sk- 模式（OpenAI/Anthropic 风格，≥16 位）。
+    let sk = format!("sk-{}", "a1B2c3D4e5F6g7H8i9J0k1L2");
+    assert_eq!(r.redact(&sk), "[REDACTED:api_key]");
+    // 多命中：同文本各自独立替换。
+    assert_eq!(
+        r.redact("AKIAIOSFODNN7EXAMPLE ghp_123456789012345678901234567890123456"),
+        "[REDACTED:aws_access_key] [REDACTED:github_token]"
+    );
+    // 负例：干净文本不变。
+    assert_eq!(r.redact("ls -la /tmp && echo ok"), "ls -la /tmp && echo ok");
+    // 负例：短 near-miss 不命中（长度守卫）。
+    assert_eq!(r.redact("AKIA123"), "AKIA123");
+    assert_eq!(r.redact("ghp_short"), "ghp_short");
 }
 
 #[test]

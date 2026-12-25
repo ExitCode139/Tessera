@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use protocol::ApprovalDecision;
+use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, ServeOptions};
 use serde_json::{Value, json};
 use session::{PaneId, SessionBackend};
@@ -146,7 +147,7 @@ async fn setup(allow_injection: bool) -> Harness {
     let server_handle = server
         .serve(
             Box::new(backend),
-            &audit_path,
+            AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
                 allow_injection,
                 agent: TEST_AGENT.to_owned(),
@@ -212,11 +213,11 @@ fn audit_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// 工具调用审计条目（`record == "tool_call"` 判别）。
+/// 工具调用审计条目（v2：`kind == "tool_call"` 判别）。
 fn tool_call_entries(lines: &[Value]) -> Vec<&Value> {
     lines
         .iter()
-        .filter(|v| v.get("record").and_then(Value::as_str) == Some("tool_call"))
+        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("tool_call"))
         .collect()
 }
 
@@ -287,9 +288,9 @@ async fn list_pending_approvals_empty_when_none_pending() {
     );
 }
 
-/// 只读调用约定：owning task 写 ToolCallEntry（tool=`approval.list`）；
-/// fail-closed 次序与其余只读臂一致；**内容边界**：工具调用审计绝不携带
-/// 命令文本（响应携带是合法的——审计是另一回事）。
+/// 只读调用约定：owning task 经 bridge 写 v2 ToolCall 记录（tool=
+/// `approval.list`）；fail-closed 次序与其余只读臂一致；**内容边界**：
+/// 工具调用审计绝不携带命令文本（响应携带是合法的——审计是另一回事）。
 #[tokio::test]
 async fn list_pending_approvals_call_is_audited_without_command_content() {
     let h = setup(true).await;
@@ -303,13 +304,20 @@ async fn list_pending_approvals_call_is_audited_without_command_content() {
     let lines = audit_lines(&h.audit_path);
     let entries = tool_call_entries(&lines);
     // 恰一条：本次 list 调用（RequestInjection 的审计是 bridge pending
-    // 记录，不是 tool_call——T7 约定：注入类不写 ToolCallEntry）。
+    // 记录（Injection），不是 tool_call——T7 约定：注入类不写工具调用记录）。
     assert_eq!(entries.len(), 1, "list 调用应恰写一条 tool_call 审计");
-    assert_eq!(entries[0]["tool"], json!("approval.list"));
-    assert_eq!(entries[0]["record"], json!("tool_call"));
-    assert_eq!(entries[0]["agent"], json!(TEST_AGENT));
-    assert!(entries[0]["pane"].is_null(), "无 pane 上下文 → null");
-    assert_eq!(entries[0]["args"], json!(""), "无参数 → 空摘要");
+    assert_eq!(entries[0]["kind"], json!("tool_call"));
+    assert_eq!(
+        entries[0]["payload"]["tool_call"]["tool"],
+        json!("approval.list")
+    );
+    assert_eq!(entries[0]["agent_id"], json!(TEST_AGENT));
+    assert!(entries[0]["pane_id"].is_null(), "无 pane 上下文 → null");
+    assert_eq!(
+        entries[0]["payload"]["tool_call"]["args"],
+        json!(""),
+        "无参数 → 空摘要"
+    );
     // 内容边界：tool_call 记录绝不携带命令文本。
     let raw = entries[0].to_string();
     assert!(

@@ -1,13 +1,15 @@
 //! `tess` — CLI 控制面板（设计文档 §3.1 Control Surface）。
 //!
-//! 职责（brief Task 8 接口）：
+//! 职责（brief Task 8 接口 + Task 1 审计工具）：
 //! - `tess status`：守护进程存活 + 会话（pane）数；
 //! - `tess approve list`：pending 审批表（id/agent/pane/命令）；
 //! - `tess approve <id> yes|no`：对 pending 审批作出决策；
-//! - `tess sessions`：pane 列表。
+//! - `tess sessions`：pane 列表；
+//! - `tess audit verify|tail`：审计链验证 / 只读展示（Task 1——本地文件
+//!   工具，**不经 IPC**：verify 重算哈希链，tail 展示最后 N 条记录）。
 //!
-//! 全部经 [`protocol::ipc::IpcClient`] 与 tessd 守护进程通信——CLI 是
-//! **用户工具**，不是 agent。
+//! 全部 IPC 命令经 [`protocol::ipc::IpcClient`] 与 tessd 守护进程通信——
+//! CLI 是**用户工具**，不是 agent。
 //!
 //! **安全不变量（全局）**：
 //! - CLI **绝不直接注入**：`approve <id> yes|no` 发送
@@ -15,9 +17,9 @@
 //!   不产生新的注入决策（§9.5 门控键于 MCP 代理路径，CLI 的 Resolve
 //!   路径不经该门控）；
 //! - 全部 CLI 调用经守护进程审计（P4）：`ListSessions` /
-//!   `ListPendingApprovals` 由 IPC owning task 写 [`ToolCallEntry`]
-//!   （只读臂约定，fail-closed）；`ResolveApproval` 由 bridge 写决策
-//!   记录（T7 约定：决策类调用不重复写 tool_call）；
+//!   `ListPendingApprovals` 由 IPC owning task 写 v2 ToolCall 记录
+//!   （只读臂约定，fail-closed）；`ResolveApproval` 由 bridge 写
+//!   PermissionDecision 记录（T7 约定：决策类调用不重复写 tool_call）；
 //! - 无网络监听；`--socket` = 显式路径覆盖，**无隐式发现**。
 //!
 //! **Hello / agent 识别（controller note 3）**：CLI **不**发 Hello 握手
@@ -71,6 +73,36 @@ pub enum Command {
         /// id 的决策：`yes`（批准）或 `no`（拒绝）。
         decision: Option<String>,
     },
+    /// 审计链工具（Task 1）：`verify` 验证哈希链 / `tail` 只读展示。
+    /// 本地文件操作——不经 IPC，守护进程无需存活。
+    Audit {
+        /// verify / tail 子命令。
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+}
+
+/// `tess audit` 子命令（Task 1）。
+#[derive(Debug, Subcommand)]
+pub enum AuditAction {
+    /// 验证哈希链完整性。退出码：0 = 链完整；1 = 断链或 IO 错误
+    /// （报告 broken seq + 原因；main.rs 经 [`CliError`] 非 Usage → 1）。
+    Verify {
+        /// 审计源：v2 链文件 / 目录（段序列）/ legacy `audit.jsonl`
+        /// （legacy 前缀按段报告）。默认 = 平台默认审计目录。
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+    /// 只读展示最后 N 条 v2 记录（脱敏已在写入时生效；JSON 行输出）。
+    /// 展示工具——不验证链完整性（用 `verify`）。
+    Tail {
+        /// 记录条数（默认 10）。
+        #[arg(short = 'n', long, default_value = "10", value_name = "N")]
+        count: usize,
+        /// 审计源（同 `verify --file`）。默认 = 平台默认审计目录。
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
 }
 
 /// CLI 错误。
@@ -82,6 +114,9 @@ pub enum CliError {
     Connect(PathBuf, std::io::Error),
     /// IPC 协议 / 对端错误（守护进程侧拒绝：unknown id、审计 fail-closed 等）。
     Ipc(IpcError),
+    /// 审计工具错误（Task 1：链断裂 / IO 失败——**均 exit 1**；消息含
+    /// broken seq + 原因，或底层 IO 错误）。
+    Audit(PathBuf, String),
 }
 
 impl fmt::Display for CliError {
@@ -94,6 +129,7 @@ impl fmt::Display for CliError {
                 path.display()
             ),
             Self::Ipc(e) => write!(f, "{e}"),
+            Self::Audit(path, msg) => write!(f, "audit {} : {msg}", path.display()),
         }
     }
 }
@@ -104,6 +140,7 @@ impl std::error::Error for CliError {
             Self::Usage(_) => None,
             Self::Connect(_, e) => Some(e),
             Self::Ipc(e) => Some(e),
+            Self::Audit(_, _) => None,
         }
     }
 }
@@ -119,8 +156,7 @@ impl From<IpcError> for CliError {
 // ---------------------------------------------------------------------------
 
 /// 用户主目录：`HOME`（Unix 惯例）/ `USERPROFILE`（Windows）。
-/// 仅 unix 默认端点路径使用（Windows 命名管道路径为常量）。
-#[cfg(unix)]
+/// 默认端点与默认审计目录路径使用。
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -132,7 +168,8 @@ fn home_dir() -> PathBuf {
 ///
 /// tess 刻意**不依赖** tessd（依赖方向：tessd → protocol、tess →
 /// protocol；tess → tessd 为分层倒置）。改一处必须改另一处（与
-/// `protocol::audit` 复制 rfc3339 同一"注明出处"模式）。
+/// `protocol::audit` 复制 rfc3339 同一"注明出处"模式；
+/// socket_path_consistency 测试运行时钉扎一致）。
 pub fn default_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
@@ -143,6 +180,26 @@ pub fn default_socket_path() -> PathBuf {
     #[cfg(windows)]
     {
         PathBuf::from(r"\\.\pipe\tessera-tessd")
+    }
+}
+
+/// 平台特定默认审计目录——**镜像** `tessd::config::default_audit_dir`
+/// （同步义务同 [`default_socket_path`]；socket_path_consistency 测试钉扎）。
+///
+/// Unix：`$XDG_STATE_HOME/tessera/audit/`（回退 `~/.tessera/audit/`）；
+/// Windows：`%LOCALAPPDATA%\tessera\audit\`（回退 `~\.tessera\audit\`）。
+pub fn default_audit_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(|dir| PathBuf::from(dir).join("tessera").join("audit"))
+            .unwrap_or_else(|| home_dir().join(".tessera").join("audit"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|dir| PathBuf::from(dir).join("tessera").join("audit"))
+            .unwrap_or_else(|| home_dir().join(".tessera").join("audit"))
     }
 }
 
@@ -188,7 +245,62 @@ pub async fn run(socket: &Path, command: Command) -> Result<(), CliError> {
                 }
             }
         }
+        Command::Audit { action } => match action {
+            // 本地文件工具——不经 IPC（守护进程无需存活）。
+            AuditAction::Verify { file } => {
+                let path = file.unwrap_or_else(default_audit_dir);
+                verify_audit(&path)
+            }
+            AuditAction::Tail { count, file } => {
+                let path = file.unwrap_or_else(default_audit_dir);
+                tail_audit(&path, count)
+            }
+        },
     }
+}
+
+/// `tess audit verify`：重算哈希链 → stdout 报告；断链 / IO 失败 →
+/// [`CliError::Audit`]（main：exit 1；完整 → exit 0）。
+fn verify_audit(path: &Path) -> Result<(), CliError> {
+    let report = protocol::audit_v2::verify_chain(path)
+        .map_err(|e| CliError::Audit(path.to_path_buf(), e.to_string()))?;
+    let intact = report.broken_at.is_none() && report.reason.is_none();
+    match (&report.broken_at, &report.reason) {
+        (None, None) => println!(
+            "audit: intact (verified {}, legacy {})",
+            report.verified, report.legacy_records
+        ),
+        (Some(seq), Some(reason)) => println!("audit: BROKEN at seq {seq}: {reason}"),
+        (None, Some(reason)) => println!("audit: BROKEN (no seq): {reason}"),
+        (Some(_), None) => unreachable!("verify_chain 保证 broken 必带 reason"),
+    }
+    if intact {
+        Ok(())
+    } else {
+        let detail = match (&report.broken_at, &report.reason) {
+            (Some(seq), Some(reason)) => format!("chain broken at seq {seq}: {reason}"),
+            (_, Some(reason)) => reason.clone(),
+            _ => unreachable!(),
+        };
+        Err(CliError::Audit(path.to_path_buf(), detail))
+    }
+}
+
+/// `tess audit tail`：最后 N 条 v2 记录 → stdout（每行一条 canonical
+/// JSON；脱敏已在写入时生效）。空 → `no audit records`。
+fn tail_audit(path: &Path, count: usize) -> Result<(), CliError> {
+    let records = protocol::audit_v2::tail_records(path, count)
+        .map_err(|e| CliError::Audit(path.to_path_buf(), e.to_string()))?;
+    if records.is_empty() {
+        println!("no audit records");
+        return Ok(());
+    }
+    for record in &records {
+        let line = serde_json::to_string(record)
+            .map_err(|e| CliError::Audit(path.to_path_buf(), e.to_string()))?;
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// `approve` 子命令解析结果（内部类型）。

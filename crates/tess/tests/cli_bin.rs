@@ -14,7 +14,11 @@
 //!   / runtime=1（守护进程缺席、对端拒绝）——`.code(2)`/`.code(1)` 精确
 //!   断言钉扎，2↔1 互换或 usage 路径退出 0 的回归显式失败；
 //! - `--socket` flag 覆盖生效（所有对测试 server 的调用都经 `--socket`
-//!   指向非默认端点——覆盖即证明）。
+//!   指向非默认端点——覆盖即证明）；
+//! - **审计工具（Task 1）**：`audit verify` 完整链 exit 0 / 篡改链 exit 1
+//!   （报告 broken seq）/ 源缺失 exit 1（IO 错）；`audit tail -n N` 输出
+//!   最后 N 条记录（JSON 行，时间序）。审计命令为本地文件工具——不经
+//!   IPC，无需守护进程（plain `#[test]`，无 tokio runtime）。
 //!
 //! 进程内层（CLI 函数直调）见 `tests/cli.rs`。
 //!
@@ -24,7 +28,7 @@
 //! （controller note 10）。
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +36,7 @@ use std::time::UNIX_EPOCH;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use protocol::audit_v2::{AuditChainLog, AuditKind, AuditPayload};
 use protocol::ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, ServeOptions};
 use session::{PaneId, SessionBackend};
 
@@ -163,7 +168,7 @@ async fn setup() -> Harness {
     let server_handle = server
         .serve(
             Box::new(backend),
-            &audit_path,
+            AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
                 allow_injection: true,
                 agent: TEST_AGENT.to_owned(),
@@ -391,6 +396,190 @@ async fn approve_yes_injects_via_bridge() {
         &[("pane-1".to_owned(), "ls -la\n".to_owned())][..],
         "bridge 应收到 Resolve 且注入发生（CLI 绝不直接注入）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 审计工具（Task 1）：audit verify / tail——本地文件工具，无 IPC 依赖
+// ---------------------------------------------------------------------------
+
+/// 唯一临时审计文件路径（不创建——调用方决定创建时机）。
+fn audit_temp_path(tag: &str) -> PathBuf {
+    let nonce = unique_nonce();
+    let path = std::env::temp_dir().join(format!("tessera-t8b-{tag}-audit-{nonce}.jsonl"));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// 构造 N 条 ToolCall 记录的 v2 链（hermetic 单文件）。
+fn seed_audit_chain(path: &Path, count: usize) {
+    let mut log = AuditChainLog::open_file(path).expect("open audit chain");
+    for i in 0..count {
+        log.log(
+            AuditKind::ToolCall,
+            TEST_AGENT,
+            None,
+            None,
+            AuditPayload::ToolCall {
+                tool: "session.list".to_owned(),
+                args: format!("i={i}"),
+            },
+        )
+        .expect("log record");
+    }
+}
+
+#[test]
+fn audit_verify_intact_chain_exits_zero() {
+    let path = audit_temp_path("verify-ok");
+    seed_audit_chain(&path, 3);
+
+    let out = tess()
+        .args([
+            "audit",
+            "verify",
+            "--file",
+            path.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "完整链应 exit 0：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("intact"), "应报告链完整：{stdout}");
+    assert!(stdout.contains("verified 3"), "应报告验证条数：{stdout}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn audit_verify_tampered_chain_exits_one() {
+    let path = audit_temp_path("verify-tamper");
+    {
+        let mut log = AuditChainLog::open_file(&path).expect("open audit chain");
+        for cmd in ["alpha", "bravo", "charlie"] {
+            log.log(
+                AuditKind::Injection,
+                TEST_AGENT,
+                None,
+                None,
+                AuditPayload::Injection {
+                    command: cmd.to_owned(),
+                    exit_code: None,
+                    cwd: None,
+                    decision: None,
+                },
+            )
+            .expect("log record");
+        }
+    }
+    // 篡改中间记录（不重算哈希）。
+    let text = std::fs::read_to_string(&path).expect("read");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut v: serde_json::Value = serde_json::from_str(&lines[1]).expect("parse");
+    v["payload"]["injection"]["command"] = serde_json::json!("TAMPERED");
+    lines[1] = serde_json::to_string(&v).expect("ser");
+    std::fs::write(&path, lines.join("\n") + "\n").expect("write tampered");
+
+    let out = tess()
+        .args([
+            "audit",
+            "verify",
+            "--file",
+            path.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("二进制应可启动");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "篡改链应 exit 1（brief：断链 → 1）：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("BROKEN at seq 2"),
+        "应精确报告 broken seq：{stdout}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn audit_verify_missing_source_exits_one() {
+    // 源不存在 → IO 错 → exit 1（CLI 契约：断链或 IO 错均 1）。
+    let path = audit_temp_path("verify-missing"); // 不创建。
+    let out = tess()
+        .args([
+            "audit",
+            "verify",
+            "--file",
+            path.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("二进制应可启动");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("audit"),
+        "stderr 应说明审计源错误：{stderr}"
+    );
+}
+
+#[test]
+fn audit_tail_prints_last_n_records_chronological() {
+    let path = audit_temp_path("tail");
+    seed_audit_chain(&path, 5);
+
+    let out = tess()
+        .args([
+            "audit",
+            "tail",
+            "--file",
+            path.to_str().expect("utf8 path"),
+            "-n",
+            "2",
+        ])
+        .output()
+        .expect("二进制应可启动");
+    assert!(
+        out.status.success(),
+        "tail 应成功：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "tail -n 2 → 恰 2 行：{stdout}");
+    // JSON 行（canonical），时间序：seq 4、5。
+    let v4: serde_json::Value = serde_json::from_str(lines[0]).expect("json line 1");
+    let v5: serde_json::Value = serde_json::from_str(lines[1]).expect("json line 2");
+    assert_eq!(v4["seq"], serde_json::json!(4));
+    assert_eq!(v5["seq"], serde_json::json!(5));
+    assert_eq!(
+        v5["payload"]["tool_call"]["args"],
+        serde_json::json!("i=4"),
+        "最后一条 = seq 5（args i=4）"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn audit_tail_empty_source_reports_no_records() {
+    let path = audit_temp_path("tail-empty");
+    std::fs::write(&path, "").expect("write empty");
+    let out = tess()
+        .args(["audit", "tail", "--file", path.to_str().expect("utf8 path")])
+        .output()
+        .expect("二进制应可启动");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("no audit records"),
+        "空源应明确报告"
+    );
+    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]

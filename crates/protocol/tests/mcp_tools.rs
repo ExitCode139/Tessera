@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use protocol::ApprovalDecision;
+use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
     IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ServeOptions,
 };
@@ -178,7 +179,7 @@ async fn setup(allow_injection: bool) -> Harness {
     let server_handle = server
         .serve(
             Box::new(backend),
-            &audit_path,
+            AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
                 allow_injection,
                 agent: TEST_AGENT.to_owned(),
@@ -229,11 +230,11 @@ fn audit_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// 工具调用审计条目（`record == "tool_call"` 判别）。
+/// 工具调用审计条目（v2：`kind == "tool_call"` 判别）。
 fn tool_call_entries(lines: &[Value]) -> Vec<&Value> {
     lines
         .iter()
-        .filter(|v| v.get("record").and_then(Value::as_str) == Some("tool_call"))
+        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("tool_call"))
         .collect()
 }
 
@@ -302,14 +303,14 @@ async fn session_list_returns_panes_and_audits_the_call() {
     assert_eq!(panes, Some(json!(["pane-1", "pane-2"])));
     assert_ne!(result.is_error, Some(true));
 
-    // P4：只读工具调用同样写审计（tool、args 摘要、ts）。
+    // P4：只读工具调用同样写审计（v2 ToolCall 载荷：tool、args 摘要、ts）。
     let lines = audit_lines(&h.audit_path);
     let entries = tool_call_entries(&lines);
     assert_eq!(entries.len(), 1, "session.list 应恰写一条工具调用审计");
     let entry = entries[0];
-    assert_eq!(entry["tool"], json!("session.list"));
-    assert_eq!(entry["agent"], json!(TEST_AGENT));
-    assert_eq!(entry["record"], json!("tool_call"));
+    assert_eq!(entry["kind"], json!("tool_call"));
+    assert_eq!(entry["payload"]["tool_call"]["tool"], json!("session.list"));
+    assert_eq!(entry["agent_id"], json!(TEST_AGENT));
     assert!(entry["ts"].as_str().is_some_and(|ts| ts.ends_with('Z')));
 }
 
@@ -343,15 +344,18 @@ async fn send_input_returns_pending_id_and_injection_happens_only_after_resolve(
         h.inputs.lock().unwrap()
     );
 
-    // 审计：pending 记录（decision = null，命令文本原样）。
+    // 审计：pending 记录（v2 Injection 载荷，decision = null，命令文本原样）。
     let lines = audit_lines(&h.audit_path);
     let pending: Vec<&Value> = lines
         .iter()
-        .filter(|v| v.get("record").is_none() && v.get("decision").is_some())
-        .filter(|v| v["command"] == json!("ls\n"))
+        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("injection"))
+        .filter(|v| v["payload"]["injection"]["command"] == json!("ls\n"))
         .collect();
     assert_eq!(pending.len(), 1, "应恰有一条 pending 审计记录");
-    assert!(pending[0]["decision"].is_null(), "pending = decision null");
+    assert!(
+        pending[0]["payload"]["injection"]["decision"].is_null(),
+        "pending = decision null"
+    );
 
     // resolve（tess CLI 路径）→ 注入发生。
     resolve_via_ipc(&h.ipc, approval_id, ApprovalDecision::Approve).await;
@@ -360,11 +364,12 @@ async fn send_input_returns_pending_id_and_injection_happens_only_after_resolve(
         &[("pane-1".to_owned(), "ls\n".to_owned())][..],
         "approve 后注入应发生且内容原样"
     );
-    // 审计：决策记录追加（approve）。
+    // 审计：决策记录追加（v2 PermissionDecision 载荷，approve）。
     let lines = audit_lines(&h.audit_path);
     let decided: Vec<&Value> = lines
         .iter()
-        .filter(|v| v.get("record").is_none() && v["decision"] == json!("approve"))
+        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("permission_decision"))
+        .filter(|v| v["payload"]["permission_decision"]["decision"] == json!("approve"))
         .collect();
     assert_eq!(decided.len(), 1, "应追加一条 approve 决策记录");
 }
@@ -393,7 +398,10 @@ async fn send_input_rejection_injects_nothing() {
     let lines = audit_lines(&h.audit_path);
     let rejected = lines
         .iter()
-        .filter(|v| v["decision"] == json!("reject"))
+        .filter(|v| {
+            v.get("kind").and_then(Value::as_str) == Some("permission_decision")
+                && v["payload"]["permission_decision"]["decision"] == json!("reject")
+        })
         .count();
     assert_eq!(rejected, 1, "应追加一条 reject 决策记录");
 }
@@ -469,10 +477,15 @@ async fn injection_disabled_rejects_request_injection_at_ipc_layer() {
     let lines = audit_lines(&h.audit_path);
     let entries = tool_call_entries(&lines);
     assert_eq!(entries.len(), 1, "被拒绝的注入应恰写一条工具调用审计");
-    assert_eq!(entries[0]["tool"], json!("terminal.send_input"));
-    assert_eq!(entries[0]["record"], json!("tool_call"));
-    assert_eq!(entries[0]["pane"], json!("pane-1"));
-    let args = entries[0]["args"].as_str().expect("args 摘要");
+    assert_eq!(entries[0]["kind"], json!("tool_call"));
+    assert_eq!(
+        entries[0]["payload"]["tool_call"]["tool"],
+        json!("terminal.send_input")
+    );
+    assert_eq!(entries[0]["pane_id"], json!("pane-1"));
+    let args = entries[0]["payload"]["tool_call"]["args"]
+        .as_str()
+        .expect("args 摘要");
     assert!(args.contains("pane-1"), "args 应含 pane：{args}");
     assert!(
         !args.contains("ls"),
@@ -503,21 +516,24 @@ async fn read_scrollback_is_audited_and_reports_phase0_boundary() {
         first_text(&result)
     );
 
-    // P4：只读调用同样审计（tool + args 摘要 + ts）。
+    // P4：只读调用同样审计（v2 ToolCall 载荷：tool + args 摘要 + ts）。
     let lines = audit_lines(&h.audit_path);
     let entries = tool_call_entries(&lines);
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["tool"], json!("terminal.read_scrollback"));
-    assert_eq!(entries[0]["pane"], json!("pane-1"));
+    assert_eq!(
+        entries[0]["payload"]["tool_call"]["tool"],
+        json!("terminal.read_scrollback")
+    );
+    assert_eq!(entries[0]["pane_id"], json!("pane-1"));
     assert!(
-        entries[0]["args"]
+        entries[0]["payload"]["tool_call"]["args"]
             .as_str()
             .is_some_and(|a| a.contains("pane-1")),
         "args 摘要应含 pane：{}",
-        entries[0]["args"]
+        entries[0]["payload"]["tool_call"]["args"]
     );
     // 内容边界：审计绝不含 scrollback 内容（此处无源可泄；钉扎字段集）。
-    assert!(entries[0].get("output").is_none());
+    assert!(entries[0]["payload"]["tool_call"].get("output").is_none());
 }
 
 // ---------------------------------------------------------------------------
