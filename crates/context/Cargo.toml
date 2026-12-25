@@ -24,12 +24,18 @@ session = { path = "../session" }
 #   Apache-2.0，1.56）/ indexmap 2.15.0（Apache-2.0 OR MIT，1.85）——全
 #   permissive 许可 ✓；
 #   ⚠ **tree-sitter-language 0.1.9（MIT）声明 rust_version 1.90 > workspace
-#   1.88**——传递 MSRV 超出工作区底线（0.1.7 = 1.77 可用；候选：钉扎
-#   0.1.7 或上调 workspace rust-version——controller 决策，本记录轮未实施；
-#   详见任务报告 Fix round §Minor 5）。
+#   1.88**——传递 MSRV 超出工作区底线（详见任务报告 Fix round §Minor 5）。
+# - **tree-sitter-language =0.1.7 钉扎**（MSRV pin round，controller 裁决
+#   Option A + crates.io API 2026-12-25 复核）：0.1.9/0.1.8 rust_version
+#   1.90 > 1.88（R13 硬约束——与 T0 禁用 tree-sitter 0.27.x 同一逻辑，传递
+#   依赖同受底线约束，**不上调 workspace rust-version**）；0.1.7 = 最高合规
+#   版本（rust_version 1.77，MIT，非 yanked）；lock 中 6 个依赖方
+#   （tree-sitter 0.26.13 + 5 语法包）对 tree-sitter-language 的需求全为
+#   `^0.1` → 0.1.7 满足全部依赖方（逐个 API 复核）。
 tree-sitter = "=0.26.13"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"
 tree-sitter-javascript = "=0.25.0"
 tree-sitter-python = "=0.25.0"
 tree-sitter-bash = "=0.25.1"
+tree-sitter-language = "=0.1.7"
