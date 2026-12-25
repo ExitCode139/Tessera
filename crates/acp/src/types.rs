@@ -105,6 +105,8 @@ pub struct InitializeResult {
 /// 库侧行为（brief 未逐一定，见 report「解释性决策」）：
 /// - `FsRead`/`FsWrite`：送达本流供观测，同时库自动执行文件 IO 并应答
 ///   （能力通告了 fs_read/fs_write 就必须真实履约，否则 agent 挂起）。
+///   **FsRead scope 门（fix round Important 2）**：[`AcpClient::spawn_with_fs_read_root`]
+///   设置 root 后，越界读 → 错误应答（不读盘），观测副本携带拒绝原因。
 /// - `Permission`：送达本流，responder 暂存；由 `respond_permission` 应答。
 /// - `Terminal`/`Other`：送达本流后以 `-32601 method not found` 应答
 ///   （v1 client 无对应处理方法；agent 不应期待结果）。
@@ -115,7 +117,11 @@ pub struct InitializeResult {
 #[allow(clippy::large_enum_variant)]
 pub enum AgentRequest {
     /// `fs/read_text_file`（库已自动读取文件并应答；本条为观测副本）。
-    FsRead(RequestId, FsReadTextFileParams),
+    /// 第三字段 = `fs_read_root` scope 判定（fix round Important 2）：
+    /// `Some(reason)` = 越界（库以错误应答拒绝、**未读盘**——marker 内容
+    /// 未离箱）；`None` = 范围内（或 root 未设置 = 不限制）。宿主审计据此
+    /// 诚实记录 allow/deny。
+    FsRead(RequestId, FsReadTextFileParams, Option<String>),
     /// `fs/write_text_file`（库已自动写入文件并应答；本条为观测副本）。
     FsWrite(RequestId, FsWriteTextFileParams),
     /// `session/request_permission`（待 `respond_permission` 应答）。
@@ -131,7 +137,7 @@ impl AgentRequest {
     #[must_use]
     pub fn request_id(&self) -> &RequestId {
         match self {
-            Self::FsRead(id, _) => id,
+            Self::FsRead(id, _, _) => id,
             Self::FsWrite(id, _) => id,
             Self::Permission(id, _) => id,
             Self::Terminal(id, _) => id,

@@ -5,6 +5,13 @@
 //! 复用契约（场景表、flags、退出码）见 `crates/acp/src/lib.rs` 模块文档与
 //! task-4A-report.md。
 //!
+//! **漂移警告（fix round Minor 5）**：本副本与 `crates/tessd/tests/common/
+//! fake_agent_bin` 为**双份拷贝**（无共享源——全量共享重构 = 已记录的已知
+//! 成本 / T8 候选）。新增场景须**同步两份**，否则消费方测试会跑到错包
+//! fixture（T4B e2e run 3 实证：workspace [[bin]] 同名冲突即此形态的极端
+//! 版本）。当前已知差异：本副本带 `fs_scope`（lib scope 判别测试消费）；
+//! tessd 副本带 `await_result_marked` 标记文件增量（宿主集成测试消费）。
+//!
 //! 用法：`fake-agent <scenario> [--pid-file <path>] [--fs-dir <path>]`
 //!
 //! 退出码：0 = stdin EOF 干净退出；2 = 用法错误；3 = `exit_mid` 场景中途退出。
@@ -156,9 +163,11 @@ impl Agent {
                 "session/new" => {
                     self.on_new_session(id, &mut out, &mut session_id);
                     if self.scenario == "permission" {
-                        // 主动 permission 请求（session/new 之后、prompt 之前）：
-                        // 库 API 为 `&mut self`，prompt await 期间无法并发调用
-                        // respond_permission，故测试经此顺序路径钉扎往返。
+                        // 主动 permission 请求（session/new 之后、prompt 之前）。
+                        // 历史注记：T4A 时库 API 为 `&mut self`（prompt await
+                        // 期间无法并发应答，故走此顺序路径）；fix round 更正——
+                        // 裁决 #1 后 respond_permission 为 `&self`，并发形态由
+                        // `prompt_permission` 场景钉扎（prompt 期间发射 + 并发应答）。
                         let perm_id = self.request(
                             &mut out,
                             900,
@@ -283,8 +292,8 @@ impl Agent {
             "startup_meta" => {
                 // T4B accessor 测试用：session/new 响应携带 _meta.piAcp.startupInfo
                 // 但**不发** startup chunk——lib 过滤 map 永不被 match 移除，
-                // `take_startup_info` 读取确定性（绕开 run 3 实证的 chunk/响应
-                // 处理时序竞态）。
+                // match-only 约定（match_startup_info）读取确定性（绕开 run 3
+                // 实证的 chunk/响应处理时序竞态）。
                 self.chunk(out, &session_id, "real answer");
             }
             "fs" => {
@@ -331,6 +340,44 @@ impl Agent {
                     json!({"sessionId": session_id}),
                 );
                 self.chunk(out, &session_id, "exotic done");
+            }
+            "fs_scope" => {
+                // fix round Important 2（scope 判别）：root = --fs-dir；
+                // 越界文件 = root 上一级的 outside.txt（marker 内容由测试写入）。
+                // 范围内读 → 成功回显内容；越界读 → 错误应答（库 scope 门
+                // fail-closed：不读盘、marker 永不离箱）。
+                let root = self.fs_dir.clone();
+                let outside = root
+                    .parent()
+                    .expect("fs_dir must have a parent")
+                    .join("outside.txt");
+                let inside = root.join("inside.txt");
+                let out_id = self.request(
+                    out,
+                    908,
+                    "fs/read_text_file",
+                    json!({"sessionId": session_id, "path": outside}),
+                );
+                let outside_content = self
+                    .await_result(lines, out_id)
+                    .and_then(|r| r.get("content").and_then(Value::as_str).map(str::to_string));
+                match outside_content {
+                    Some(c) => self.chunk(out, &session_id, &format!("outside:{c}")),
+                    None => self.chunk(out, &session_id, "outside:error"),
+                }
+                let in_id = self.request(
+                    out,
+                    909,
+                    "fs/read_text_file",
+                    json!({"sessionId": session_id, "path": inside}),
+                );
+                let inside_content = self
+                    .await_result(lines, in_id)
+                    .and_then(|r| r.get("content").and_then(Value::as_str).map(str::to_string));
+                match inside_content {
+                    Some(c) => self.chunk(out, &session_id, &format!("inside:{c}")),
+                    None => self.chunk(out, &session_id, "inside:error"),
+                }
             }
             "prompt_permission" => {
                 // T4B 继承项 #1 钉扎：permission 请求在 **prompt 进行中**发射

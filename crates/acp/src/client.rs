@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
@@ -75,6 +75,9 @@ pub type PromptFuture = Pin<Box<dyn Future<Output = Result<PromptResponse, AcpEr
 impl AcpClient {
     /// spawn agent 子进程并建立 ACP 连接（不发送 initialize——见 [`Self::initialize`]）。
     ///
+    /// fs_read 不限制 scope（T4A 兼容默认）——生产宿主应使用
+    /// [`Self::spawn_with_fs_read_root`] 并传入 agent cwd。
+    ///
     /// # Errors
     ///
     /// spawn 失败 → [`AcpError::Io`]；取管道失败 → [`AcpError::Protocol`]。
@@ -83,6 +86,28 @@ impl AcpClient {
         args: &[&str],
         cwd: Option<&Path>,
         caps: ClientCapabilities,
+    ) -> Result<AcpClient, AcpError> {
+        Self::spawn_with_fs_read_root(command, args, cwd, caps, None).await
+    }
+
+    /// spawn + `fs_read_root` scope 强制（fix round Important 2）。
+    ///
+    /// `fs_read_root = Some(root)` 时，`fs/read_text_file` 请求路径经
+    /// canonicalize + 前缀检查（组件级——无字符串前缀误配；符号链接解析后
+    /// 判定——指向 root 外的链接被拒）；越界 → **错误应答、不读盘**
+    /// （marker 内容未离箱），观测副本 [`AgentRequest::FsRead`] 第三字段
+    /// 携带拒绝原因（宿主审计诚实记录 allow/deny）。`None` = 不限制
+    /// （T4A 兼容；[`Self::spawn`] 委托此形态）。
+    ///
+    /// # Errors
+    ///
+    /// spawn 失败 → [`AcpError::Io`]；取管道失败 → [`AcpError::Protocol`]。
+    pub async fn spawn_with_fs_read_root(
+        command: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        caps: ClientCapabilities,
+        fs_read_root: Option<PathBuf>,
     ) -> Result<AcpClient, AcpError> {
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args)
@@ -129,6 +154,9 @@ impl AcpClient {
         let req_responders = Arc::clone(&responders);
         // Minor 1：fs handler 必须按通告能力门控（caps 为 Copy，handler 捕获）。
         let req_caps = caps;
+        // fix round Important 2：fs_read_root scope 门（Some = 强制；handler
+        // 捕获——Option<PathBuf> 经 as_deref 只读访问，Fn 兼容）。
+        let req_fs_read_root = fs_read_root;
 
         let builder = Client
             .v1()
@@ -187,6 +215,9 @@ impl AcpClient {
                 move |req: UntypedMessage, responder: ValueResponder, _cx| {
                     let requests_tx = req_requests.clone();
                     let responders = req_responders.clone();
+                    // per-call clone（fix round Important 2）：async move 块
+                    // 捕获副本——外闭包保持 FnMut/Fn（否则 AsyncFnOnce）。
+                    let req_fs_read_root = req_fs_read_root.clone();
                     async move {
                         let id = responder.id().clone();
                         let raw_params = req.params.clone();
@@ -210,23 +241,43 @@ impl AcpClient {
                                     raw_params.clone(),
                                 ) {
                                     Ok(params) => {
+                                        // fix round Important 2：fs_read_root scope 门
+                                        // （Some 时强制）——越界 → 诚实错误应答、
+                                        // **不读盘**（marker 内容未离箱）；观测副本
+                                        // 携带判定（宿主审计诚实记录 allow/deny）。
+                                        let scope_denial =
+                                            req_fs_read_root.as_deref().and_then(|root| {
+                                                fs_read_scope_denial(root, &params.path)
+                                            });
                                         let _ = requests_tx
-                                            .send(AgentRequest::FsRead(id.clone(), params.clone()))
+                                            .send(AgentRequest::FsRead(
+                                                id.clone(),
+                                                params.clone(),
+                                                scope_denial.clone(),
+                                            ))
                                             .await;
                                         // 能力已通告 → 必须真实履约（否则 agent 挂起）。
                                         // Minor 2：阻塞磁盘 IO 经 spawn_blocking
                                         // （大文件不阻塞 driver worker 线程）。
-                                        let result = match tokio::task::spawn_blocking(move || {
-                                            read_text_file(&params)
-                                        })
-                                        .await
-                                        {
-                                            Ok(Ok(content)) => Ok(json!({"content": content})),
-                                            Ok(Err(e)) => Err(e),
-                                            Err(e) => {
-                                                Err(agent_client_protocol::Error::internal_error()
-                                                    .data(format!("fs read task failed: {e}")))
+                                        let result = match scope_denial {
+                                            Some(reason) => {
+                                                Err(agent_client_protocol::Error::invalid_params()
+                                                    .data(format!(
+                                                        "fs read denied by scope: {reason}"
+                                                    )))
                                             }
+                                            None => match tokio::task::spawn_blocking(move || {
+                                                read_text_file(&params)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(content)) => Ok(json!({"content": content})),
+                                                Ok(Err(e)) => Err(e),
+                                                Err(e) => Err(
+                                                    agent_client_protocol::Error::internal_error()
+                                                        .data(format!("fs read task failed: {e}")),
+                                                ),
+                                            },
                                         };
                                         send_result_or_error(responder, result)?;
                                     }
@@ -513,7 +564,7 @@ impl AcpClient {
         Ok(response.session_id)
     }
 
-    /// 取走 `session/new` 记录的 pi-acp startup-info（`_meta.piAcp.startupInfo`）。
+    /// 逐字比对 `session/new` 记录的 pi-acp startup-info（`_meta.piAcp.startupInfo`）。
     ///
     /// **宿主侧第二道防线（T4B e2e run 3 实证）**：lib 首块过滤（通知处理器
     /// 查本 map）与 [`Self::new_session`] 的 meta 落存存在**时序竞态**——真
@@ -522,14 +573,18 @@ impl AcpClient {
     /// 块穿透（run 2 过滤 / run 3 穿透 = 非确定）。宿主消费 updates 在
     /// `new_session` 返回**之后**（确定性）——经本方法逐字比对并抑制即闭环。
     ///
-    /// take-on-read：首次读取移除条目（单次抑制——与 lib 过滤 match 后移除
-    /// 同约定）；lib 已过滤的会话本方法返回 `None`（无二次抑制需求）。
+    /// **match-only 约定（fix round Minor 2）**：仅逐字 match 移除条目
+    /// （单次抑制）——前置的非 match / 空块**不消耗**条目（take-on-read 会
+    /// 解除防线：一个前置块即让后续 startup 块穿透）。与 lib 过滤 match-后
+    /// 移除同约定；lib 已过滤的会话本方法恒 `false`（无二次抑制需求）。
     #[must_use]
-    pub fn take_startup_info(&self, session: &SessionId) -> Option<String> {
-        self.startup_infos
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session)
+    pub fn match_startup_info(&self, session: &SessionId, text: &str) -> bool {
+        let mut infos = self.startup_infos.lock().unwrap_or_else(|e| e.into_inner());
+        let matched = infos.get(session).is_some_and(|info| info == text);
+        if matched {
+            infos.remove(session);
+        }
+        matched
     }
 
     /// 发送 prompt（`session/prompt`），等待本轮 `stopReason`。
@@ -849,6 +904,45 @@ impl Drop for AcpClient {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+    }
+}
+
+/// fs_read_root scope 检查（fix round Important 2）：canonicalize + 组件级
+/// 前缀（[`Path::starts_with`]——无字符串前缀误配，`C:\foo` vs `C:\foobar`
+/// 判别正确）。相对路径按 root 解析（agent cwd 语义）；canonicalize 解析
+/// 符号链接（指向 root 外的链接 → 拒绝）。canonicalize 失败（不存在 /
+/// 不可读）→ **fail-closed 拒绝**（该读本来也会失败；scope 检查不得静默
+/// 降级为不限制）。`None` = 范围内；`Some(reason)` = 越界（调用方错误应答、
+/// 不读盘）。
+fn fs_read_scope_denial(root: &Path, path: &Path) -> Option<String> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let canonical = match std::fs::canonicalize(&joined) {
+        Ok(canonical) => canonical,
+        Err(e) => {
+            return Some(format!(
+                "path cannot be canonicalized (scope check fails closed): {e}"
+            ));
+        }
+    };
+    let canonical_root = match std::fs::canonicalize(root) {
+        Ok(canonical) => canonical,
+        Err(e) => {
+            return Some(format!(
+                "fs_read_root cannot be canonicalized (scope check fails closed): {e}"
+            ));
+        }
+    };
+    if canonical.starts_with(&canonical_root) {
+        None
+    } else {
+        Some(format!(
+            "path is outside the fs_read_root scope ({})",
+            canonical_root.display()
+        ))
     }
 }
 

@@ -46,6 +46,25 @@ async fn spawn_with(scenario: &str, extra_args: &[&str]) -> AcpClient {
     .expect("spawn fake agent")
 }
 
+/// spawn + `fs_read_root`（fix round Important 2：scope 强制测试用）。
+async fn spawn_with_root(
+    scenario: &str,
+    extra_args: &[&str],
+    fs_read_root: Option<&std::path::Path>,
+) -> AcpClient {
+    let mut args = vec![scenario];
+    args.extend_from_slice(extra_args);
+    AcpClient::spawn_with_fs_read_root(
+        &common::fake_agent_bin().display().to_string(),
+        &args,
+        None,
+        caps(),
+        fs_read_root.map(|p| p.to_path_buf()),
+    )
+    .await
+    .expect("spawn fake agent")
+}
+
 ///  Drain updates：提取 agent_message_chunk 文本（try_recv：prompt 返回后块
 /// 已按 FIFO 入 channel）。
 fn drain_chunk_texts(rx: &mut tokio::sync::mpsc::Receiver<ServerNotification>) -> Vec<String> {
@@ -121,23 +140,30 @@ async fn startup_info_first_chunk_filtered() {
 }
 
 #[tokio::test]
-async fn take_startup_info_accessor() {
+async fn startup_info_guard_match_only_convention() {
     // T4B e2e 实证（run 3）：lib 首块过滤依赖 new_session meta 落存时序——
     // 真 pi-acp 于 session/new 返回后立即发 startup chunk（dist 钉扎
     // `sendStartupInfoIfPending`），若 chunk 先于响应处理到达，过滤 map 为空
     // → 块穿透（run 2 过滤 / run 3 穿透 = 竞态非确定）。宿主侧第二道防线：
-    // new_session 返回后（确定性）经本 accessor 逐字比对抑制。take-on-read
-    // 语义（单次抑制——与 lib 过滤 match 后移除同约定）。
+    // new_session 返回后（确定性）经 match_startup_info 逐字比对抑制。
+    //
+    // **match-only 约定（fix round Minor 2）**：仅逐字 match 移除条目——
+    // 前置的非 match/空块**不得**消耗条目（take-on-read 会解除防线：一个
+    // 前置块即让后续 startup 块穿透）。与 lib 过滤 match-后移除同约定。
     // `startup_meta` 场景（_meta 有、chunk 无）→ 读取确定性（绕开竞态）。
-    let dir = common::temp_dir("startup_acc");
+    let dir = common::temp_dir("startup_guard");
     let mut client = spawn("startup_meta").await;
     client.initialize().await.expect("initialize");
     let session = client.new_session(&dir).await.expect("new_session");
 
-    let info = client.take_startup_info(&session);
-    assert_eq!(info.as_deref(), Some(STARTUP_INFO));
-    // take 语义：二次读取 = None（单次抑制）。
-    assert!(client.take_startup_info(&session).is_none());
+    // 前置非 match 块：不消耗条目（返回 false）。
+    assert!(!client.match_startup_info(&session, "some other chunk"));
+    // 前置空块：同样不消耗。
+    assert!(!client.match_startup_info(&session, ""));
+    // 逐字 match：返回 true + 移除条目。
+    assert!(client.match_startup_info(&session, STARTUP_INFO));
+    // 二次 match：条目已移除（单次抑制）。
+    assert!(!client.match_startup_info(&session, STARTUP_INFO));
 
     client.shutdown().await.expect("shutdown");
 }
@@ -424,7 +450,7 @@ async fn fs_write_held_for_approval_when_fs_write_approval() {
                         req = requests.recv() => {
                             match req {
                                 Some(AgentRequest::FsWrite(id, params)) => break (id, params),
-                                Some(AgentRequest::FsRead(_, _)) => continue,
+                                Some(AgentRequest::FsRead(_, _, _)) => continue,
                                 Some(other) => panic!("unexpected request: {other:?}"),
                                 None => panic!("requests channel closed before FsWrite"),
                             }
@@ -625,7 +651,8 @@ async fn fs_requests_auto_served_and_observed() {
     let mut seen_write = false;
     while let Ok(request) = requests.try_recv() {
         match request {
-            AgentRequest::FsRead(_, params) => {
+            AgentRequest::FsRead(_, params, scope_denial) => {
+                assert!(scope_denial.is_none(), "no fs_read_root set = unrestricted");
                 assert!(params.path.ends_with("hello.txt"));
                 assert_eq!(params.line, Some(2));
                 assert_eq!(params.limit, Some(2));
@@ -648,6 +675,76 @@ async fn fs_requests_auto_served_and_observed() {
     assert_eq!(
         std::fs::read_to_string(dir.join("out.txt")).expect("out.txt"),
         "fake wrote this"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
+/// fix round Important 2（scope 判别）：`fs_read_root` 强制——越界读
+/// （marker 内容预置）→ 错误应答，marker **不得**离箱；范围内读照常成功。
+/// RED（修复前）：`spawn_with_fs_read_root` 不存在（E0599）；且无 scope 门
+/// 时越界读成功回显 marker。
+#[tokio::test]
+async fn fs_read_scope_enforced_when_root_set() {
+    let dir = common::temp_dir("fs_scope");
+    let root = dir.join("agent_cwd");
+    std::fs::create_dir_all(&root).expect("create root");
+    // 越界文件 = root 上一级（fake-agent `fs_scope` 场景以 fs_dir.parent()
+    // 定位）；marker 内容预置——若 scope 失效，内容将回显离箱。
+    std::fs::write(dir.join("outside.txt"), "OUTSIDE_MARKER_4B").expect("write outside");
+    std::fs::write(root.join("inside.txt"), "inside content").expect("write inside");
+
+    let root_arg = root.display().to_string();
+    let mut client =
+        spawn_with_root("fs_scope", &["--fs-dir", &root_arg], Some(root.as_path())).await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&root).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        texts.iter().any(|t| t == "outside:error"),
+        "out-of-scope read must get an error response, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "inside:inside content"),
+        "in-scope read must still succeed, got {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("OUTSIDE_MARKER_4B")),
+        "marker content must NOT leave the box, got {texts:?}"
+    );
+
+    // 观测副本携带 scope 判定（宿主审计据此诚实记录 allow/deny）。
+    let mut denied_seen = false;
+    let mut allowed_seen = false;
+    while let Ok(request) = requests.try_recv() {
+        match request {
+            AgentRequest::FsRead(_, params, denial) => {
+                if params.path.ends_with("outside.txt") {
+                    assert!(
+                        denial.is_some(),
+                        "out-of-scope read must carry a denial reason"
+                    );
+                    denied_seen = true;
+                } else if params.path.ends_with("inside.txt") {
+                    assert!(denial.is_none(), "in-scope read must not be denied");
+                    allowed_seen = true;
+                }
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    assert!(
+        denied_seen && allowed_seen,
+        "denied={denied_seen} allowed={allowed_seen}"
     );
 
     client.shutdown().await.expect("shutdown");
