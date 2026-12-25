@@ -11,8 +11,13 @@ publish = false
 # `crates/acp/tests/common/fake_agent_bin` 同源 + T4B 标记文件增量）。显式
 # [[bin]] 指向 tests/ 下路径（cargo 自动发现只扫 tests/*/main.rs 一层，
 # 本路径两层不会被误认为测试目标）。
+#
+# 名字带 `tessd-` 前缀（T4B e2e run 3 实证）：workspace 内两包同名 bin
+# 共享 target/debug/<name>.exe 输出路径——acp 与本包都叫 `fake-agent` 时
+# 最后构建者覆盖前者，集成测试可能跑到**错包**的 fixture（acp lifecycle
+# `startup_meta` 场景在 workspace run 中丢失 = 实证）。改名消除冲突。
 [[bin]]
-name = "fake-agent"
+name = "tessd-fake-agent"
 path = "tests/common/fake_agent_bin/main.rs"
 
 [dependencies]

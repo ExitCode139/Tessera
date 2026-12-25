@@ -14,12 +14,19 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// fake-agent 二进制路径（本包 `[[bin]]` 目标）。
+/// fake-agent 二进制路径（本包 `[[bin]]` 目标 `tessd-fake-agent`）。
 ///
 /// 运行时读 `CARGO_BIN_EXE_*`（cargo 为集成测试进程注入）；`--test <name>`
 /// 过滤构建可能不含 bin，故回退到 target/<profile>/ 相对测试可执行文件定位。
+///
+/// bin 名带 `tessd-` 前缀：workspace 内与 acp 包的 `fake-agent` bin 同名会
+/// 共享 target/debug 输出路径（最后构建者覆盖——acp lifecycle 场景丢失实证，
+/// 见 Cargo.toml [[bin]] 注释）。
 pub fn fake_agent_bin() -> PathBuf {
-    for key in ["CARGO_BIN_EXE_fake_agent", "CARGO_BIN_EXE_fake-agent"] {
+    for key in [
+        "CARGO_BIN_EXE_tessd-fake-agent",
+        "CARGO_BIN_EXE_tessd_fake_agent",
+    ] {
         if let Ok(path) = std::env::var(key) {
             return PathBuf::from(path);
         }
@@ -28,9 +35,9 @@ pub fn fake_agent_bin() -> PathBuf {
     exe.pop(); // target/<profile>/deps/
     exe.pop(); // target/<profile>/
     exe.push(if cfg!(windows) {
-        "fake-agent.exe"
+        "tessd-fake-agent.exe"
     } else {
-        "fake-agent"
+        "tessd-fake-agent"
     });
     exe
 }
