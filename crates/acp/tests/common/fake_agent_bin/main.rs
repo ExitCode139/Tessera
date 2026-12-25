@@ -325,6 +325,42 @@ impl Agent {
                 );
                 self.chunk(out, &session_id, "exotic done");
             }
+            "prompt_permission" => {
+                // T4B 继承项 #1 钉扎：permission 请求在 **prompt 进行中**发射
+                // （prompt 响应之前）。client 必须在 prompt 仍 pending 时并发
+                // 应答——证明 respond_permission(&self) + prompt(&self) 无顺序
+                // 死锁（真 agent 的 session/request_permission 即此形态）。
+                // toolCall 富化（kind=execute + rawInput.command）供宿主分类
+                // Inject vs Other（task-4B 设计：execute → 终端注入）。
+                let perm_id = self.request(
+                    out,
+                    905,
+                    "session/request_permission",
+                    json!({
+                        "sessionId": session_id,
+                        "toolCall": {
+                            "toolCallId": "tc-prompt-1",
+                            "kind": "execute",
+                            "title": "run command",
+                            "rawInput": {"command": "echo T4B_PROBE"}
+                        },
+                        "options": [
+                            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }),
+                );
+                let option_id = self
+                    .await_result(lines, perm_id)
+                    .and_then(|r| {
+                        r.get("outcome")
+                            .and_then(|o| o.get("optionId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "cancelled".to_string());
+                self.chunk(out, &session_id, &format!("permission:{option_id}"));
+            }
             "full" => {
                 self.chunk(out, &session_id, "Hello");
                 self.chunk(out, &session_id, " world");

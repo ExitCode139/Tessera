@@ -44,9 +44,11 @@
 //! - 场景（argv[1]）：`full`（生命周期）、`startup_info`（pi-acp 式
 //!   `_meta.piAcp.startupInfo` 首块）、`unknown_updates`（未知 `sessionUpdate`
 //!   类型）、`permission`（session/new 后主动 permission 请求→等待应答→回执块）、
-//!   `fs`（fs 读/写请求往返）、`malformed`（流中畸形 JSON 帧）、`garbage_init`
-//!   （initialize 位置畸形帧 + 退出）、`exit_mid`（会话中途退出码 3）、
-//!   `bad_version`（initialize 响应 v2）、`version_error`（initialize 错误
+//!   `prompt_permission`（**prompt 进行中**发射 permission（id 905，toolCall
+//!   kind=execute + rawInput.command 富化）→等待应答→回执块；T4B 继承项 #1
+//!   死锁修复钉扎）、`fs`（fs 读/写请求往返）、`malformed`（流中畸形 JSON 帧）、
+//!   `garbage_init`（initialize 位置畸形帧 + 退出）、`exit_mid`（会话中途退出码
+//!   3）、`bad_version`（initialize 响应 v2）、`version_error`（initialize 错误
 //!   -32022）、`agent_error`（session/new 错误响应）、`exotic`（terminal/未知
 //!   方法请求）、`tree`（派生孙进程 + 最小生命周期）、`trap_term`（**unix
 //!   only**：派生忽略 SIGTERM 的孙进程且 child 立即退出——树 kill 无条件

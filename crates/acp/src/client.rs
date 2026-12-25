@@ -473,23 +473,29 @@ impl AcpClient {
 
     /// 发送 prompt（`session/prompt`），等待本轮 `stopReason`。
     ///
-    /// 注意：brief API 为 `&mut self`——await 期间无法并发调用
-    /// [`Self::respond_permission`]（同一 `&mut` 借用）。agent 在 prompt 处理
-    /// 中途发 permission 请求的场景需 T4B 经 channel 顺序驱动或库改 `&self`
-    /// （见 report concerns）。
+    /// **`&self`（T4B 继承项 #1，较 brief `&mut self` 的收敛变更）**：本方法
+    /// 只读 `self.conn`（clone 句柄后经其 `send_request`），不改任何 client
+    /// 结构字段——`&mut` 属过度保守。改 `&self` 后宿主可在 prompt pending 中
+    /// 并发调用 [`Self::respond_permission`]（`&self`，同为不可变借用）：真
+    /// agent 于 prompt 执行中发 `session/request_permission`，顺序驱动 = 死锁
+    /// （`respond_permission_during_prompt` 钉扎）。**不变量移交宿主**：同一
+    /// agent 同一时刻至多一个 in-flight prompt（宿主串行驱动；库不再以借用
+    /// 强制）。
     ///
     /// # 超时契约
     ///
     /// 无内部超时——host 须以 `tokio::time::timeout` 包裹（同
     /// [`Self::initialize`]；drop 后 SDK 自动 `$/cancel_request`）。流式
-    /// prompt 的耗时上界由 agent 决定，host 侧须自定预算。
+    /// prompt 的耗时上界由 agent 决定，host 侧须自定预算。**T4B 继承项 #2**：
+    /// prompt 不设硬超时（可取消 task + 进程死亡检测）；挂起暴露与 T8
+    /// liveness-watchdog 候选记录于 task-4B-report.md。
     ///
     /// # Errors
     ///
     /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
     /// [`AcpError::Agent`]；断连 → [`AcpError::Protocol`]。
     pub async fn prompt(
-        &mut self,
+        &self,
         session: &SessionId,
         blocks: Vec<ContentBlock>,
     ) -> Result<PromptResponse, AcpError> {
@@ -523,12 +529,18 @@ impl AcpClient {
     /// 线格式（T0 spike §7.2 钉扎）：
     /// `{"outcome": {"outcome": "selected", "optionId": <option_id>}}`。
     ///
+    /// **`&self`（T4B 继承项 #1）**：真 agent 于 prompt 执行中发出 permission
+    /// 请求；顺序驱动（prompt await 完再应答）= 死锁。本方法只触
+    /// `responders`（`Arc<Mutex<…>>`，内部可变），不改 client 结构字段 →
+    /// `&self` 即可。与 `prompt(&self)` 同为不可变借用，宿主可在 prompt
+    /// pending 中并发应答（`respond_permission_during_prompt` 钉扎）。
+    ///
     /// # Errors
     ///
     /// 无该 id 的暂存请求 → [`AcpError::Protocol`]；应答发送失败 →
     /// [`AcpError::Agent`]/[`AcpError::Protocol`]。
     pub async fn respond_permission(
-        &mut self,
+        &self,
         request_id: RequestId,
         option_id: &str,
     ) -> Result<(), AcpError> {

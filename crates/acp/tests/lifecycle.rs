@@ -258,8 +258,7 @@ async fn permission_round_trip() {
         vec!["allow_once".to_string(), "reject_once".to_string()]
     );
 
-    client
-        .respond_permission(request_id, "allow_once")
+    client.respond_permission(request_id, "allow_once")
         .await
         .expect("respond_permission");
 
@@ -269,6 +268,86 @@ async fn permission_round_trip() {
         .await
         .expect("prompt");
     assert_eq!(resp.stop_reason, StopReason::EndTurn);
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        texts.iter().any(|t| t == "permission:allow_once"),
+        "permission outcome must echo back, got {texts:?}"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
+/// T4B 继承项 #1 钉扎：`respond_permission` 必须在 **prompt 仍 pending** 时
+/// 并发可达（真 agent 的 `session/request_permission` 于 prompt 执行中发出；
+/// 顺序驱动 = 死锁）。
+///
+/// 前置库改动（本报告「解释性决策」记录）：`respond_permission(&self)` +
+/// `prompt(&self)`——两者皆不可变借用，可共存。旧 `&mut self` 下本测试**无法
+/// 编译**（prompt future 持 `&mut client`，respond_permission 再借 → 冲突），
+/// 即顺序死锁的编译期显影。
+///
+/// 时序（fake-agent `prompt_permission` 场景）：prompt 请求送达 → agent 在
+/// prompt 响应**之前**发射 permission（id 905，toolCall kind=execute 富化）→
+/// client 在 prompt pending 中应答 → agent 收应答后回执块 → prompt 完成。
+#[tokio::test]
+async fn respond_permission_during_prompt() {
+    let dir = common::temp_dir("prompt_perm");
+    let mut client = spawn("prompt_permission").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    // 块作用域：prompt future（持 `&client`）与 respond_permission（`&client`）
+    // 共存；块末 future drop → 借用结束 → shutdown 可 consume。
+    //
+    // 并发驱动（关键）：创建 future ≠ 执行——必须先 poll `prompt_fut` 才会发出
+    // `session/prompt`，fake agent 才会发射 permission。故用 `select!` 同时驱动
+    // prompt 与 `requests.recv()`：permission 到达即返回（prompt 仍 pending），
+    // 应答后再 `timeout(prompt_fut.as_mut())` 收束。`as_mut()` 再借用与 Unpin
+    // 无关（Pin<&mut F> 恒可 poll）。
+    let resp = {
+        let prompt_fut = client.prompt(&session, vec!["hi".into()]);
+        tokio::pin!(prompt_fut);
+
+        // permission 请求须在 prompt 期间送达（fake agent 发射于 prompt 响应前）。
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                req = requests.recv() => req.expect("channel open"),
+                // prompt 若先完成 = permission 未于期间发射（回归信号）。
+                out = prompt_fut.as_mut() => {
+                    panic!("prompt completed before permission request arrived: {out:?}")
+                },
+            }
+        })
+        .await
+        .expect("permission request must arrive during prompt");
+        let (request_id, params) = match request {
+            AgentRequest::Permission(id, params) => (id, params),
+            other => panic!("expected Permission, got {other:?}"),
+        };
+        assert_eq!(params.options.len(), 2);
+        // 富化 toolCall 反序列化存活（宿主分类 Inject vs Other 依赖 kind/rawInput）。
+        assert!(
+            params.tool_call.fields.kind.is_some(),
+            "toolCall kind must deserialize (execute)"
+        );
+
+        // 核心：prompt 仍 pending 时应答 permission（旧 &mut self 无法编译至此）。
+        client
+            .respond_permission(request_id, "allow_once")
+            .await
+            .expect("respond_permission during prompt");
+
+        // permission 决议后 prompt 完成（带超时防死锁回归）。
+        tokio::time::timeout(std::time::Duration::from_secs(5), prompt_fut.as_mut())
+            .await
+            .expect("prompt must complete after permission resolve")
+            .expect("prompt")
+    };
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    // fake agent 回显选定 optionId（往返端到端证据）。
     let texts = drain_chunk_texts(&mut updates);
     assert!(
         texts.iter().any(|t| t == "permission:allow_once"),
