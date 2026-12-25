@@ -261,28 +261,38 @@ pub async fn run(socket: &Path, command: Command) -> Result<(), CliError> {
 
 /// `tess audit verify`：重算哈希链 → stdout 报告；断链 / IO 失败 →
 /// [`CliError::Audit`]（main：exit 1；完整 → exit 0）。
+///
+/// Fix round Minor 8：无 `unreachable!()`——CLI  panic 是糟糕的失败模式。
+/// 每个 (broken_at, reason) 组合都有正当的输出 + 退出码路径；
+/// (Some, None) 走泛化 reason 兜底（verify_chain 今天保证 broken 必带
+/// reason——此臂是防御性兜底，不是不变量断言）。
 fn verify_audit(path: &Path) -> Result<(), CliError> {
     let report = protocol::audit_v2::verify_chain(path)
         .map_err(|e| CliError::Audit(path.to_path_buf(), e.to_string()))?;
-    let intact = report.broken_at.is_none() && report.reason.is_none();
-    match (&report.broken_at, &report.reason) {
-        (None, None) => println!(
-            "audit: intact (verified {}, legacy {})",
-            report.verified, report.legacy_records
-        ),
-        (Some(seq), Some(reason)) => println!("audit: BROKEN at seq {seq}: {reason}"),
-        (None, Some(reason)) => println!("audit: BROKEN (no seq): {reason}"),
-        (Some(_), None) => unreachable!("verify_chain 保证 broken 必带 reason"),
-    }
-    if intact {
-        Ok(())
-    } else {
-        let detail = match (&report.broken_at, &report.reason) {
-            (Some(seq), Some(reason)) => format!("chain broken at seq {seq}: {reason}"),
-            (_, Some(reason)) => reason.clone(),
-            _ => unreachable!(),
-        };
-        Err(CliError::Audit(path.to_path_buf(), detail))
+    let detail: Option<String> = match (&report.broken_at, &report.reason) {
+        (None, None) => {
+            println!(
+                "audit: intact (verified {}, legacy {})",
+                report.verified, report.legacy_records
+            );
+            None
+        }
+        (Some(seq), Some(reason)) => {
+            println!("audit: BROKEN at seq {seq}: {reason}");
+            Some(format!("chain broken at seq {seq}: {reason}"))
+        }
+        (None, Some(reason)) => {
+            println!("audit: BROKEN (no seq): {reason}");
+            Some(reason.clone())
+        }
+        (Some(seq), None) => {
+            println!("audit: BROKEN at seq {seq}（无 reason）");
+            Some(format!("chain broken at seq {seq}"))
+        }
+    };
+    match detail {
+        None => Ok(()),
+        Some(detail) => Err(CliError::Audit(path.to_path_buf(), detail)),
     }
 }
 

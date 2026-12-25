@@ -432,10 +432,10 @@ async fn injection_refused_when_audit_write_fails_and_no_residue() {
     let _temp = TempFiles(temp);
 
     // 只读化（r-x：可读不可写）。
-    std::fs::permissions(&audit_dir, std::fs::Permissions::from_mode(0o555));
+    std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o555));
     if std::fs::File::create(audit_dir.join("probe")).is_ok() {
         let _ = std::fs::remove_file(audit_dir.join("probe"));
-        std::fs::permissions(&audit_dir, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o755));
         eprintln!("SKIP: 以 root 运行——只读目录不阻止写入，fail-closed 无法钉扎");
         return;
     }
@@ -469,7 +469,7 @@ async fn injection_refused_when_audit_write_fails_and_no_residue() {
     }
 
     // 恢复可写：链从 genesis 干净延续（失败写不留 seq 空洞 / 半态）。
-    std::fs::permissions(&audit_dir, std::fs::Permissions::from_mode(0o755));
+    std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o755));
     match ipc
         .request(IpcRequest::ListPendingApprovals)
         .await

@@ -29,7 +29,7 @@
 //!
 //! 脱敏先于哈希（明文 secret 永不落盘）；ToolCall 只记工具名 + 200 字符
 //! 参数摘要（`crate::audit::truncate_args_summary` 边界维持），绝不携带
-//! 输出内容；[`AuditPayload::Injection::exit_code`] 请求时恒 `None`
+//! 输出内容；[`InjectionPayload::exit_code`] 请求时恒 `None`
 //! （字段前向兼容：Phase 2+ 回填退出码）。`agent_id` / `session_id` /
 //! `pane_id` 为身份关联字段，不脱敏（与 Phase 0 一致）。
 
@@ -72,48 +72,71 @@ pub enum AuditKind {
     PermissionDecision,
 }
 
+/// 注入载荷（命名 struct：支持 `deny_unknown_fields`——fix round Minor 2。
+/// serde 不支持枚举 struct 变体携带该属性；tuple 变体包裹命名 struct
+/// 与之**线等价**：`{"injection": {...}}`，字段序 = 声明序）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InjectionPayload {
+    /// 请求注入的命令文本（已脱敏）。
+    pub command: String,
+    /// 退出码（前向兼容：请求时恒 None，Phase 2+ 回填）。
+    pub exit_code: Option<i32>,
+    /// 工作目录（前向兼容：当前恒 None）。
+    pub cwd: Option<String>,
+    /// 用户决策：`None` = pending；`Some(_)` = 已决策（历史语义遗留，
+    /// v2 决策走 [`PermissionDecisionPayload`]）。
+    pub decision: Option<ApprovalDecision>,
+}
+
+/// 工具调用载荷：只记工具名 + 参数摘要（200 字符截断边界维持），绝不
+/// 携带输出内容（§9.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallPayload {
+    /// 工具名（如 `terminal.read_scrollback`）。
+    pub tool: String,
+    /// 参数摘要（已脱敏；`key=value` 对，截断至 200 字符）。
+    pub args: String,
+}
+
+/// 权限决策载荷（bridge `resolve`）。`action` = 被决策的命令文本
+/// （已脱敏——继承 Phase 0 命令文本策略）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionDecisionPayload {
+    /// 审批 id（[`crate::bridge::ApprovalId`] 线格式 u64）。
+    pub approval_id: u64,
+    /// 用户决策。
+    pub decision: ApprovalDecision,
+    /// 被决策的命令文本（已脱敏）。
+    pub action: String,
+}
+
 /// 审计载荷（与 [`AuditKind`] 对应的字段集）。serde 外部标签：
-/// `{"injection": {...}}` / `{"tool_call": {...}}` / `{"permission_decision": {...}}`。
+/// `{"injection": {...}}` / `{"tool_call": {...}}` / `{"permission_decision": {...}}`
+/// ——tuple 变体包裹命名 struct 与 struct 变体**线等价**（同一 JSON），
+/// 命名 struct 支持 `deny_unknown_fields`（fix round Minor 2：载荷内未知
+/// 字段 → 解析拒绝，与 [`AuditRecordV2`] 同一夹带面闭合）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditPayload {
-    /// 注入记录。`exit_code` 请求时恒 `None`（字段前向兼容，Phase 2+ 回填）。
-    Injection {
-        /// 请求注入的命令文本（已脱敏）。
-        command: String,
-        /// 退出码（前向兼容：请求时恒 None）。
-        exit_code: Option<i32>,
-        /// 工作目录（前向兼容：当前恒 None）。
-        cwd: Option<String>,
-        /// 用户决策：`None` = pending；`Some(_)` = 已决策（历史语义遗留，
-        /// v2 决策走 [`AuditPayload::PermissionDecision`]）。
-        decision: Option<ApprovalDecision>,
-    },
-    /// 工具调用记录：只记工具名 + 参数摘要（200 字符截断边界维持），
-    /// 绝不携带输出内容（§9.2）。
-    ToolCall {
-        /// 工具名（如 `terminal.read_scrollback`）。
-        tool: String,
-        /// 参数摘要（已脱敏；`key=value` 对，截断至 200 字符）。
-        args: String,
-    },
-    /// 权限决策记录（bridge `resolve`）。`action` = 被决策的命令文本
-    /// （已脱敏——继承 Phase 0 命令文本策略）。
-    PermissionDecision {
-        /// 审批 id（[`crate::bridge::ApprovalId`] 线格式 u64）。
-        approval_id: u64,
-        /// 用户决策。
-        decision: ApprovalDecision,
-        /// 被决策的命令文本（已脱敏）。
-        action: String,
-    },
+    /// 注入记录（[`InjectionPayload`]）。
+    Injection(InjectionPayload),
+    /// 工具调用记录（[`ToolCallPayload`]）。
+    ToolCall(ToolCallPayload),
+    /// 权限决策记录（[`PermissionDecisionPayload`]）。
+    PermissionDecision(PermissionDecisionPayload),
 }
 
 /// 单条 v2 审计记录。字段序 = canonical 哈希字段序（声明序，文档钉扎）。
 /// `pub` 字段 + `Deserialize`：验证器（[`verify_chain`]）与 CLI（`tess audit
 /// tail`）需要程序化读取；完整性由 [`record_hash`] 重算保证，字段公开
 /// 不构成伪造面（验证器不信任字段、只信任重算哈希）。
+/// `deny_unknown_fields`（fix round Minor 2）：未知字段 → 解析拒绝——
+/// 未覆盖数据不随"完整"记录搭载（哈希重算只覆盖声明字段）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditRecordV2 {
     /// 链序号（1 起，单调递增；跨文件延续）。
     pub seq: u64,
@@ -241,7 +264,13 @@ impl Redactor {
                 },
                 RedactionRule {
                     name: "github_token",
-                    regex: Regex::new(r"ghp_[A-Za-z0-9]{36}").expect("github_token 正则静态合法"),
+                    // Fix round Minor 4：classic gh{p,o,u,s,r}_（≥36 位；
+                    // 更长亦完整脱敏，无尾部残留）+ fine-grained
+                    // github_pat_（≥20 位 alnum/下划线）。
+                    regex: Regex::new(
+                        r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})",
+                    )
+                    .expect("github_token 正则静态合法"),
                 },
                 RedactionRule {
                     name: "jwt",
@@ -278,30 +307,19 @@ impl Redactor {
     /// agent_id / session_id / pane_id 不脱敏——关联用途，见模块文档）。
     fn redact_payload(&self, payload: AuditPayload) -> AuditPayload {
         match payload {
-            AuditPayload::Injection {
-                command,
-                exit_code,
-                cwd,
-                decision,
-            } => AuditPayload::Injection {
-                command: self.redact(&command),
-                exit_code,
-                cwd,
-                decision,
-            },
-            AuditPayload::ToolCall { tool, args } => AuditPayload::ToolCall {
-                tool: self.redact(&tool),
-                args: self.redact(&args),
-            },
-            AuditPayload::PermissionDecision {
-                approval_id,
-                decision,
-                action,
-            } => AuditPayload::PermissionDecision {
-                approval_id,
-                decision,
-                action: self.redact(&action),
-            },
+            AuditPayload::Injection(mut p) => {
+                p.command = self.redact(&p.command);
+                AuditPayload::Injection(p)
+            }
+            AuditPayload::ToolCall(mut p) => {
+                p.tool = self.redact(&p.tool);
+                p.args = self.redact(&p.args);
+                AuditPayload::ToolCall(p)
+            }
+            AuditPayload::PermissionDecision(mut p) => {
+                p.action = self.redact(&p.action);
+                AuditPayload::PermissionDecision(p)
+            }
         }
     }
 }
@@ -620,8 +638,9 @@ pub struct ChainReport {
 /// - 空行跳过（宽容）；
 /// - legacy 行（无 seq）：v2 段之前 = legacy 前缀计数；v2 段之后 = 结构
 ///   违规（broken_at = None，reason 非空）；
-/// - v2 行：首条必须 seq == 1 且 prev_hash = genesis；后续 seq == 前驱 +1、
-///   prev_hash == 前驱 hash、重算哈希 == 存储哈希；
+/// - v2 行：**每条**（含首条）重算哈希 == 存储哈希；首条另须 seq == 1 且
+///   prev_hash = genesis；后续另须 seq == 前驱 +1、prev_hash == 前驱 hash；
+///   未知字段 → 解析拒绝（`deny_unknown_fields`，按畸形记录报告）；
 /// - 不可解析行（撕裂/损坏）：broken_at = 最后合法 seq + 1；
 /// - **首条违规即停**（first violation wins）。
 pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainReport> {
@@ -665,11 +684,27 @@ pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainReport> {
                 break;
             }
         };
+        // Fix round Critical 1：哈希重算对**每条** v2 记录执行（含首条）
+        // ——否则篡改首条 payload 而保持存储哈希可逃过检出（后续记录
+        // prev_hash 链接的正是未变的存储哈希，链报告"完整"）。
+        let hash_mismatch = record_hash(
+            record.seq,
+            &record.ts,
+            &record.agent_id,
+            record.session_id.as_deref(),
+            record.pane_id.as_deref(),
+            &record.kind,
+            &record.payload,
+            &record.prev_hash,
+        ) != record.hash;
+
         let violation = if !seen_v2 {
             if record.seq != 1 {
                 Some(format!("首条记录 seq 必须为 1，实际 {}", record.seq))
             } else if record.prev_hash != GENESIS_HASH {
                 Some("首条记录 prev_hash 必须为 genesis（\"0\"*64）".to_owned())
+            } else if hash_mismatch {
+                Some("哈希不符（记录被篡改）".to_owned())
             } else {
                 None
             }
@@ -681,22 +716,10 @@ pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainReport> {
             ))
         } else if prev_hash.as_deref() != Some(record.prev_hash.as_str()) {
             Some("prev_hash 与前驱记录哈希不符".to_owned())
+        } else if hash_mismatch {
+            Some("哈希不符（记录被篡改）".to_owned())
         } else {
-            let recomputed = record_hash(
-                record.seq,
-                &record.ts,
-                &record.agent_id,
-                record.session_id.as_deref(),
-                record.pane_id.as_deref(),
-                &record.kind,
-                &record.payload,
-                &record.prev_hash,
-            );
-            if recomputed != record.hash {
-                Some("哈希不符（记录被篡改）".to_owned())
-            } else {
-                None
-            }
+            None
         };
         if let Some(reason) = violation {
             report.broken_at = Some(record.seq);

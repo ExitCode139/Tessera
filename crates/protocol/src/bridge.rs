@@ -26,7 +26,10 @@ use session::{PaneId, SessionBackend};
 
 use crate::ApprovalDecision;
 use crate::audit::truncate_args_summary;
-use crate::audit_v2::{AuditChainLog, AuditKind, AuditPayload};
+use crate::audit_v2::{
+    AuditChainLog, AuditKind, AuditPayload, InjectionPayload, PermissionDecisionPayload,
+    ToolCallPayload,
+};
 
 /// 单次审批请求的唯一标识：单个 [`ApprovalBridge`] 实例内单调递增（从 1 起）。
 /// 内值私有——防止伪造越界 id。
@@ -191,10 +194,10 @@ impl ApprovalBridge {
             // 同一约定；逐调用身份属 Phase 1）。
             None,
             pane,
-            AuditPayload::ToolCall {
+            AuditPayload::ToolCall(ToolCallPayload {
                 tool: tool.to_owned(),
                 args: truncate_args_summary(args_summary),
-            },
+            }),
         )
     }
 
@@ -232,14 +235,14 @@ impl ApprovalBridge {
             &record.agent,
             record.session.as_deref(),
             Some(&record.pane),
-            AuditPayload::Injection {
+            AuditPayload::Injection(InjectionPayload {
                 command: record.text.clone(),
                 // 前向兼容字段：请求时恒 None（exit_code 回填属 Phase 2+）。
                 exit_code: None,
                 cwd: None,
                 // pending 语义：决策经 PermissionDecision 记录承载。
                 decision: None,
-            },
+            }),
         )?;
         self.next_id += 1;
         let id = ApprovalId(self.next_id);
@@ -284,11 +287,11 @@ impl ApprovalBridge {
                 &record.agent,
                 record.session.as_deref(),
                 Some(&record.pane),
-                AuditPayload::PermissionDecision {
+                AuditPayload::PermissionDecision(PermissionDecisionPayload {
                     approval_id: id.as_u64(),
                     decision,
                     action: record.text.clone(),
-                },
+                }),
             ) {
                 Ok(()) => record.pane.clone(),
                 Err(e) => {

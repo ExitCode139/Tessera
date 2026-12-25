@@ -36,7 +36,9 @@ use std::time::UNIX_EPOCH;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
-use protocol::audit_v2::{AuditChainLog, AuditKind, AuditPayload};
+use protocol::audit_v2::{
+    AuditChainLog, AuditKind, AuditPayload, InjectionPayload, ToolCallPayload,
+};
 use protocol::ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, ServeOptions};
 use session::{PaneId, SessionBackend};
 
@@ -419,10 +421,10 @@ fn seed_audit_chain(path: &Path, count: usize) {
             TEST_AGENT,
             None,
             None,
-            AuditPayload::ToolCall {
+            AuditPayload::ToolCall(ToolCallPayload {
                 tool: "session.list".to_owned(),
                 args: format!("i={i}"),
-            },
+            }),
         )
         .expect("log record");
     }
@@ -465,12 +467,12 @@ fn audit_verify_tampered_chain_exits_one() {
                 TEST_AGENT,
                 None,
                 None,
-                AuditPayload::Injection {
+                AuditPayload::Injection(InjectionPayload {
                     command: cmd.to_owned(),
                     exit_code: None,
                     cwd: None,
                     decision: None,
-                },
+                }),
             )
             .expect("log record");
         }
@@ -502,6 +504,62 @@ fn audit_verify_tampered_chain_exits_one() {
     assert!(
         stdout.contains("BROKEN at seq 2"),
         "应精确报告 broken seq：{stdout}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Fix round Critical 1 镜像：**首条**记录篡改 → exit 1（端到端契约——
+/// 伪造的最旧记录必须被 CLI 验证器捕获；机制钉扎见 protocol 层
+/// tests/audit_v2.rs `verify_detects_tampered_first_record_payload`）。
+#[test]
+fn audit_verify_tampered_first_record_exits_one() {
+    let path = audit_temp_path("verify-tamper-first");
+    {
+        let mut log = AuditChainLog::open_file(&path).expect("open audit chain");
+        for cmd in ["alpha", "bravo", "charlie"] {
+            log.log(
+                AuditKind::Injection,
+                TEST_AGENT,
+                None,
+                None,
+                AuditPayload::Injection(InjectionPayload {
+                    command: cmd.to_owned(),
+                    exit_code: None,
+                    cwd: None,
+                    decision: None,
+                }),
+            )
+            .expect("log record");
+        }
+    }
+    // 篡改首条记录 payload（不重算哈希；seq/prev_hash/hash 保持原样）。
+    let text = std::fs::read_to_string(&path).expect("read");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut v: serde_json::Value = serde_json::from_str(&lines[0]).expect("parse");
+    v["payload"]["injection"]["command"] = serde_json::json!("TAMPERED");
+    lines[0] = serde_json::to_string(&v).expect("ser");
+    std::fs::write(&path, lines.join("\n") + "\n").expect("write tampered");
+
+    let out = tess()
+        .args([
+            "audit",
+            "verify",
+            "--file",
+            path.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("二进制应可启动");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "首条篡改应 exit 1：{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("BROKEN at seq 1"),
+        "应精确报告 broken seq 1：{stdout}"
     );
 
     let _ = std::fs::remove_file(&path);

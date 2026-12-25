@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 
 use protocol::ApprovalDecision;
 use protocol::audit_v2::{
-    AuditChainLog, AuditKind, AuditPayload, AuditRecordV2, LEGACY_AUDIT_FILENAME, Redactor,
-    record_hash, tail_records, verify_chain,
+    AuditChainLog, AuditKind, AuditPayload, AuditRecordV2, InjectionPayload, LEGACY_AUDIT_FILENAME,
+    PermissionDecisionPayload, Redactor, ToolCallPayload, record_hash, tail_records, verify_chain,
 };
 
 // ---------------------------------------------------------------------------
@@ -72,19 +72,19 @@ fn sha256_hex(data: &str) -> String {
 }
 
 fn injection_payload(command: &str) -> AuditPayload {
-    AuditPayload::Injection {
+    AuditPayload::Injection(InjectionPayload {
         command: command.to_owned(),
         exit_code: None,
         cwd: None,
         decision: None,
-    }
+    })
 }
 
 fn tool_call_payload(tool: &str, args: &str) -> AuditPayload {
-    AuditPayload::ToolCall {
+    AuditPayload::ToolCall(ToolCallPayload {
         tool: tool.to_owned(),
         args: args.to_owned(),
-    }
+    })
 }
 
 /// 构造合法 v2 记录（hash 经 [`record_hash`] 计算——测试不重复实现哈希）。
@@ -306,6 +306,39 @@ fn redact_builtins_covers_all_secret_patterns() {
     assert_eq!(r.redact("ghp_short"), "ghp_short");
 }
 
+/// Fix round Minor 4：GitHub token 脱敏覆盖全部官方前缀——classic
+/// gh{p,o,u,s,r}_（≥36 位；>36 位亦完整脱敏，无尾部残留）+ fine-grained
+/// `github_pat_`（≥20 位）；非 token 对照不命中。
+#[test]
+fn github_token_redaction_covers_all_prefixes() {
+    let r = Redactor::with_builtins();
+    // classic 全前缀（ghp/gho/ghu/ghs/ghr）+ 36 位。
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        let tok = format!("{}{}", prefix, "123456789012345678901234567890123456");
+        assert_eq!(
+            r.redact(&format!("token={tok}")),
+            "token=[REDACTED:github_token]",
+            "classic 前缀 {prefix} 应命中"
+        );
+    }
+    // >36 位：完整脱敏（旧规则恰 36 位只匹配前 36，尾部残留磁盘）。
+    let long = format!("ghp_{}", "Z".repeat(50));
+    assert_eq!(r.redact(&long), "[REDACTED:github_token]");
+    // fine-grained PAT（github_pat_ + ≥20 位 alnum/下划线）。
+    let fine = format!("github_pat_{}", "AbCdEfGhIjKlMnOpQrStUvWxYz");
+    assert_eq!(r.redact(&fine), "[REDACTED:github_token]");
+    // 多命中：classic + fine-grained 各自独立替换。
+    assert_eq!(
+        r.redact(&format!("{long} {fine}")),
+        "[REDACTED:github_token] [REDACTED:github_token]"
+    );
+    // 负例：短 near-miss 不命中（长度守卫）。
+    assert_eq!(r.redact("github_pat_short"), "github_pat_short");
+    // 负例：未知前缀不命中（ghx_ 非官方前缀）。
+    let unknown = format!("ghx_{}", "123456789012345678901234567890123456");
+    assert_eq!(r.redact(&unknown), unknown);
+}
+
 #[test]
 fn log_redacts_secrets_before_hashing() {
     let tmp = TempDir::new("redact-log");
@@ -359,11 +392,11 @@ fn open_file_chain_basics() {
         "agent-a",
         Some("s-1"),
         Some("p1"),
-        AuditPayload::PermissionDecision {
+        AuditPayload::PermissionDecision(PermissionDecisionPayload {
             approval_id: 1,
             decision: ApprovalDecision::Approve,
             action: "ls\n".to_owned(),
-        },
+        }),
     )
     .expect("log 2");
 
@@ -650,6 +683,115 @@ fn verify_detects_tampered_payload() {
         report.reason
     );
     assert_eq!(report.verified, 1, "verified 只计断点前完整记录");
+}
+
+/// Fix round Critical 1：**首条** v2 记录篡改（payload 改写，seq/prev_hash/
+/// hash 字段保持原样）必须被检出。旧验证器首条只查 seq/prev_hash、跳过
+/// 哈希重算——伪造的最旧记录可随"完整"链通过（后续记录 prev_hash 链接
+/// 的正是未变的存储哈希）。
+#[test]
+fn verify_detects_tampered_first_record_payload() {
+    let tmp = TempDir::new("tamper-first");
+    let path = tmp.path().join("chain.jsonl");
+    let mut log = AuditChainLog::open_file(&path).expect("open_file");
+    for cmd in ["alpha", "bravo", "charlie"] {
+        log.log(
+            AuditKind::Injection,
+            "a",
+            None,
+            None,
+            injection_payload(cmd),
+        )
+        .expect("log");
+    }
+    // 篡改首条记录 payload（不重算哈希）。
+    let mut lines = read_lines(&path);
+    let mut v: Value = serde_json::from_str(&lines[0]).expect("parse");
+    v["payload"]["injection"]["command"] = json!("TAMPERED");
+    lines[0] = serde_json::to_string(&v).expect("ser");
+    std::fs::write(&path, lines.join("\n") + "\n").expect("write tampered");
+
+    let report = verify_chain(&path).expect("verify");
+    assert_eq!(
+        report.broken_at,
+        Some(1),
+        "首条篡改 → broken_at = 1: {report:?}"
+    );
+    assert!(
+        report.reason.as_deref().is_some_and(|r| r.contains("哈希")),
+        "reason 指向哈希不符: {:?}",
+        report.reason
+    );
+    assert_eq!(report.verified, 0, "首条即违规点 → verified 0");
+}
+
+/// Fix round Minor 2：记录携带未知字段 = 数据夹带面（哈希重算只覆盖
+/// 声明字段——未覆盖数据可随"完整"记录搭载）。`deny_unknown_fields` →
+/// 解析拒绝 → 按畸形记录报告（broken_at = 该记录 seq）。
+#[test]
+fn verify_rejects_unknown_field_in_record() {
+    let tmp = TempDir::new("unknown-field");
+    let path = tmp.path().join("chain.jsonl");
+    let mut log = AuditChainLog::open_file(&path).expect("open_file");
+    for cmd in ["alpha", "bravo", "charlie"] {
+        log.log(
+            AuditKind::Injection,
+            "a",
+            None,
+            None,
+            injection_payload(cmd),
+        )
+        .expect("log");
+    }
+    // 第二条记录夹带未知字段（其余字段与存储 hash 不变）。
+    let mut lines = read_lines(&path);
+    let mut v: Value = serde_json::from_str(&lines[1]).expect("parse");
+    v["smuggled"] = json!("payload riding inside an intact record");
+    lines[1] = serde_json::to_string(&v).expect("ser");
+    std::fs::write(&path, lines.join("\n") + "\n").expect("write");
+
+    let report = verify_chain(&path).expect("verify");
+    assert_eq!(
+        report.broken_at,
+        Some(2),
+        "未知字段 → 记录按畸形拒绝: {report:?}"
+    );
+    assert!(report.reason.is_some(), "reason 应说明解析拒绝");
+    assert_eq!(report.verified, 1, "verified 只计断点前完整记录");
+}
+
+/// Fix round Minor 2（尾行面）：尾行记录携带未知字段 → `open_file`
+/// fail-closed Err（拒绝续链——与损坏尾行同一语义）。
+#[test]
+fn open_file_rejects_unknown_field_tail() {
+    let tmp = TempDir::new("unknown-field-tail");
+    let path = tmp.path().join("chain.jsonl");
+    let mut log = AuditChainLog::open_file(&path).expect("open_file");
+    log.log(
+        AuditKind::Injection,
+        "a",
+        None,
+        None,
+        injection_payload("alpha"),
+    )
+    .expect("log");
+    drop(log);
+
+    let mut lines = read_lines(&path);
+    let mut v: Value = serde_json::from_str(&lines[0]).expect("parse");
+    v["smuggled"] = json!("x");
+    lines[0] = serde_json::to_string(&v).expect("ser");
+    std::fs::write(&path, lines.join("\n") + "\n").expect("write");
+
+    let err = match AuditChainLog::open_file(&path) {
+        Ok(_) => panic!("未知字段尾行 → 应 fail-closed 拒绝"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::InvalidData,
+        "应为 InvalidData（损坏尾行语义）: {err:?}"
+    );
 }
 
 #[test]
