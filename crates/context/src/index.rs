@@ -91,7 +91,10 @@ pub struct FileMeta {
 }
 
 /// 仓库状态（现场 git 查询——无缓存，Review Focus #4 诚实性）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// serde（T5）：JointEvent 归档 sidecar 消费。`dirty` 为 `Vec<PathBuf>`——
+/// serde 要求 UTF-8 路径（非 UTF-8 路径归档诚实失败，不静默丢失）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepoState {
     /// 当前分支（detached → `"HEAD"`；空仓库 → 空串）。
     pub branch: String,

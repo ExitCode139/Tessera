@@ -84,6 +84,8 @@ fn tool_call_payload(tool: &str, args: &str) -> AuditPayload {
     AuditPayload::ToolCall(ToolCallPayload {
         tool: tool.to_owned(),
         args: args.to_owned(),
+        // T5：默认无 budget-exceeded 注记（None → 线字节缺席——旧记录兼容）。
+        budget_exceeded: None,
     })
 }
 
@@ -1004,4 +1006,54 @@ fn tail_records_returns_last_n_chronological() {
 #[test]
 fn legacy_filename_constant() {
     assert_eq!(LEGACY_AUDIT_FILENAME, "audit.jsonl");
+}
+
+// ---------------------------------------------------------------------------
+// T5/D15：budget_exceeded 注记的 additive 线兼容（R22）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn budget_exceeded_field_is_additive_wire_compatible() {
+    // （一）None → 字段缺席：序列化 JSON 与旧版（无字段）**逐字节一致**
+    // ——canonical_record_json 经 payload serde 序列化 → 旧记录哈希重算不变。
+    let plain = ToolCallPayload {
+        tool: "session.list".to_owned(),
+        args: "pane=pane-1".to_owned(),
+        budget_exceeded: None,
+    };
+    let plain_json = serde_json::to_string(&plain).expect("serialize");
+    assert!(
+        !plain_json.contains("budget_exceeded"),
+        "None 注记不得携带字段（skip_serializing_if）：{plain_json}"
+    );
+    // 旧版线形态精确等价（字段序 = 结构声明序：tool, args）。
+    assert_eq!(
+        plain_json,
+        r#"{"tool":"session.list","args":"pane=pane-1"}"#
+    );
+
+    // （二）Some(true) → 注记在场。
+    let annotated = ToolCallPayload {
+        tool: "context.assemble".to_owned(),
+        args: "layer=Static".to_owned(),
+        budget_exceeded: Some(true),
+    };
+    let annotated_json = serde_json::to_string(&annotated).expect("serialize");
+    assert!(
+        annotated_json.contains(r#""budget_exceeded":true"#),
+        "Some(true) 注记应在场：{annotated_json}"
+    );
+
+    // （三）旧记录（无字段）→ serde(default) 容错解析为 None。
+    let legacy_line = r#"{"tool":"index.files","args":"glob=*.rs"}"#;
+    let parsed: ToolCallPayload = serde_json::from_str(legacy_line).expect("parse legacy");
+    assert_eq!(parsed.budget_exceeded, None, "旧记录无字段 → None");
+    assert_eq!(parsed.tool, "index.files");
+
+    // （四）deny_unknown_fields 维持：注记字段名拼错 → 拒绝（防伪造通道）。
+    let bogus = r#"{"tool":"t","args":"a","budgetExceeded":true}"#;
+    assert!(
+        serde_json::from_str::<ToolCallPayload>(bogus).is_err(),
+        "未知字段应被 deny_unknown_fields 拒绝"
+    );
 }

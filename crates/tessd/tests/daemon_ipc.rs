@@ -130,13 +130,16 @@ async fn setup(allow_injection: bool) -> Harness {
             Box::new(backend),
             AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
-                allow_injection,
+                // T5：注入门单一来源（ToolPolicy）。
+                tool_policy: protocol::ipc::ToolPolicy::new(allow_injection),
                 agent: TEST_AGENT.to_owned(),
                 scrollback: Some(scrollback),
                 // T3：索引/联合事件源不接线（None → 结构化错误）。
                 index: None,
                 joint: None,
                 agents: None,
+                // T5：上下文源不接线。
+                context: None,
             },
         )
         .expect("serve IPC server");
@@ -184,9 +187,15 @@ async fn hello_reports_protocol_version_and_injection_flag() {
         IpcResponse::Hello {
             version,
             allow_injection,
+            tool_groups,
         } => {
             assert_eq!(version, IPC_PROTOCOL_VERSION);
             assert!(!allow_injection);
+            // T5：默认策略无 opt-in 组（R21——index.* 移入 opt-in）。
+            assert!(
+                tool_groups.is_empty(),
+                "默认 Hello 无 opt-in 组：{tool_groups:?}"
+            );
         }
         other => panic!("expected Hello, got {other:?}"),
     }

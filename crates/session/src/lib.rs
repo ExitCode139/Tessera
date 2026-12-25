@@ -40,6 +40,11 @@ pub enum SessionEvent {
     /// pane 销毁（如 shell 退出）。pane 生命周期事件属最小契约集
     /// （设计文档 §3.3：事件流含创建/退出）。
     PaneDestroyed { pane: PaneId },
+    /// 上下文告警（T5/D15）：token 预算截断等诚实降级信号。daemon 上下文
+    /// 源（`tessd`）经 [`crate::bus::EventBus`] 发布；消费方（scrollback
+    /// collector / blocks 处理器）**忽略**——告警面向订阅观测面（日志/测试），
+    /// 不进入存储管线。additive 变体（R22 精神：不破坏既有事件语义）。
+    ContextWarning { message: String },
 }
 
 /// 会话后端最小契约。

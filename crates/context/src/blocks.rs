@@ -143,6 +143,8 @@ impl BlockAssembler {
             SessionEvent::CommandBlock { .. } => Vec::new(),
             // pane 销毁：发出未标记累积（退化块），避免丢失。
             SessionEvent::PaneDestroyed { .. } => self.flush_unstructured().into_iter().collect(),
+            // T5：上下文告警（预算截断等）——非块边界信号，忽略。
+            SessionEvent::ContextWarning { .. } => Vec::new(),
         }
     }
 

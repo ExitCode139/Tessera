@@ -46,6 +46,7 @@
 //! IPC 协议版本与 `allow_injection`——MCP server 据此门控工具注册
 //! （brief §9.5：注册以**守护进程**的 flag 为准，而非代理自身的 flag）。
 
+use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 #[cfg(windows)]
@@ -148,6 +149,21 @@ pub enum IpcRequest {
     /// task 串行语义不可被长任务阻塞）。审计内容边界（§9.2 保守）：
     /// prompt 文本**不进**工具调用审计（args 只携带 id）。
     AgentPrompt { id: String, text: String },
+    /// 上下文组装（T5；MCP `context.assemble { layer }` + 静态 resource
+    /// `tessera://context/static` 同源臂——D16 双通道）。`layer` 判别静态/
+    /// 动态层。经 [`ServeOptions::context`]（[`ContextSource`]；未配置 →
+    /// 结构化错误，**审计仍写**——fail-closed P4 含错误路径）。D15 预算：
+    /// 源侧强制（[`ContextSource::assemble`] 返回 `truncated`）；dispatch
+    /// 把截断标记写入 v2 ToolCall 审计注记（`budget_exceeded`）。
+    ContextAssemble { layer: ContextLayerDto },
+    /// 会话归档（T5；MCP `context.archive`——持久层）。源侧写盘（markdown +
+    /// sidecar jsonl）→ [`IpcResponse::ContextArchived`]。审计先于盘写
+    /// （fail-closed：审计写失败 → 无盘写、诚实错误）。
+    ContextArchive,
+    /// 归档恢复（T5；MCP `context.restore { path }`）。`path` = 归档 sidecar
+    /// （或其父目录——源侧归一）。完整性校验经源侧 sha256 锚（库 API 语义；
+    /// path-only 调用方的锚 = 文件自洽——见 task-5-report 诚实边界）。
+    ContextRestore { path: String },
 }
 
 /// 索引查询类型（[`IpcRequest::IndexQuery`] 判别；T3）。
@@ -166,8 +182,16 @@ pub enum IndexQueryKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
-    /// Hello 握手响应。
-    Hello { version: u32, allow_injection: bool },
+    /// Hello 握手响应。`tool_groups`（T5，additive——R22 版本保持 2）=
+    /// 守护进程 [`ToolPolicy`] 的 opt-in 组（Core 隐含不传达；MCP server
+    /// 据此门控 index.* / context.archive/restore 注册）。`serde(default)`：
+    /// 旧 daemon（无字段）→ 空集（容错读取）。
+    Hello {
+        version: u32,
+        allow_injection: bool,
+        #[serde(default)]
+        tool_groups: Vec<ToolGroup>,
+    },
     /// [`IpcRequest::ListSessions`] 成功：pane 列表。
     Panes { panes: Vec<String> },
     /// [`IpcRequest::ReadScrollback`] 成功：scrollback 行 + 诚实截断标记
@@ -220,6 +244,23 @@ pub enum IpcResponse {
     /// [`IpcRequest::AgentPrompt`] 成功（T4B）：prompt 请求已接受（异步——
     /// 执行归宿主常驻任务；本响应不等待 prompt 完成）。
     AgentPromptAccepted,
+    /// [`IpcRequest::ContextAssemble`] 成功（T5）：组装切片（D15 预算已在
+    /// 源侧强制——`slice.truncated` 诚实标记透传；MCP resource 与
+    /// `context.assemble` 工具同源等价）。
+    ContextAssembled { slice: AssembledSliceDto },
+    /// [`IpcRequest::ContextArchive`] 成功（T5）：归档引用（sidecar 路径 +
+    /// sha256 + 计数——MCP `context.archive` 透传）。
+    ContextArchived { archive: ArchiveRefDto },
+    /// [`IpcRequest::ContextRestore`] 成功（T5）：恢复上下文（计数 +
+    /// blocks/joints；行预算封顶 [`fit_restored_response`]——自最旧丢弃，
+    /// 诚实 `truncated`，仿 [`IpcResponse::JointEventsResponse`]）。
+    ContextRestored {
+        block_count: u64,
+        event_count: u64,
+        blocks: Vec<CommandBlockDto>,
+        joints: Vec<JointEventDto>,
+        truncated: bool,
+    },
     /// 操作被拒绝 / 失败（消息说明原因）。畸形请求行亦回此变体
     /// （服务器继续服务，R7）。
     Error { message: String },
@@ -322,6 +363,10 @@ pub struct ServerHello {
     pub version: u32,
     /// 守护进程是否以 `--allow-injection` 启动（§9.5 门控依据）。
     pub allow_injection: bool,
+    /// 守护进程 [`ToolPolicy`] 的 opt-in 组（T5；MCP server 据此门控
+    /// index.* / context.archive/restore 注册——R21 行为变更的握手承载）。
+    /// `serde(default)`：旧 daemon 线（无字段）→ 空集（容错）。
+    pub tool_groups: Vec<ToolGroup>,
 }
 
 // ---------------------------------------------------------------------------
@@ -435,15 +480,18 @@ impl IpcClient {
         }
     }
 
-    /// Hello 握手：协议版本 + `allow_injection`（§9.5 门控依据）。
+    /// Hello 握手：协议版本 + `allow_injection`（§9.5 门控依据）+
+    /// `tool_groups`（T5 opt-in 组）。
     pub async fn hello(&self) -> Result<ServerHello, IpcError> {
         match self.request(IpcRequest::Hello).await? {
             IpcResponse::Hello {
                 version,
                 allow_injection,
+                tool_groups,
             } => Ok(ServerHello {
                 version,
                 allow_injection,
+                tool_groups,
             }),
             other => Err(IpcError::Protocol(format!(
                 "expected Hello response, got {other:?}"
@@ -459,9 +507,13 @@ impl IpcClient {
 /// [`IpcServer::serve`] 选项。
 #[derive(Clone)]
 pub struct ServeOptions {
-    /// §9.5：守护进程是否以 `--allow-injection` 启动。`false` →
-    /// [`IpcRequest::RequestInjection`] 一律拒绝（defense in depth）。
-    pub allow_injection: bool,
+    /// 工具策略（T5——**注入门单一来源**：原 `allow_injection` 字段并入
+    /// [`ToolPolicy::allow_injection`]；opt-in 组经 [`ToolPolicy::enabled`]
+    /// 承载，Hello 握手传达，MCP 侧据此门控注册）。
+    ///
+    /// 注：本字段为 trait object → `ServeOptions` 不再派生 `Debug`
+    /// （`dyn ScrollbackSource` 非 Debug；Clone 保留）。
+    pub tool_policy: ToolPolicy,
     /// 审计 `agent` 标签（工具调用记录 + bridge 注入记录共用）。
     /// 实例级标签——逐调用身份（peer credential）属 Phase 1。
     pub agent: String,
@@ -469,9 +521,6 @@ pub struct ServeOptions {
     /// store（[`SharedScrollbackStore`] 适配器——protocol 不认识具体 store
     /// 类型，经本 trait 解耦）。`None` → [`IpcRequest::ReadScrollback`]
     /// 返回结构化错误（源未配置；诚实报告，不伪造内容）。
-    ///
-    /// 注：本字段为 trait object → `ServeOptions` 不再派生 `Debug`
-    /// （`dyn ScrollbackSource` 非 Debug；Clone 保留）。
     pub scrollback: Option<Arc<dyn ScrollbackSource>>,
     /// 索引源（T3）：daemon 接线 `context::index::RepoIndex`（经 workspace_root
     /// 配置 + 适配器）。`None`（未配置 `--workspace`）→ 索引请求返回结构化
@@ -485,6 +534,12 @@ pub struct ServeOptions {
     /// （合法查询，零 agent）；[`IpcRequest::AgentStop`] /
     /// [`IpcRequest::AgentPrompt`] 返回结构化错误（控制操作无对象）。
     pub agents: Option<Arc<dyn AgentControlSource>>,
+    /// 上下文源（T5）：daemon 接线 `context::assemble::ContextAssembler` +
+    /// `context::scratch`（经 workspace 索引/联合事件/scrollback 存储）。
+    /// `None` → [`IpcRequest::ContextAssemble`] / [`IpcRequest::ContextArchive`]
+    /// / [`IpcRequest::ContextRestore`] 返回结构化错误（**审计仍写**——
+    /// fail-closed P4 含错误路径；诚实报告，不伪造内容）。
+    pub context: Option<Arc<dyn ContextSource>>,
 }
 
 /// Scrollback 读取结果（[`ScrollbackSource::read`] 返回）：行集 + 诚实
@@ -667,6 +722,147 @@ pub trait IndexSource: Send + Sync + 'static {
 pub trait JointSource: Send + Sync + 'static {
     /// 查询联合事件：`pane` 过滤 + `since`（摄入时刻，epoch 毫秒）过滤。
     fn query(&self, pane: Option<&str>, since_ms: Option<u64>) -> Vec<JointEventDto>;
+}
+
+// ---------------------------------------------------------------------------
+// T5：ToolPolicy（D17③/M2 门控层）+ 上下文线格式（DTO + 源 trait）
+// ---------------------------------------------------------------------------
+//
+// 设计（仿 T3 DTO + 源 trait 模式）：protocol 不依赖 context；线格式为本
+// crate 持有的 DTO；daemon（tessd）侧实现源 trait 并把 context 类型转换为
+// DTO。ToolPolicy 为 MCP 工具注册的**门控数据**（Hello 握手传达 opt-in 组；
+// `allow_injection` 为注入门单一来源——R21 行为变更：T3 ungated index.*
+// 移入 Index 组 opt-in）。
+
+/// 工具组（D17③/M2；Hello 握手 + MCP 注册门控）。serde snake_case 线格式：
+/// `"core"` / `"index"` / `"context_archive"`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolGroup {
+    /// 核心组：**恒注册**（Phase0 三工具中除 send_input + context.assemble +
+    /// context.joint_events——只读取用）。`Core` 不进 [`ToolPolicy::enabled`]
+    /// （隐含——[`ToolPolicy::allows`] 恒真）。
+    Core,
+    /// 索引组：`index.files` / `index.symbols` / `index.grep` /
+    /// `index.repo_state`（T3 工具——R21：T5 起 opt-in，daemon
+    /// `--tool-group index`）。
+    Index,
+    /// 上下文归档组：`context.archive` / `context.restore`（T5 持久层——
+    /// daemon `--tool-group context-archive`）。
+    ContextArchive,
+}
+
+/// 工具策略（MCP 工具注册门控；brief T5 接口钉扎）。
+///
+/// `enabled` = opt-in 组集合（`Core` 隐含不入集）；`allow_injection` =
+/// 注入门（**单一来源**——原 [`ServeOptions::allow_injection`] 并入本字段；
+/// daemon `--allow-injection` → [`ToolPolicy::new`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolPolicy {
+    /// opt-in 启用的工具组（`Core` 隐含——[`Self::allows`] 对 Core 恒真）。
+    pub enabled: HashSet<ToolGroup>,
+    /// 是否允许输入注入（§9.5 主门——send_input 注册 + IPC 层 defense in
+    /// depth 共用同一来源）。
+    pub allow_injection: bool,
+}
+
+impl ToolPolicy {
+    /// 默认策略（仅 Core + 可选注入门）：`--tool-group` 缺席时的基线。
+    pub fn new(allow_injection: bool) -> Self {
+        Self {
+            enabled: HashSet::new(),
+            allow_injection,
+        }
+    }
+
+    /// 追加一个 opt-in 组（builder；重复添加幂等——HashSet 语义）。
+    pub fn with_group(mut self, group: ToolGroup) -> Self {
+        self.enabled.insert(group);
+        self
+    }
+
+    /// 组 `group` 是否启用（`Core` 恒真——注册规则"Core 恒注册"）。
+    pub fn allows(&self, group: ToolGroup) -> bool {
+        group == ToolGroup::Core || self.enabled.contains(&group)
+    }
+
+    /// opt-in 组线形态（Hello `tool_groups` 载荷；排除 `Core`——隐含不
+    /// 传达；确定性排序：ContextArchive < Index，Debug 串序）。
+    pub fn opt_in_groups(&self) -> Vec<ToolGroup> {
+        let mut groups: Vec<ToolGroup> = self
+            .enabled
+            .iter()
+            .copied()
+            .filter(|g| *g != ToolGroup::Core)
+            .collect();
+        groups.sort_by_key(|g| format!("{g:?}"));
+        groups
+    }
+}
+
+/// 上下文层判别（[`IpcRequest::ContextAssemble`]；D16）。serde snake_case。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextLayerDto {
+    /// 静态层（AGENTS.md + 环境元数据——resource 主通道 + 工具兼容通道）。
+    Static,
+    /// 动态层（近期失败 → 相关符号/文件 JIT——工具通道 only，事件驱动）。
+    Dynamic,
+}
+
+/// 组装切片（线形态；对应 `context::assemble::AssembledSlice`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssembledSliceDto {
+    /// 文本载荷（markdown 渲染）。
+    pub text: String,
+    /// 估计 token 数（启发式——误差方向见 `context::assemble` 模块文档）。
+    pub tokens_estimate: u64,
+    /// `true` = 超预算截断（D15 诚实标记——dispatch 写审计注记）。
+    pub truncated: bool,
+    /// 警告（AGENTS.md 缺失/截断说明等）。
+    pub warnings: Vec<String>,
+}
+
+/// 归档引用（线形态；对应 `context::scratch::ArchiveRef`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveRefDto {
+    /// sidecar jsonl 路径（lossy String——非 UTF-8 路径诚实降级）。
+    pub path: String,
+    /// sidecar 字节 sha256（hex 小写）。
+    pub sha256: String,
+    /// 归档命令块数。
+    pub block_count: u64,
+    /// 归档联合事件数。
+    pub event_count: u64,
+}
+
+/// 恢复上下文载荷（[`ContextSource::restore`] 返回；dispatch 补计数 +
+/// 行预算封顶后组装 [`IpcResponse::ContextRestored`]）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoredContextDto {
+    /// 命令块（归档序）。
+    pub blocks: Vec<CommandBlockDto>,
+    /// 联合事件（归档序）。
+    pub joints: Vec<JointEventDto>,
+}
+
+/// 上下文源（T5）：daemon 侧实现（包装 `context::assemble::ContextAssembler`
+/// 与 `context::scratch` + workspace 索引/联合事件/scrollback 存储）。经
+/// [`ServeOptions::context`] 注入 IPC server。同步方法（锁临界区 = 组装/
+/// 归档 IO；无 await 持有——与 [`IndexSource`] 同一约定）。
+pub trait ContextSource: Send + Sync + 'static {
+    /// 组装一层上下文（layer 判别；D15 预算源侧强制——`truncated` 诚实）。
+    /// Err = 源失败（未配置 workspace / IO 等——dispatch 映射
+    /// [`IpcResponse::Error`]，**审计仍写**）。
+    fn assemble(&self, layer: ContextLayerDto) -> Result<AssembledSliceDto, String>;
+
+    /// 归档当前会话（blocks + joints → markdown + sidecar；返回引用）。
+    /// Err = 盘写失败等（dispatch 映射 [`IpcResponse::Error`]）。
+    fn archive(&self) -> Result<ArchiveRefDto, String>;
+
+    /// 恢复归档（`path` = sidecar 或其父目录；sha256 完整性校验源侧）。
+    /// Err = 路径无效/完整性失败/畸形（dispatch 映射 [`IpcResponse::Error`]）。
+    fn restore(&self, path: &str) -> Result<RestoredContextDto, String>;
 }
 
 /// IPC server：绑定端点（[`IpcServer::bind`]）后由 [`IpcServer::serve`]
@@ -870,7 +1066,8 @@ async fn dispatch(
     match req {
         IpcRequest::Hello => IpcResponse::Hello {
             version: IPC_PROTOCOL_VERSION,
-            allow_injection: opts.allow_injection,
+            allow_injection: opts.tool_policy.allow_injection,
+            tool_groups: opts.tool_policy.opt_in_groups(),
         },
         IpcRequest::ListSessions => {
             // P4：只读调用同样审计；fail-closed（审计失败 → 拒绝调用）。
@@ -930,8 +1127,10 @@ async fn dispatch(
             }
         }
         IpcRequest::RequestInjection { pane, text } => {
-            // §9.5 defense in depth：MCP 面未注册工具之外，IPC 层同样拒绝。
-            if !opts.allow_injection {
+            // §9.5 defense in depth：MCP 面未注册工具之外，IPC 层同样拒绝
+            // （门控单一来源 = ToolPolicy.allow_injection——T5 起经
+            // ServeOptions.tool_policy 承载）。
+            if !opts.tool_policy.allow_injection {
                 // Fix Round 1 item 1：被拒绝的注入尝试是安全相关事件——
                 // 拒绝**前**写 tool_call 审计（P4，与只读臂同一 fail-closed
                 // 次序：审计写失败 → 以审计错误拒绝）。args 摘要 = pane
@@ -1175,6 +1374,110 @@ async fn dispatch(
                 Err(msg) => IpcResponse::Error { message: msg },
             }
         }
+        // -------------------------------------------------------------------------
+        // T5：上下文臂（ContextAssemble / ContextArchive / ContextRestore）。
+        // 审计约定（R15 fail-closed + P4）：每臂响应前恰写一条 v2 ToolCall
+        // 记录——**错误路径亦审计**（源未配置/源 Err 皆然）。
+        // 次序注记（诚实文档）：assemble 臂"计算 → 审计 → 响应"——
+        // budget_exceeded 注记须截断结果已知（D15）；archive 臂"审计 → 盘写"
+        // ——审计写失败 → 无盘写（fail-closed）。
+        // -------------------------------------------------------------------------
+        IpcRequest::ContextAssemble { layer } => {
+            let summary = format!("layer={layer:?}");
+            let Some(source) = opts.context.as_deref() else {
+                // 源未配置：审计（plain）→ 错误（审计写失败 → 审计错误优先）。
+                if let Err(e) =
+                    bridge.log_tool_call(&opts.agent, "context.assemble", &summary, None)
+                {
+                    return IpcResponse::Error {
+                        message: format!("audit write failed (fail-closed): {e}"),
+                    };
+                }
+                return IpcResponse::Error {
+                    message: "context source not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            match source.assemble(layer) {
+                Err(msg) => {
+                    // 源失败：审计仍写（错误路径 P4），错误透传。
+                    if let Err(e) =
+                        bridge.log_tool_call(&opts.agent, "context.assemble", &summary, None)
+                    {
+                        return IpcResponse::Error {
+                            message: format!("audit write failed (fail-closed): {e}"),
+                        };
+                    }
+                    IpcResponse::Error { message: msg }
+                }
+                Ok(slice) => {
+                    // D15 注记：truncated → budget_exceeded=true（additive
+                    // 字段；非截断 → 字段缺席——旧记录线等价）。
+                    if let Err(e) = bridge.log_tool_call_annotated(
+                        &opts.agent,
+                        "context.assemble",
+                        &summary,
+                        None,
+                        slice.truncated.then_some(true),
+                    ) {
+                        return IpcResponse::Error {
+                            message: format!("audit write failed (fail-closed): {e}"),
+                        };
+                    }
+                    IpcResponse::ContextAssembled { slice }
+                }
+            }
+        }
+        IpcRequest::ContextArchive => {
+            // 审计**先于盘写**（fail-closed：审计写失败 → 无盘写、诚实错误）。
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "context.archive", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.context.as_deref() else {
+                return IpcResponse::Error {
+                    message: "context source not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            match source.archive() {
+                Ok(archive) => IpcResponse::ContextArchived { archive },
+                Err(msg) => IpcResponse::Error { message: msg },
+            }
+        }
+        IpcRequest::ContextRestore { path } => {
+            let summary = format!("path={path}");
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "context.restore", &summary, None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.context.as_deref() else {
+                return IpcResponse::Error {
+                    message: "context source not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            match source.restore(&path) {
+                Err(msg) => IpcResponse::Error { message: msg },
+                Ok(restored) => {
+                    // 计数 = 归档总量（pre-fit——元数据诚实）；送达集经行预算
+                    // 封顶（仿 joint：自最旧丢弃，诚实 truncated）。
+                    let block_count = restored.blocks.len() as u64;
+                    let event_count = restored.joints.len() as u64;
+                    let (blocks, joints, truncated) =
+                        fit_restored_response(restored.blocks, restored.joints);
+                    IpcResponse::ContextRestored {
+                        block_count,
+                        event_count,
+                        blocks,
+                        joints,
+                        truncated,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1259,6 +1562,75 @@ fn evt_serialized_len_fallback(evt: &JointEventDto) -> usize {
         + evt.repo.head.len()
         + evt.dirty_under_cwd.iter().map(|p| p.len()).sum::<usize>()
         + evt.repo.dirty.iter().map(|p| p.len()).sum::<usize>();
+    base * 6 + 256
+}
+
+/// 恢复上下文响应行预算封顶（T5，仿 [`fit_joint_events_response`]）：保证
+/// 序列化响应行 ≤ [`MAX_LINE_BYTES`]（客户端 `take` 限界）。语义：blocks +
+/// joints 合并预算池，各列表自**最新尾部**向前累计（精确序列化成本），预算
+/// 耗尽 → 丢弃更旧条目（保留最新尾部）；`truncated=true`（诚实：有内容未
+/// 送达）。单条目超预算 → 该列表清空 + truncated（连续性优先；不伪造部分）。
+///
+/// 丢弃次序（确定性）：**blocks 优先保留**（命令块 = 更基本单元，先 fit），
+/// joints 用剩余预算 fit——预算紧张时 joints 先被牺牲（"先丢最旧 joints"），
+/// blocks 仅在其自身超预算时丢弃。计数（block_count/event_count）由 dispatch
+/// 以 **pre-fit 总量**携带（元数据诚实——送达集可能子集）。
+fn fit_restored_response(
+    blocks: Vec<CommandBlockDto>,
+    joints: Vec<JointEventDto>,
+) -> (Vec<CommandBlockDto>, Vec<JointEventDto>, bool) {
+    /// 固定帧开销余量：`{"type":"context_restored","block_count":…,"truncated":false}` + 换行 + 裕量。
+    const FIXED_OVERHEAD: usize = 160;
+    /// 每条目分隔符（`,`）+ 裕量。
+    const ITEM_SEPARATOR: usize = 2;
+    let mut remaining = (MAX_LINE_BYTES as usize).saturating_sub(FIXED_OVERHEAD);
+    let mut truncated = false;
+
+    // blocks（优先保留）：[start, len) 为保留尾部；自尾向前累计。
+    let mut block_start = blocks.len();
+    while block_start > 0 {
+        let b = &blocks[block_start - 1];
+        // CommandBlockDto 序列化必成功；map_or 防御分支 = 最坏转义膨胀 + 引号。
+        let cost = serde_json::to_string(b).map_or(block_serialized_len_fallback(b), |s| s.len())
+            + ITEM_SEPARATOR;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        block_start -= 1;
+    }
+    if block_start > 0 {
+        truncated = true;
+    }
+
+    // joints：用剩余预算自尾向前累计（保留最新尾部）。
+    let mut joint_start = joints.len();
+    while joint_start > 0 {
+        let evt = &joints[joint_start - 1];
+        let cost = serde_json::to_string(evt).map_or(evt_serialized_len_fallback(evt), |s| s.len())
+            + ITEM_SEPARATOR;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        joint_start -= 1;
+    }
+    if joint_start > 0 {
+        truncated = true;
+    }
+
+    (
+        blocks[block_start..].to_vec(),
+        joints[joint_start..].to_vec(),
+        truncated,
+    )
+}
+
+/// 单命令块序列化长度回退估计（防御分支：理论不可达——仿
+/// [`evt_serialized_len_fallback`]）。
+fn block_serialized_len_fallback(b: &CommandBlockDto) -> usize {
+    let base =
+        b.command.len() + b.output.len() + b.pane.len() + b.cwd.as_deref().map_or(0, |c| c.len());
     base * 6 + 256
 }
 

@@ -33,8 +33,9 @@ use std::time::UNIX_EPOCH;
 use protocol::ApprovalDecision;
 use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
-    IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, IpcServer, ScrollbackLines,
-    ScrollbackSource, ServeOptions,
+    AssembledSliceDto, ContextLayerDto, ContextSource, IPC_PROTOCOL_VERSION, IpcClient, IpcError,
+    IpcRequest, IpcResponse, IpcServer, ScrollbackLines, ScrollbackSource, ServeOptions, ToolGroup,
+    ToolPolicy,
 };
 use protocol::mcp::run_mcp_server_on;
 use rmcp::ServiceExt;
@@ -200,6 +201,16 @@ async fn setup_with(
     allow_injection: bool,
     scrollback: Option<Arc<dyn ScrollbackSource>>,
 ) -> Harness {
+    setup_full(ToolPolicy::new(allow_injection), scrollback, None).await
+}
+
+/// T5：完整控制 harness（ToolPolicy + scrollback + context 源均可注入）——
+/// 门控双向测试（Review Focus 5）+ 静态 resource 等价测试的消费入口。
+async fn setup_full(
+    policy: ToolPolicy,
+    scrollback: Option<Arc<dyn ScrollbackSource>>,
+    context: Option<Arc<dyn ContextSource>>,
+) -> Harness {
     let nonce = unique_nonce();
     let socket_path = test_socket_path(&nonce);
     let audit_path = std::env::temp_dir().join(format!("tessera-t-audit-{nonce}.jsonl"));
@@ -216,7 +227,7 @@ async fn setup_with(
             Box::new(backend),
             AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
-                allow_injection,
+                tool_policy: policy,
                 agent: TEST_AGENT.to_owned(),
                 // T2：scrollback 源直通（setup 默认 None；透传测试注入 mock）。
                 scrollback,
@@ -225,6 +236,8 @@ async fn setup_with(
                 index: None,
                 joint: None,
                 agents: None,
+                // T5：上下文源（门控/等价测试注入 mock；默认 None → 结构化错误）。
+                context,
             },
         )
         .expect("serve IPC server");
@@ -459,17 +472,15 @@ async fn default_toolset_excludes_send_input() {
     assert_eq!(
         names,
         vec![
-            // T3：index.* + context.joint_events（ungated 只读工具集）+
-            // 既有 session.list / terminal.read_scrollback。
+            // T5（R21 行为变更）：默认工具集**收窄**——T3 的 ungated index.*
+            // 移入 opt-in（ToolPolicy::Index 组）；Core = Phase0 三工具（send_input
+            // 须 allow_injection）+ context.assemble + context.joint_events（只读取用）。
+            "context.assemble".to_owned(),
             "context.joint_events".to_owned(),
-            "index.files".to_owned(),
-            "index.grep".to_owned(),
-            "index.repo_state".to_owned(),
-            "index.symbols".to_owned(),
             "session.list".to_owned(),
             "terminal.read_scrollback".to_owned(),
         ],
-        "默认（无 --allow-injection）= 只读工具集（T3：+5 index/joint 工具）"
+        "默认（无 --allow-injection、无 --tool-group）= Core 只读工具集（R21 收窄）"
     );
 
     // 调用未注册工具 → JSON-RPC method-not-found（R7：rmcp 默认行为验证）。
@@ -486,6 +497,28 @@ async fn default_toolset_excludes_send_input() {
         ),
         other => panic!("未知工具应为 JSON-RPC error，实际：{other:?}"),
     }
+
+    // R21 双向钉扎（一）：默认 index.* **不可达**（T3 行为变更核心）。
+    for tool in [
+        "index.files",
+        "index.symbols",
+        "index.grep",
+        "index.repo_state",
+    ] {
+        let err = h
+            .client
+            .call_tool(CallToolRequestParams::new(tool))
+            .await
+            .expect_err("默认工具集不应含 index.*");
+        match err {
+            rmcp::ServiceError::McpError(e) => assert_eq!(
+                e.code,
+                ErrorCode::METHOD_NOT_FOUND,
+                "index.{tool} 默认应为 method-not-found：{e}"
+            ),
+            other => panic!("index.{tool} 应为 JSON-RPC error：{other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -496,8 +529,213 @@ async fn injection_enabled_toolset_includes_send_input() {
         names.contains(&"terminal.send_input".to_owned()),
         "启用 --allow-injection 后应注册 send_input：{names:?}"
     );
-    // T3：7 只读（含 5 index/joint）+ send_input = 8。
-    assert_eq!(names.len(), 8);
+    // T5：Core 4（assemble/joint_events/session.list/read_scrollback）+ send_input = 5。
+    assert_eq!(
+        names.len(),
+        5,
+        "工具集应为 5 个（T5 Core + send_input）：{names:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T5 Review Focus 5：ToolPolicy 门控双向钉扎
+// ---------------------------------------------------------------------------
+
+/// mock 上下文源（resource 等价测试：固定文本）。
+struct FixedContextSource {
+    text: String,
+}
+
+impl ContextSource for FixedContextSource {
+    fn assemble(&self, _layer: ContextLayerDto) -> Result<AssembledSliceDto, String> {
+        Ok(AssembledSliceDto {
+            text: self.text.clone(),
+            tokens_estimate: 8,
+            truncated: false,
+            warnings: Vec::new(),
+        })
+    }
+    fn archive(&self) -> Result<protocol::ipc::ArchiveRefDto, String> {
+        Err("not used in this test".to_owned())
+    }
+    fn restore(&self, _path: &str) -> Result<protocol::ipc::RestoredContextDto, String> {
+        Err("not used in this test".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn tool_group_index_makes_index_tools_reachable() {
+    // R21 双向钉扎（二）：`--tool-group index` → index.* 可达。
+    let h = setup_full(
+        ToolPolicy::new(false).with_group(ToolGroup::Index),
+        None,
+        None,
+    )
+    .await;
+    let names = tool_names(&h.client).await;
+    for tool in [
+        "index.files",
+        "index.grep",
+        "index.repo_state",
+        "index.symbols",
+    ] {
+        assert!(
+            names.contains(&tool.to_owned()),
+            "Index 组启用后 {tool} 应注册：{names:?}"
+        );
+    }
+    // Core 仍在（4 + 4 = 8）。
+    assert_eq!(names.len(), 8, "Index 组：Core 4 + index 4 = 8：{names:?}");
+    // send_input 仍缺席（allow_injection=false——主门不变）。
+    assert!(
+        !names.contains(&"terminal.send_input".to_owned()),
+        "Index 组不打开注入门：{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_group_context_archive_makes_archive_tools_reachable() {
+    let h = setup_full(
+        ToolPolicy::new(false).with_group(ToolGroup::ContextArchive),
+        None,
+        Some(Arc::new(FixedContextSource {
+            text: "fixture".to_owned(),
+        })),
+    )
+    .await;
+    let names = tool_names(&h.client).await;
+    assert!(
+        names.contains(&"context.archive".to_owned()),
+        "ContextArchive 组启用后 context.archive 应注册：{names:?}"
+    );
+    assert!(
+        names.contains(&"context.restore".to_owned()),
+        "ContextArchive 组启用后 context.restore 应注册：{names:?}"
+    );
+    // Core 4 + archive/restore 2 = 6。
+    assert_eq!(names.len(), 6, "ContextArchive 组：4 + 2 = 6：{names:?}");
+}
+
+#[tokio::test]
+async fn archive_tools_absent_without_context_archive_group() {
+    // 反向：无 ContextArchive 组 → archive/restore 不可达（即使源已接线）。
+    let h = setup_full(
+        ToolPolicy::new(false),
+        None,
+        Some(Arc::new(FixedContextSource {
+            text: "fixture".to_owned(),
+        })),
+    )
+    .await;
+    let names = tool_names(&h.client).await;
+    assert!(
+        !names.contains(&"context.archive".to_owned()),
+        "无 ContextArchive 组不应注册 archive：{names:?}"
+    );
+    let err = h
+        .client
+        .call_tool(CallToolRequestParams::new("context.restore"))
+        .await
+        .expect_err("未注册工具应报错");
+    match err {
+        rmcp::ServiceError::McpError(e) => assert_eq!(e.code, ErrorCode::METHOD_NOT_FOUND),
+        other => panic!("应为 JSON-RPC error：{other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T5 D16：静态层双通道——resource 主通道 + assemble 工具兼容通道（同内容）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn static_resource_and_assemble_tool_return_identical_content() {
+    let fixture_text = "# Tessera static context\n\n## Environment\n- shell: /bin/sh\n...";
+    let h = setup_full(
+        ToolPolicy::new(false),
+        None,
+        Some(Arc::new(FixedContextSource {
+            text: fixture_text.to_owned(),
+        })),
+    )
+    .await;
+
+    // resource 列表：tessera://context/static 在列。
+    let resources = h
+        .client
+        .peer()
+        .list_resources(None)
+        .await
+        .expect("list_resources");
+    let uris: Vec<String> = resources
+        .resources
+        .iter()
+        .map(|r| r.uri.to_string())
+        .collect();
+    assert!(
+        uris.contains(&"tessera://context/static".to_owned()),
+        "静态 resource 应列出：{uris:?}"
+    );
+
+    // resource 读取 → 文本。
+    let read = h
+        .client
+        .peer()
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "tessera://context/static",
+        ))
+        .await
+        .expect("read_resource");
+    let resource_text: String = read
+        .contents
+        .iter()
+        .filter_map(|c| match c {
+            // ResourceContents 为 non_exhaustive 枚举——通配兜底（Blob 不预期）。
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resource_text, fixture_text,
+        "resource 文本 = 静态层源文本（逐字节）"
+    );
+
+    // 兼容工具通道：context.assemble { layer: static } → 同内容（等价钉扎：
+    // 两通道经同一 IPC 臂 ContextAssemble{layer:static}——D16 字面"同内容"）。
+    let tool_result = call_tool(&h.client, "context.assemble", json!({ "layer": "static" })).await;
+    assert_ne!(tool_result.is_error, Some(true), "assemble 工具应成功");
+    let structured = tool_result
+        .structured_content
+        .as_ref()
+        .expect("structured content");
+    let tool_text = structured["text"].as_str().expect("slice text");
+    assert_eq!(
+        tool_text, resource_text,
+        "resource 与 assemble 工具内容必须等价（D16 双通道同源）"
+    );
+    assert_eq!(tool_text, fixture_text);
+}
+
+#[tokio::test]
+async fn dynamic_layer_has_no_resource() {
+    // D16：动态层无 resource（事件驱动——工具通道 only）。静态 resource
+    // 是唯一注册项；read 动态 URI → 错误（不伪造内容）。
+    let h = setup_full(
+        ToolPolicy::new(false),
+        None,
+        Some(Arc::new(FixedContextSource {
+            text: "fixture".to_owned(),
+        })),
+    )
+    .await;
+    let err = h
+        .client
+        .peer()
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "tessera://context/dynamic",
+        ))
+        .await
+        .expect_err("动态层无 resource——读取应报错");
+    let _ = err; // 任何 JSON-RPC 错误形态皆可（未知 URI）——不伪造内容即合格。
 }
 
 #[tokio::test]
@@ -629,8 +867,10 @@ async fn tool_schemas_declare_version_1() {
         .await
         .expect("tools/list")
         .tools;
-    // T3：8 工具（7 只读 + send_input）。
-    assert_eq!(tools.len(), 8);
+    // T5（R21 收窄）：`setup(true)` = 无 opt-in 组 + allow_injection →
+    // Core 4（context.assemble / context.joint_events / session.list /
+    // terminal.read_scrollback）+ send_input = 5。
+    assert_eq!(tools.len(), 5);
     for tool in &tools {
         assert_eq!(
             tool.input_schema.get("version"),
@@ -652,9 +892,15 @@ async fn ipc_hello_reports_protocol_version_and_injection_flag() {
         IpcResponse::Hello {
             version,
             allow_injection,
+            tool_groups,
         } => {
             assert_eq!(version, IPC_PROTOCOL_VERSION);
             assert!(!allow_injection);
+            // T5：默认策略无 opt-in 组（Core 隐含不传达）。
+            assert!(
+                tool_groups.is_empty(),
+                "默认 Hello 无 opt-in 组：{tool_groups:?}"
+            );
         }
         other => panic!("expected Hello, got {other:?}"),
     }

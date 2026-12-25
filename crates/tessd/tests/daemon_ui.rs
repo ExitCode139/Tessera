@@ -433,22 +433,21 @@ async fn tessd_mcp_hello_handshake_then_readonly_toolset() {
         "MCP server 身份应为 tessd-mcp：{init}"
     );
 
-    // §9.5：默认（daemon 无 --allow-injection）= 只读工具集。
-    // T3：index.* + context.joint_events ungated 注册（只读安全；T5 引入
-    // ToolPolicy 后移入 opt-in——行为变更由 T5 测试钉扎）。
+    // §9.5：默认（daemon 无 --allow-injection）= Core 只读工具集。
+    // T5（R21 行为变更）：T3 的 ungated index.* 移入 opt-in（ToolPolicy::Index
+    // 组；daemon `--tool-group index`）。默认工具集收窄 7 → 4：Core =
+    // context.assemble + context.joint_events + session.list +
+    // terminal.read_scrollback（双向钉扎另见 protocol/tests/mcp_tools.rs）。
     let names = mcp_tool_names(&mut mcp);
     assert_eq!(
         names,
         vec![
+            "context.assemble".to_owned(),
             "context.joint_events".to_owned(),
-            "index.files".to_owned(),
-            "index.grep".to_owned(),
-            "index.repo_state".to_owned(),
-            "index.symbols".to_owned(),
             "session.list".to_owned(),
             "terminal.read_scrollback".to_owned(),
         ],
-        "默认工具集 = 只读（不含 terminal.send_input）"
+        "默认工具集 = Core 只读 4 工具（R21 收窄；不含 index.* / send_input）"
     );
 }
 
@@ -465,8 +464,16 @@ async fn tessd_mcp_with_allow_injection_registers_send_input() {
         names.contains(&"terminal.send_input".to_owned()),
         "--allow-injection daemon → 应注册 send_input：{names:?}"
     );
-    // T3：+ 5 个索引/联合事件只读工具（ungated——与只读态同一集合 + send_input）。
-    assert_eq!(names.len(), 8, "工具集应为 8 个（T3 + 5）：{names:?}");
+    // T5（R21）：Core 4 + send_input = 5（index.* 移入 opt-in——缺席）。
+    assert_eq!(
+        names.len(),
+        5,
+        "工具集应为 5 个（T5 Core 4 + send_input）：{names:?}"
+    );
+    assert!(
+        !names.contains(&"index.files".to_owned()),
+        "默认（无 --tool-group index）不应注册 index.*：{names:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

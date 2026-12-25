@@ -24,12 +24,16 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use protocol::ipc::ToolGroup;
+
 use crate::agent_host::AgentCli;
 
 /// per-pane scrollback 环默认帽：8 MiB（D11）。
 pub const DEFAULT_RING_PER_PANE_BYTES: u64 = 8 * 1024 * 1024;
 /// 全局 scrollback 环默认帽：64 MiB（M5）。
 pub const DEFAULT_RING_GLOBAL_BYTES: u64 = 64 * 1024 * 1024;
+/// 上下文 token 预算默认值（T5/D15；`--context-budget` 覆盖）。
+pub const DEFAULT_CONTEXT_BUDGET: u64 = 4096;
 
 /// tessd 命令行接口。
 #[derive(Debug, Parser)]
@@ -85,6 +89,22 @@ pub enum Command {
         /// 任一失败 → 已启动 agent 全部停止、不占端点）。
         #[arg(long, value_name = "SPEC", value_parser = parse_agent_spec)]
         agent: Vec<AgentCli>,
+        /// opt-in 工具组（T5；可重复）。值：`index` | `context-archive`。
+        /// 非法值（含 `core`——Core 恒注册、非 opt-in）→ usage 错误
+        /// （exit 2，clap value_parser）。缺席 → 默认工具集（Core 4 工具，
+        /// R21 收窄——index.* 不再 ungated）。
+        #[arg(
+            long = "tool-group",
+            value_name = "GROUP",
+            value_parser = parse_tool_group
+        )]
+        tool_group: Vec<ToolGroup>,
+        /// 上下文 token 预算（T5/D15；默认 4096）。超预算 → 静态/动态层
+        /// 截断（诚实 `truncated` + 事件总线告警 + 审计注记
+        /// `budget_exceeded`）。估计器 = 确定性启发式（无外部 tokenizer，
+        /// R13——误差方向见 `context::assemble` 模块文档）。
+        #[arg(long, value_name = "TOKENS")]
+        context_budget: Option<u64>,
     },
     /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
     ///
@@ -97,6 +117,20 @@ pub enum Command {
 /// 二进制 exit 2——R7 CLI 面）。
 fn parse_agent_spec(spec: &str) -> Result<AgentCli, String> {
     AgentCli::parse(spec).map_err(|e| e.to_string())
+}
+
+/// clap `value_parser`：`--tool-group <GROUP>` 解析（T5；非法 → usage
+/// 错误 exit 2）。`core` **拒绝**：Core 组恒注册、非 opt-in（无静默忽略——
+/// 诚实错误提示用户该组无需启用）。
+fn parse_tool_group(s: &str) -> Result<ToolGroup, String> {
+    match s {
+        "index" => Ok(ToolGroup::Index),
+        "context-archive" => Ok(ToolGroup::ContextArchive),
+        "core" => Err("tool group 'core' is always enabled and cannot be opted into".to_owned()),
+        other => Err(format!(
+            "invalid tool group '{other}' (expected: index | context-archive)"
+        )),
+    }
 }
 
 /// 审计 sink（Task 1 v2）：生产轮转目录 vs hermetic 单文件。
@@ -132,12 +166,27 @@ pub struct Config {
     /// 控制（daemon 恒接线 AgentHost——零 `--agent` 亦恒有源，`agent list`
     /// = 空列表）。
     pub agents: Vec<AgentCli>,
+    /// opt-in 工具组（T5；`--tool-group`，可重复，默认空 = 仅 Core）。
+    /// 经 [`protocol::ipc::ToolPolicy::enabled`] 承载 → Hello 握手传达 →
+    /// MCP 侧门控 index.* / context.archive/restore 注册（R21 行为变更）。
+    pub tool_groups: Vec<ToolGroup>,
+    /// 上下文 token 预算（T5/D15；`--context-budget`，默认
+    /// [`DEFAULT_CONTEXT_BUDGET`] = 4096）。
+    pub context_budget: u64,
+    /// 归档目录（T5；`context.archive` 写盘点——每归档唯一子目录
+    /// `archive-<millis>-<pid>-<counter>`）。无 CLI flag（brief 最小面；
+    /// hermetic 测试经直接 Config 构造覆盖）。平台默认见
+    /// [`default_archive_dir`]。
+    pub archive_dir: PathBuf,
 }
 
 impl Config {
     /// 平台特定默认路径；`allow_injection` 恒为 `false`；ring 帽为
     /// [`DEFAULT_RING_PER_PANE_BYTES`] / [`DEFAULT_RING_GLOBAL_BYTES`]；
-    /// `workspace_root` 恒为 `None`（T3：仅 `--workspace` 显式给出）。
+    /// `workspace_root` 恒为 `None`（T3：仅 `--workspace` 显式给出）；
+    /// `tool_groups` 恒空（T5：仅 `--tool-group` 显式给出）；
+    /// `context_budget` 恒 [`DEFAULT_CONTEXT_BUDGET`]（T5/D15）；
+    /// `archive_dir` = [`default_archive_dir`]（T5）。
     pub fn default_paths() -> Self {
         Self {
             socket_path: default_socket_path(),
@@ -147,6 +196,9 @@ impl Config {
             ring_global_bytes: DEFAULT_RING_GLOBAL_BYTES,
             workspace_root: None,
             agents: Vec::new(),
+            tool_groups: Vec::new(),
+            context_budget: DEFAULT_CONTEXT_BUDGET,
+            archive_dir: default_archive_dir(),
         }
     }
 
@@ -182,12 +234,19 @@ impl Config {
                 allow_injection,
                 workspace,
                 agent,
+                tool_group,
+                context_budget,
             } => {
                 config.allow_injection = *allow_injection;
                 config.workspace_root = workspace.clone();
                 config.agents = agent.clone();
+                config.tool_groups = tool_group.clone();
+                if let Some(budget) = context_budget {
+                    config.context_budget = *budget;
+                }
             }
-            // MCP 代理：无 flag——allow_injection 以守护进程为准（IPC 握手）。
+            // MCP 代理：无 flag——allow_injection / tool_groups 以守护进程
+            // 为准（IPC Hello 握手）。
             Command::Mcp => {}
         }
         config
@@ -236,4 +295,23 @@ fn default_audit_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(|dir| PathBuf::from(dir).join("tessera").join("audit"))
         .unwrap_or_else(|| home_dir().join(".tessera").join("audit"))
+}
+
+/// Unix：`$XDG_STATE_HOME/tessera/archives/`；`XDG_STATE_HOME` 缺失时回退
+/// `~/.tessera/archives/`（T5：归档状态 = XDG_STATE 语义归属，与 audit 同
+/// 约定——每归档唯一子目录由写入方追加）。
+#[cfg(unix)]
+fn default_archive_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(|dir| PathBuf::from(dir).join("tessera").join("archives"))
+        .unwrap_or_else(|| home_dir().join(".tessera").join("archives"))
+}
+
+/// Windows：`%LOCALAPPDATA%\tessera\archives\`；`LOCALAPPDATA` 缺失时回退
+/// `~\.tessera\archives\`（仍为用户私有目录；与 audit 同约定）。
+#[cfg(windows)]
+fn default_archive_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("tessera").join("archives"))
+        .unwrap_or_else(|| home_dir().join(".tessera").join("archives"))
 }

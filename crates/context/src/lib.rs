@@ -11,14 +11,25 @@
 //! Phase 0 进展（Task 5）：OSC 133 增量解析器（[`osc133`]）与命令块组装器
 //! （[`blocks`]）已实现——消费 shell integration 标记流，产出 [`CommandBlock`]；
 //! 无标记流退化为 `structured=false` 块（§4.5(5)）。
+//!
+//! Phase 1 进展（T5）：三层上下文组装（[`assemble`]——静态/动态层 + token
+//! 预算强制）与 scratch 归档/恢复（[`scratch`]——markdown + sidecar jsonl，
+//! 无损往返）已实现。
 
+pub mod assemble;
 pub mod blocks;
 pub mod index;
 pub mod joint;
 pub mod osc133;
+pub mod scratch;
+
+use serde::{Deserialize, Serialize};
 
 /// 结构化命令块（设计文档 §4.5(1)）：Context Engine 的基本单元。
-#[derive(Debug, Clone, PartialEq)]
+///
+/// serde（T5）：scratch 归档 sidecar（context.jsonl）无损往返消费——
+/// 全部字段可 serde（`PathBuf` 不出现于本结构；cwd 为 `Option<String>`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandBlock {
     /// 来源 pane。
     pub pane: String,

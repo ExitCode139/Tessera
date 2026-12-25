@@ -163,13 +163,16 @@ async fn setup(per_pane_cap: u64, global_cap: u64) -> Harness {
             }),
             AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
-                allow_injection: false,
+                // T5：注入门单一来源（ToolPolicy）。
+                tool_policy: protocol::ipc::ToolPolicy::new(false),
                 agent: TEST_AGENT.to_owned(),
                 scrollback: Some(scrollback),
                 // T3：索引/联合事件源不接线（None → 结构化错误）。
                 index: None,
                 joint: None,
                 agents: None,
+                // T5：上下文源不接线。
+                context: None,
             },
         )
         .expect("serve IPC server");

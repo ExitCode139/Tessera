@@ -213,6 +213,8 @@ impl ScrollbackStore {
                 }
                 Vec::new()
             }
+            // T5：上下文告警（预算截断等）——面向观测面，不入存储管线。
+            SessionEvent::ContextWarning { .. } => Vec::new(),
         }
     }
 

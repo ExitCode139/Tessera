@@ -12,9 +12,12 @@
 //!   `read_scrollback` 真实读取，关 R17）；
 //! - [`agent_host`]：ACP agent 托管 + 入站路由（T4B——审批统一 bridge、
 //!   allow_injection 门、断连清理；`--agent` 接线见 `daemon`）。
+//! - [`context_source`]：上下文源适配器（T5——`context` assemble/scratch →
+//!   `protocol::ipc::ContextSource` DTO；D15 预算 + 事件总线告警）。
 
 pub mod agent_host;
 pub mod config;
+pub mod context_source;
 pub mod daemon;
 pub mod host;
 pub mod mcp_proxy;

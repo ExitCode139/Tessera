@@ -41,6 +41,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signa
 # bench）——acp 侧同一原因列于 [dependencies]（先例）。workspace lock 既有
 # 版本，无新增包。
 serde_json = "1"
+# T5（context_source 适配器）：restore 的 path-only sha256 完整性锚（从字节
+# 计算 → ArchiveRef → restore_archive 校验）。**R13：无新增包**——sha2 0.11.3
+# 为 workspace lock 既有版本（context/protocol 同钉 `=0.11.3`；许可 MIT OR
+# Apache-2.0、MSRV 复核在案——见 context/Cargo.toml 注记）。
+sha2 = "=0.11.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

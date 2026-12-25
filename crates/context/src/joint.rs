@@ -22,7 +22,10 @@ use crate::index::RepoState;
 const CAP: usize = 10_000;
 
 /// 联合事件：命令块 × 仓库状态 × cwd 下 dirty 文件。
-#[derive(Debug, Clone)]
+///
+/// serde + PartialEq（T5）：scratch 归档 sidecar（context.jsonl）无损往返
+/// 消费 + 往返 diff 验证（RestoredContext 比较）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JointEvent {
     /// 命令块（原样）。
     pub block: CommandBlock,

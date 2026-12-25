@@ -22,10 +22,11 @@
 //!     任一失败 → stop_all 清理已启动 agent + 不占端点）
 //!   → IpcServer::bind(config.socket_path)     // unix 0600 / Windows 命名管道
 //!   → serve_with_bridge(bridge,
-//!           ServeOptions { allow_injection, agent: DAEMON_AGENT_LABEL,
+//!           ServeOptions { tool_policy: ToolPolicy { allow_injection, enabled },
+//!                         agent: DAEMON_AGENT_LABEL,
 //!                         scrollback: SharedScrollbackStore,
 //!                         index: RepoIndexSource, joint: JointStoreSource,
-//!                         agents: AgentHost })
+//!                         agents: AgentHost, context: ContextDaemonSource })
 //!   → 持有 JoinHandle；运行至进程终止（ctrl-c / SIGTERM）→ agents.stop_all
 //!     → abort → 优雅退出
 //! ```
@@ -83,9 +84,9 @@ use context::joint::JointStore;
 use protocol::audit_v2::AuditChainLog;
 use protocol::bridge::ApprovalBridge;
 use protocol::ipc::{
-    AgentControlSource, CommandBlockDto, IndexSource, IndexStatusDto, IpcServer, JointEventDto,
-    JointSource, RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions, SymbolDto,
-    SymbolKindDto,
+    AgentControlSource, CommandBlockDto, ContextSource, IndexSource, IndexStatusDto, IpcServer,
+    JointEventDto, JointSource, RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions,
+    SymbolDto, SymbolKindDto, ToolPolicy,
 };
 use session::SessionBackend;
 use session::bus::EventBus;
@@ -172,6 +173,10 @@ pub struct DaemonSources {
     pub joint: Option<Arc<dyn JointSource>>,
     /// agent 控制源（T4B；[`crate::agent_host::AgentHost`]，`--agent` 接线）。
     pub agents: Option<Arc<dyn AgentControlSource>>,
+    /// 上下文源（T5；[`crate::context_source::ContextDaemonSource`] 适配器，
+    /// `--workspace` 接线）。`None` → context.* 请求结构化错误（诚实报告；
+    /// 审计仍写——fail-closed P4）。
+    pub context: Option<Arc<dyn ContextSource>>,
 }
 
 impl DaemonSources {
@@ -183,19 +188,24 @@ impl DaemonSources {
 }
 
 /// 构造 [`ServeOptions`]（逻辑层可测单元）：
-/// - `allow_injection` 直通 config（§9.5 门控唯一来源 = daemon flag）；
+/// - `tool_policy` 直通 config（§9.5 门控唯一来源 = daemon flag；T5：
+///   `allow_injection` 并入 [`ToolPolicy`]，opt-in 组经 `--tool-group`）；
 /// - `agent` = [`DAEMON_AGENT_LABEL`]（实例级审计标签）；
-/// - `scrollback` / `index` / `joint` 直通 [`DaemonSources`]（[`spawn_hosting`]
-///   注入共享 store/索引/联合事件适配器；测试/特殊部署可注入 `None` →
-///   对应请求结构化错误）。
+/// - `scrollback` / `index` / `joint` / `context` 直通 [`DaemonSources`]
+///   （[`spawn_hosting`] 注入共享 store/索引/联合事件/上下文适配器；
+///   测试/特殊部署可注入 `None` → 对应请求结构化错误）。
 pub fn serve_options(config: &Config, sources: DaemonSources) -> ServeOptions {
     ServeOptions {
-        allow_injection: config.allow_injection,
+        tool_policy: ToolPolicy {
+            enabled: config.tool_groups.iter().copied().collect(),
+            allow_injection: config.allow_injection,
+        },
         agent: DAEMON_AGENT_LABEL.to_owned(),
         scrollback: sources.scrollback,
         index: sources.index,
         joint: sources.joint,
         agents: sources.agents,
+        context: sources.context,
     }
 }
 
@@ -407,7 +417,7 @@ async fn hosting_after_collector(
     workspace: Option<WorkspaceSources>,
     collector: tokio::task::JoinHandle<()>,
 ) -> Result<RunningDaemon, (DaemonError, Option<Arc<AgentHost>>)> {
-    let backend = match spawn_backend(bus) {
+    let backend = match spawn_backend(bus.clone()) {
         Ok(b) => b,
         Err(e) => {
             collector.abort();
@@ -439,7 +449,16 @@ async fn hosting_after_collector(
         }
     }
 
-    match hosting_inner(config, store, workspace, bridge, Arc::clone(&host) as _).await {
+    match hosting_inner(
+        config,
+        bus,
+        store,
+        workspace,
+        bridge,
+        Arc::clone(&host) as _,
+    )
+    .await
+    {
         Ok(handle) => Ok(RunningDaemon {
             handle,
             collector,
@@ -454,9 +473,11 @@ async fn hosting_after_collector(
 }
 
 /// bind → serve（后端/bridge/agent 已就绪；T4B：`serve_with_bridge`——
-/// daemon 构造的共享 bridge + AgentHost 控制源恒接线）。
+/// daemon 构造的共享 bridge + AgentHost 控制源恒接线；T5：上下文源接线）。
+#[allow(clippy::too_many_arguments)]
 async fn hosting_inner(
     config: &Config,
+    bus: EventBus,
     store: Arc<Mutex<ScrollbackStore>>,
     workspace: Option<WorkspaceSources>,
     bridge: Arc<tokio::sync::Mutex<ApprovalBridge>>,
@@ -466,6 +487,18 @@ async fn hosting_inner(
         path: config.socket_path.clone(),
         source: classify_bind_failure(&config.socket_path, source),
     })?;
+    // T5：上下文源——共享 index/joint/store/bus（store 克隆先于移入
+    // SharedScrollbackStore；workspace 各 Arc 克隆先于 T3 适配器 move）。
+    let context = Arc::new(crate::context_source::ContextDaemonSource::new(
+        workspace.as_ref().map(|w| Arc::clone(&w.index)),
+        workspace.as_ref().map(|w| Arc::clone(&w.joint)),
+        workspace.as_ref().map(|w| w.root.clone()),
+        Arc::clone(&store),
+        bus,
+        context::assemble::ContextAssembler::with_budget(config.context_budget),
+        config.archive_dir.clone(),
+        default_shell(),
+    )) as Arc<dyn ContextSource>;
     let scrollback = Arc::new(SharedScrollbackStore::new(store)) as Arc<dyn ScrollbackSource>;
     // T3：workspace 源 → IPC 适配器（无 --workspace → None → 结构化错误）。
     let (index, joint) = match workspace {
@@ -491,6 +524,9 @@ async fn hosting_inner(
                     // `agent list` = 空列表；stop/prompt = 结构化错误路径
                     // 仅测试/特殊部署可达）。
                     agents: Some(agents),
+                    // T5：上下文源恒接线（无 --workspace → assemble 结构化
+                    // 错误；archive 仍可——store 块归档）。
+                    context: Some(context),
                 },
             ),
         )
@@ -536,7 +572,9 @@ fn symbol_dto(s: Symbol) -> SymbolDto {
 
 /// [`RepoState`] → [`RepoStateDto`]（路径 lossy——非 UTF-8 路径诚实降级为
 /// 替换符，不 panic）。
-fn repo_state_dto(s: RepoState) -> RepoStateDto {
+///
+/// `pub(crate)`（T5）：[`crate::context_source::ContextDaemonSource`] 复用。
+pub(crate) fn repo_state_dto(s: RepoState) -> RepoStateDto {
     RepoStateDto {
         branch: s.branch,
         head: s.head,
@@ -549,7 +587,10 @@ fn repo_state_dto(s: RepoState) -> RepoStateDto {
 }
 
 /// [`CommandBlock`] → [`CommandBlockDto`]（联合事件线形态）。
-fn command_block_dto(b: &context::CommandBlock) -> CommandBlockDto {
+///
+/// `pub(crate)`（T5）：[`crate::context_source::ContextDaemonSource`] 复用
+/// （restore DTO 转换——同一映射，无重复实现）。
+pub(crate) fn command_block_dto(b: &context::CommandBlock) -> CommandBlockDto {
     CommandBlockDto {
         pane: b.pane.clone(),
         command: b.command.clone(),

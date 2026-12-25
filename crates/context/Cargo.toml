@@ -10,6 +10,14 @@ publish = false
 [dependencies]
 # 命令块事件消费：BlockAssembler 接收 session::SessionEvent（Task 5）。
 session = { path = "../session" }
+# T5（三层上下文组装 + scratch 归档）：CommandBlock/JointEvent/RepoState 的
+# serde 派生（归档 sidecar jsonl 无损往返）+ sha256（ArchiveRef 完整性锚）。
+# **R13：无新增包版本**——serde 1 / serde_json 1 / sha2 0.11.3 均为 workspace
+# lock 既有版本（protocol 同钉 `sha2 = "=0.11.3"`；T1 许可/MSRV 复核在案：
+# sha2 0.11.3 = "MIT OR Apache-2.0"，rust_version 1.88 = workspace 底线）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.11.3"
 # 代码库索引（T3；设计基线 D9：git 跟踪文件 ∩ tree-sitter 符号提取）。
 # 钉版依据（T0 spike + T3 lock 时复核，crates.io API 2026-12-25）：
 # - tree-sitter =0.26.13（MIT，MSRV 1.77）——0.27.x MSRV 1.90 > workspace

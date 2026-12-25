@@ -149,7 +149,8 @@ async fn setup(allow_injection: bool) -> Harness {
             Box::new(backend),
             AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
-                allow_injection,
+                // T5：注入门单一来源——原 allow_injection 并入 ToolPolicy。
+                tool_policy: protocol::ipc::ToolPolicy::new(allow_injection),
                 agent: TEST_AGENT.to_owned(),
                 // T2：本测试面不接线 scrollback 源（见 mcp_tools.rs 同注）。
                 scrollback: None,
@@ -157,6 +158,8 @@ async fn setup(allow_injection: bool) -> Harness {
                 index: None,
                 joint: None,
                 agents: None,
+                // T5：上下文源不接线（None → 结构化错误）。
+                context: None,
             },
         )
         .expect("serve IPC server");

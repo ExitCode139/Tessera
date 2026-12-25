@@ -261,6 +261,21 @@ impl ApprovalBridge {
         args_summary: &str,
         pane: Option<&str>,
     ) -> std::io::Result<()> {
+        self.log_tool_call_annotated(agent, tool, args_summary, pane, None)
+    }
+
+    /// 带 budget-exceeded 注记的工具调用审计（T5/D15）：`budget_exceeded =
+    /// Some(true)` → v2 ToolCall 载荷携带注记字段（additive——非注记调用
+    /// 经 [`Self::log_tool_call`] 线字节不变）。语义与 fail-closed 约定同
+    /// [`Self::log_tool_call`]。
+    pub fn log_tool_call_annotated(
+        &mut self,
+        agent: &str,
+        tool: &str,
+        args_summary: &str,
+        pane: Option<&str>,
+        budget_exceeded: Option<bool>,
+    ) -> std::io::Result<()> {
         self.audit.log(
             AuditKind::ToolCall,
             agent,
@@ -271,6 +286,7 @@ impl ApprovalBridge {
             AuditPayload::ToolCall(ToolCallPayload {
                 tool: tool.to_owned(),
                 args: truncate_args_summary(args_summary),
+                budget_exceeded,
             }),
         )
     }

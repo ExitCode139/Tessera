@@ -91,9 +91,9 @@ fn serve_options_pins_daemon_agent_label() {
     let opts = serve_options(&config, DaemonSources::none());
     assert_eq!(opts.agent, DAEMON_AGENT_LABEL);
     assert_eq!(opts.agent, "tessd", "agent 标签钉扎（评审可见的决策值）");
-    // §9.5：默认（无 --allow-injection）= false。
+    // §9.5：默认（无 --allow-injection）= false（T5：经 ToolPolicy 承载）。
     assert!(
-        !opts.allow_injection,
+        !opts.tool_policy.allow_injection,
         "默认 allow_injection = false（§9.5）"
     );
     // T2：scrollback 源直通（None → ReadScrollback 结构化错误；daemon 接线
@@ -110,7 +110,11 @@ fn serve_options_passes_through_allow_injection_flag() {
     // §9.5 门控唯一来源：`tessd daemon --allow-injection` → ServeOptions。
     let cli = Cli::try_parse_from(["tessd", "daemon", "--allow-injection"]).unwrap();
     let config = Config::from_cli(&cli);
-    assert!(serve_options(&config, DaemonSources::none()).allow_injection);
+    assert!(
+        serve_options(&config, DaemonSources::none())
+            .tool_policy
+            .allow_injection
+    );
 }
 
 // ---------------------------------------------------------------------------

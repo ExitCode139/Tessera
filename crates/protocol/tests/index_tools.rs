@@ -37,7 +37,7 @@ use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
     CommandBlockDto, IndexHitDto, IndexQueryKind, IndexSource, IndexStatusDto, IpcClient,
     IpcRequest, IpcResponse, IpcServer, JointEventDto, JointSource, RepoStateDto, ScanStatsDto,
-    ServeOptions, SymbolDto, SymbolKindDto,
+    ServeOptions, SymbolDto, SymbolKindDto, ToolGroup, ToolPolicy,
 };
 use protocol::mcp::run_mcp_server_on;
 use rmcp::ServiceExt;
@@ -350,12 +350,14 @@ async fn setup(
             Box::new(MockBackend),
             AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
-                allow_injection: false,
+                // T5：注入门单一来源（ToolPolicy）；上下文源不接线。
+                tool_policy: ToolPolicy::new(false),
                 agent: TEST_AGENT.to_owned(),
                 scrollback: None,
                 index,
                 joint,
                 agents: None,
+                context: None,
             },
         )
         .expect("serve IPC server");
@@ -923,12 +925,15 @@ async fn mcp_index_symbols_tool_returns_structured_symbols() {
             Box::new(MockBackend),
             AuditChainLog::open_file(&audit_path).expect("open audit chain"),
             ServeOptions {
-                allow_injection: false,
+                // T5（R21）：index.* 移入 opt-in——本测试钉扎 Index 组启用后
+                // index.symbols 经 MCP 可达（门控双向之一）。
+                tool_policy: ToolPolicy::new(false).with_group(ToolGroup::Index),
                 agent: TEST_AGENT.to_owned(),
                 scrollback: None,
                 index: Some(source),
                 joint: None,
                 agents: None,
+                context: None,
             },
         )
         .expect("serve");

@@ -167,7 +167,8 @@ async fn setup() -> Result<Harness, String> {
             Box::new(backend),
             AuditChainLog::open_file(&audit_path).map_err(|e| format!("open audit chain: {e}"))?,
             ServeOptions {
-                allow_injection: true,
+                // T5：注入门单一来源（ToolPolicy）。
+                tool_policy: protocol::ipc::ToolPolicy::new(true),
                 agent: HARNESS_AGENT.to_owned(),
                 // T2：harness 不接线 scrollback 源。
                 scrollback: None,
@@ -175,6 +176,8 @@ async fn setup() -> Result<Harness, String> {
                 index: None,
                 joint: None,
                 agents: None,
+                // T5：上下文源不接线。
+                context: None,
             },
         )
         .map_err(|e| format!("serve IPC server: {e}"))?;

@@ -318,3 +318,109 @@ fn agent_flag_is_daemon_only() {
     // mcp 代理无 --agent（解析错误——无静默忽略）。
     assert!(Cli::try_parse_from(["tessd", "mcp", "--agent", "pi-acp"]).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// T5：`--tool-group`（opt-in 工具组；daemon 子命令专属，可重复）+
+//      `--context-budget`（D15 token 预算）+ archive_dir 默认
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tool_group_defaults_to_empty() {
+    // 无 --tool-group → 空（仅 Core——R21 收窄：index.* 不再 ungated）。
+    use protocol::ipc::ToolGroup;
+    assert!(Config::default_paths().tool_groups.is_empty());
+    let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
+    assert_eq!(Config::from_cli(&cli).tool_groups, Vec::<ToolGroup>::new());
+}
+
+#[test]
+fn tool_group_flag_parses_and_is_repeatable() {
+    // 可重复 + 两组并存（确定性顺序 = 命令行序）。
+    use protocol::ipc::ToolGroup;
+    let cli = Cli::try_parse_from([
+        "tessd",
+        "daemon",
+        "--tool-group",
+        "index",
+        "--tool-group",
+        "context-archive",
+    ])
+    .unwrap();
+    let config = Config::from_cli(&cli);
+    assert_eq!(
+        config.tool_groups,
+        vec![ToolGroup::Index, ToolGroup::ContextArchive]
+    );
+}
+
+#[test]
+fn tool_group_single_flag() {
+    use protocol::ipc::ToolGroup;
+    let cli = Cli::try_parse_from(["tessd", "daemon", "--tool-group", "index"]).unwrap();
+    assert_eq!(Config::from_cli(&cli).tool_groups, vec![ToolGroup::Index]);
+}
+
+#[test]
+fn tool_group_invalid_value_is_usage_error() {
+    // 非法值 → clap value_parser 错误（二进制 exit 2 路径——R7）。
+    // 含 `core`（Core 恒注册、非 opt-in——拒绝而非静默忽略）。
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--tool-group", "bogus"]).is_err());
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--tool-group", "core"]).is_err());
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--tool-group", "INDEX"]).is_err());
+}
+
+#[test]
+fn tool_group_is_daemon_only() {
+    // mcp 代理无 --tool-group（解析错误——无静默忽略）。
+    assert!(Cli::try_parse_from(["tessd", "mcp", "--tool-group", "index"]).is_err());
+}
+
+#[test]
+fn context_budget_defaults_to_4096() {
+    // D15 默认预算钉扎。
+    use tessd::config::DEFAULT_CONTEXT_BUDGET;
+    assert_eq!(DEFAULT_CONTEXT_BUDGET, 4096);
+    assert_eq!(Config::default_paths().context_budget, 4096);
+    let cli = Cli::try_parse_from(["tessd", "daemon"]).unwrap();
+    assert_eq!(Config::from_cli(&cli).context_budget, 4096);
+}
+
+#[test]
+fn context_budget_flag_overrides() {
+    let cli = Cli::try_parse_from(["tessd", "daemon", "--context-budget", "8192"]).unwrap();
+    assert_eq!(Config::from_cli(&cli).context_budget, 8192);
+}
+
+#[test]
+fn context_budget_invalid_value_is_parse_error() {
+    // 负数 / 非数字 → clap u64 解析错误（无静默回退）。
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--context-budget", "-1"]).is_err());
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--context-budget", "abc"]).is_err());
+}
+
+#[test]
+fn archive_dir_default_is_user_private() {
+    // T5 归档目录默认：平台用户私有目录（无 CLI flag——hermetic 测试经直接
+    // Config 构造覆盖）。Unix = $XDG_STATE_HOME/tessera/archives（回退
+    // ~/.tessera/archives）；Windows = %LOCALAPPDATA%/tessera/archives。
+    let config = Config::default_paths();
+    #[cfg(unix)]
+    {
+        let expected = match std::env::var_os("XDG_STATE_HOME") {
+            Some(dir) => PathBuf::from(dir).join("tessera").join("archives"),
+            None => {
+                let home = std::env::var_os("HOME").expect("HOME is set on Unix");
+                PathBuf::from(home).join(".tessera").join("archives")
+            }
+        };
+        assert_eq!(config.archive_dir, expected);
+    }
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set on Windows");
+        assert_eq!(
+            config.archive_dir,
+            PathBuf::from(local).join("tessera").join("archives")
+        );
+    }
+}

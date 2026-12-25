@@ -33,9 +33,11 @@ use std::sync::Arc;
 use rmcp::handler::server::router::{Router, tool::ToolRoute};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, JsonObject, ServerCapabilities, ServerConfig,
-    Tool, ToolAnnotations,
+    CallToolResult, ContentBlock, ErrorData, Implementation, JsonObject, ListResourcesResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{RmcpError, ServerHandler, serve_server};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -43,12 +45,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::ipc::{
-    IPC_PROTOCOL_VERSION, IndexHitDto, IndexQueryKind, IpcClient, IpcError, IpcRequest,
-    IpcResponse, ServerHello,
+    ContextLayerDto, IPC_PROTOCOL_VERSION, IndexHitDto, IndexQueryKind, IpcClient, IpcError,
+    IpcRequest, IpcResponse, ServerHello, ToolGroup,
 };
 
 /// 工具 schema 版本（§4.4）：`inputSchema.version` 声明值。
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// 静态上下文 resource URI（D16 主通道）：AGENTS.md + 环境元数据。
+/// agent 经 resource 订阅/读取拉取；`context.assemble{layer:static}` 工具
+/// 为兼容拉取路径（同内容——协议层测试钉扎等价）。
+pub const STATIC_CONTEXT_URI: &str = "tessera://context/static";
 
 /// MCP server 运行错误。
 #[derive(Debug)]
@@ -83,19 +90,79 @@ impl std::error::Error for RunMcpError {
 // ---------------------------------------------------------------------------
 
 /// MCP server handler：持有 IPC 客户端（全部工具调用经它到守护进程——
-/// agent 永不直接持有 PTY 句柄，§3.3）。
+/// agent 永不直接持有 PTY 句柄，§3.3）+ 静态 resource 服务（D16 主通道）。
 struct TesseraMcpHandler {
     ipc: IpcClient,
 }
 
 impl ServerHandler for TesseraMcpHandler {
     fn get_info(&self) -> ServerConfig {
-        let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        // T5：tools + resources（静态上下文 resource——D16 主通道）。
+        let mut config = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        );
         // 身份：tessd-mcp（默认 from_build_env 会报 rmcp 自身——错误身份）。
         // Implementation 为 #[non_exhaustive]：经构造器 + builder 设置。
         config.server_info = Implementation::new("tessd-mcp", env!("CARGO_PKG_VERSION"))
             .with_description("Tessera MCP proxy — terminal sessions via the tessd daemon IPC");
         config
+    }
+
+    /// resource 列表（D16）：静态上下文 resource 唯一项。
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new(STATIC_CONTEXT_URI, "tessera-static-context")
+                .with_title("Tessera static context")
+                .with_description(
+                    "AGENTS.md (nearest upward from the session cwd) + session environment metadata. Pull channel for the static context layer (D16); the context.assemble tool with layer=static returns identical content.",
+                )
+                .with_mime_type("text/plain"),
+        ]))
+    }
+
+    /// resource 读取（D16 主通道）：`tessera://context/static` → IPC
+    /// `ContextAssemble{layer:static}`（与 `context.assemble` 工具同源——
+    /// 等价由协议层测试钉扎）。未知 URI → resource-not-found（不伪造内容）；
+    /// 守护进程错误（源未配置等）→ internal_error 透传。
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != STATIC_CONTEXT_URI {
+            return Err(ErrorData::resource_not_found(
+                format!("unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        match self
+            .ipc
+            .request(IpcRequest::ContextAssemble {
+                layer: ContextLayerDto::Static,
+            })
+            .await
+        {
+            Ok(IpcResponse::ContextAssembled { slice }) => {
+                Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
+                    ResourceContents::text(slice.text, STATIC_CONTEXT_URI),
+                ])))
+            }
+            Ok(other) => Err(ErrorData::internal_error(
+                format!("unexpected response: {other:?}"),
+                None,
+            )),
+            Err(e) => Err(ErrorData::internal_error(
+                format!("daemon IPC error: {e}"),
+                None,
+            )),
+        }
     }
 }
 
@@ -599,6 +666,175 @@ fn joint_events_route() -> ToolRoute<TesseraMcpHandler> {
 }
 
 // ---------------------------------------------------------------------------
+// T5：context.* 工具（assemble / archive / restore）
+// ---------------------------------------------------------------------------
+
+fn context_assemble_tool() -> Tool {
+    Tool::new_with_raw(
+        "context.assemble",
+        Some(Cow::Borrowed(
+            "Assemble a context layer. layer=static: AGENTS.md (nearest upward from the session cwd) + session environment metadata — identical content to the tessera://context/static resource (compat pull path; the resource is the primary D16 channel). layer=dynamic: recent failed commands JIT-linked to relevant indexed symbols/files. The result carries `truncated`: true when the token budget (D15) forced truncation.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "layer": {
+                    "type": "string",
+                    "enum": ["static", "dynamic"],
+                    "description": "Context layer to assemble.",
+                },
+            },
+            "required": ["layer"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn context_archive_tool() -> Tool {
+    Tool::new_with_raw(
+        "context.archive",
+        Some(Cow::Borrowed(
+            "Archive the current session context (command blocks + joint events) to the daemon's archive directory as human-readable markdown + a lossless JSONL sidecar. Returns the archive reference (sidecar path, sha256, counts) for later restoration via context.restore.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    // 注：盘写语义——不标 read_only（与只读工具区分）。
+}
+
+fn context_restore_tool() -> Tool {
+    Tool::new_with_raw(
+        "context.restore",
+        Some(Cow::Borrowed(
+            "Restore a previously archived session context from the sidecar path (or its parent directory) returned by context.archive. Verifies the sha256 integrity anchor and returns the blocks/joints (line-budget capped, honest `truncated`).",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Archive sidecar (context.jsonl) path or its parent directory.",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+#[derive(Deserialize)]
+struct ContextAssembleArgs {
+    layer: ContextLayerDto,
+}
+
+#[derive(Deserialize)]
+struct ContextRestoreArgs {
+    path: String,
+}
+
+fn context_assemble_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        context_assemble_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: ContextAssembleArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::ContextAssemble { layer: args.layer })
+                    .await
+                {
+                    // 源未配置/失败 → daemon Error → IpcError::Remote →
+                    // 工具级错误（诚实报告；审计已在 daemon 侧写——P4）。
+                    Ok(IpcResponse::ContextAssembled { slice }) => {
+                        Ok(CallToolResult::structured(json!({
+                            "text": slice.text,
+                            "tokens_estimate": slice.tokens_estimate,
+                            "truncated": slice.truncated,
+                            "warnings": slice.warnings,
+                        }))
+                        .into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn context_archive_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        context_archive_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                match ctx.service.ipc.request(IpcRequest::ContextArchive).await {
+                    Ok(IpcResponse::ContextArchived { archive }) => {
+                        Ok(CallToolResult::structured(json!({
+                            "path": archive.path,
+                            "sha256": archive.sha256,
+                            "block_count": archive.block_count,
+                            "event_count": archive.event_count,
+                        }))
+                        .into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn context_restore_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        context_restore_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: ContextRestoreArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::ContextRestore { path: args.path })
+                    .await
+                {
+                    Ok(IpcResponse::ContextRestored {
+                        block_count,
+                        event_count,
+                        blocks,
+                        joints,
+                        truncated,
+                    }) => Ok(CallToolResult::structured(json!({
+                        "block_count": block_count,
+                        "event_count": event_count,
+                        "blocks": blocks,
+                        "joints": joints,
+                        "truncated": truncated,
+                    }))
+                    .into()),
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
 
@@ -638,22 +874,35 @@ where
     // 落到 handler 默认 call_tool），而非 rmcp 默认的 invalid_params
     // "tool not found"（-32602）——透明穿透 = 语义更准确的错误码。
     router.tool_router.transparent_when_not_found = true;
+    // T5（R21 行为变更）：Core 组**恒注册**（Phase0 三工具中除 send_input +
+    // context.assemble + context.joint_events——只读取用）。原 T3 ungated
+    // index.* 移入 opt-in（ToolPolicy::Index；daemon `--tool-group index`）——
+    // 默认工具集收窄 7 → 4（双向钉扎：protocol/tests/mcp_tools.rs）。
     router = router
+        .with_tool(context_assemble_route())
+        .with_tool(joint_events_route())
         .with_tool(session_list_route())
-        .with_tool(read_scrollback_route())
-        // T3：index.* + context.joint_events——ungated 注册（只读安全；T5 引入
-        // ToolPolicy 后移入 opt-in，行为变更由 T5 测试钉扎）。
-        .with_tool(index_files_route())
-        .with_tool(index_symbols_route())
-        .with_tool(index_grep_route())
-        .with_tool(index_repo_state_route())
-        .with_tool(joint_events_route());
-    // §9.5：send_input 仅在守护进程 allow_injection 时注册（默认 = 只读集）。
-    let router = if hello.allow_injection {
-        router.with_tool(send_input_route())
-    } else {
-        router
-    };
+        .with_tool(read_scrollback_route());
+    // §9.5：send_input 仅在 ToolPolicy.allow_injection（单一来源——原
+    // ServeOptions.allow_injection 并入）时注册。
+    if hello.allow_injection {
+        router = router.with_tool(send_input_route());
+    }
+    // T5 opt-in 组：index.*（Index）与 context.archive/restore
+    // （ContextArchive）——Hello.tool_groups 传达（Core 隐含不传达）。
+    let groups: Vec<ToolGroup> = hello.tool_groups.clone();
+    if groups.contains(&ToolGroup::Index) {
+        router = router
+            .with_tool(index_files_route())
+            .with_tool(index_symbols_route())
+            .with_tool(index_grep_route())
+            .with_tool(index_repo_state_route());
+    }
+    if groups.contains(&ToolGroup::ContextArchive) {
+        router = router
+            .with_tool(context_archive_route())
+            .with_tool(context_restore_route());
+    }
 
     let running = serve_server(router, (reader, writer))
         .await
@@ -690,12 +939,14 @@ mod tests {
         let hello = ServerHello {
             version: IPC_PROTOCOL_VERSION,
             allow_injection: false,
+            tool_groups: Vec::new(),
         };
         assert!(check_hello(&hello).is_ok());
-        // allow_injection 不影响版本校验（门控在路由组装处）。
+        // allow_injection / tool_groups 不影响版本校验（门控在路由组装处）。
         let hello_on = ServerHello {
             version: IPC_PROTOCOL_VERSION,
             allow_injection: true,
+            tool_groups: vec![ToolGroup::Index, ToolGroup::ContextArchive],
         };
         assert!(check_hello(&hello_on).is_ok());
     }
@@ -709,6 +960,7 @@ mod tests {
             let hello = ServerHello {
                 version,
                 allow_injection: true,
+                tool_groups: Vec::new(),
             };
             let err = check_hello(&hello).expect_err("版本不匹配必须拒绝启动");
             match err {

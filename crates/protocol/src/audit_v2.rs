@@ -98,6 +98,16 @@ pub struct ToolCallPayload {
     pub tool: String,
     /// 参数摘要（已脱敏；`key=value` 对，截断至 200 字符）。
     pub args: String,
+    /// T5/D15：budget-exceeded 注记——`context.assemble` 等上下文调用超
+    /// token 预算截断时 `Some(true)`；其余调用 `None`。
+    ///
+    /// **additive 设计（R22/deny_unknown_fields 兼容）**：`serde(default)`
+    /// （旧记录无字段 → None 解析）+ `skip_serializing_if = "Option::is_none"`
+    /// （非注记记录线字节与旧版**逐字节一致**——canonical JSON 哈希两侧
+    /// 一致：[`canonical_record_json`] 经 payload serde 序列化，None 缺席
+    /// → 旧记录重算哈希不变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_exceeded: Option<bool>,
 }
 
 /// 权限决策载荷（bridge `resolve`；T4B 泛化：pending 非 Inject 请求亦经本

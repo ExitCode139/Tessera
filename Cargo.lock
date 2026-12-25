@@ -301,7 +301,10 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "context"
 version = "0.0.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "session",
+ "sha2",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-javascript",
@@ -1526,6 +1529,7 @@ dependencies = [
  "protocol",
  "serde_json",
  "session",
+ "sha2",
  "tess",
  "tokio",
  "tracing",
