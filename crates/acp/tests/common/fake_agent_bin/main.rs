@@ -361,6 +361,32 @@ impl Agent {
                     .unwrap_or_else(|| "cancelled".to_string());
                 self.chunk(out, &session_id, &format!("permission:{option_id}"));
             }
+            "perm_exit" => {
+                // T4B 断连清理钉扎：发射 permission（id 906，execute +
+                // rawInput.command 富化）后**立即退出**（码 3，不应答等待）。
+                // 宿主常驻循环观测 requests channel 关闭 → auto-reject pending
+                // 审批 + 注册表清理（daemon_agent.rs 消费；帧先写后 exit，
+                // flush 保证送达）。
+                self.request(
+                    out,
+                    906,
+                    "session/request_permission",
+                    json!({
+                        "sessionId": session_id,
+                        "toolCall": {
+                            "toolCallId": "tc-exit-1",
+                            "kind": "execute",
+                            "title": "run command",
+                            "rawInput": {"command": "echo T4B_EXIT_PROBE"}
+                        },
+                        "options": [
+                            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }),
+                );
+                std::process::exit(3);
+            }
             "full" => {
                 self.chunk(out, &session_id, "Hello");
                 self.chunk(out, &session_id, " world");

@@ -505,6 +505,54 @@ async fn reject_permission_sends_error_response() {
     client.shutdown().await.expect("shutdown");
 }
 
+/// T4B [`AcpClient::prompt_owned`]：拥有型 future（`'static + Send`）可移入
+/// spawned task（宿主常驻任务形态）持有并驱动，同时 client 仍可在外部并发
+/// 应答 permission（prompt pending 中——继承项 #1 的跨任务钉扎）。
+///
+/// 判别力：`prompt`（async fn）的 future 借用 `&self`（非 `'static`，无法
+/// box 进常驻任务）；`prompt_owned` 克隆连接句柄——本测试若 future 借用
+/// client，`tokio::spawn` 移动处即编译失败。
+#[tokio::test]
+async fn prompt_owned_drives_in_spawned_task_during_permission() {
+    let dir = common::temp_dir("prompt_owned");
+    let mut client = spawn("prompt_permission").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut requests = client.agent_requests();
+
+    // 拥有型 future：不借用 client → 可移入 spawned task。
+    let prompt_fut = client
+        .prompt_owned(&session, vec!["hi".into()])
+        .expect("prompt_owned");
+
+    // spawned task 驱动 prompt（模拟宿主常驻循环的 prompt 分支）。
+    let handle = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), prompt_fut)
+            .await
+            .expect("prompt must complete within timeout")
+            .expect("prompt")
+    });
+
+    // prompt pending 中：permission 请求到达 → 外部并发应答（client 未被移走）。
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+        .await
+        .expect("permission request must arrive during prompt")
+        .expect("channel open");
+    let (request_id, _params) = match request {
+        AgentRequest::Permission(id, params) => (id, params),
+        other => panic!("expected Permission, got {other:?}"),
+    };
+    client
+        .respond_permission(request_id, "allow_once")
+        .await
+        .expect("respond_permission during prompt");
+
+    let resp = handle.await.expect("spawned task join");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    client.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn respond_permission_unknown_id_is_protocol_error() {
     let dir = common::temp_dir("perm_unknown");

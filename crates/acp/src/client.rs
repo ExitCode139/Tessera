@@ -13,7 +13,9 @@
 //!   reap——zombie 由父进程退出回收）。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
@@ -62,6 +64,13 @@ pub struct AcpClient {
     initialized: bool,
     reaped: bool,
 }
+
+/// 拥有型 prompt 请求 future（T4B）：`'static + Send`——宿主常驻任务
+/// （`tokio::spawn`）可跨 `select!` 分支持有并驱动。[`AcpClient::prompt`]
+/// 的 async fn future 借用 `&self`（非 `'static`），无法 box 为常驻任务
+/// 状态；[`AcpClient::prompt_owned`] 内部克隆 SDK `ConnectionTo` 句柄，
+/// 返回 future 不借用任何引用。
+pub type PromptFuture = Pin<Box<dyn Future<Output = Result<PromptResponse, AcpError>> + Send>>;
 
 impl AcpClient {
     /// spawn agent 子进程并建立 ACP 连接（不发送 initialize——见 [`Self::initialize`]）。
@@ -545,6 +554,42 @@ impl AcpClient {
             .await
             .map_err(AcpError::from_sdk)?;
         Ok(response)
+    }
+
+    /// 发出 `session/prompt` 请求，返回**拥有型** future（T4B；语义与
+    /// [`Self::prompt`] 完全一致——同一 `require_initialized` 守卫、同一请求
+    /// 线格式；差异仅在 future 的所有权形态，见 [`PromptFuture`]）。
+    ///
+    /// 响应错误 / 断连在 future 被 await 时浮现（[`AcpError::Agent`] /
+    /// [`AcpError::Protocol`]）；future 被 drop（agent 死亡 / 任务拆除）→
+    /// SDK 发 `$/cancel_request`（与 `prompt` 同语义）。
+    ///
+    /// # Errors
+    ///
+    /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；连接句柄不可用
+    /// （不可达防御）→ [`AcpError::Protocol`]。
+    pub fn prompt_owned(
+        &self,
+        session: &SessionId,
+        blocks: Vec<ContentBlock>,
+    ) -> Result<PromptFuture, AcpError> {
+        self.require_initialized()?;
+        let cx = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| AcpError::Protocol("connection handle unavailable".into()))?
+            .clone();
+        // 拥有型 session（`Arc<str>` 克隆）：async move 块捕获引用而非借用
+        // 调用方——future 才能 `'static`（常驻任务跨 await 持有的前提）。
+        let sid = SessionId::new(session.0.clone());
+        // 拥有型 future：捕获克隆的连接句柄 + session（`'static + Send`）；
+        // 错误映射在 await 时执行（与 `prompt` 同一 `AcpError::from_sdk` 路径）。
+        Ok(Box::pin(async move {
+            cx.send_request(schema::PromptRequest::new(sid, blocks))
+                .block_task()
+                .await
+                .map_err(AcpError::from_sdk)
+        }))
     }
 
     /// `session/update` 通知流（take 语义：第二次调用返回立即关闭的空接收端）。

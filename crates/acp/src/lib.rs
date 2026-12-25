@@ -46,7 +46,9 @@
 //!   类型）、`permission`（session/new 后主动 permission 请求→等待应答→回执块）、
 //!   `prompt_permission`（**prompt 进行中**发射 permission（id 905，toolCall
 //!   kind=execute + rawInput.command 富化）→等待应答→回执块；T4B 继承项 #1
-//!   死锁修复钉扎）、`fs`（fs 读/写请求往返）、`malformed`（流中畸形 JSON 帧）、
+//!   死锁修复钉扎）、`perm_exit`（发射 permission（id 906）后**立即退出**（码
+//!   3）——T4B 断连清理钉扎：宿主常驻循环观测 requests 关闭 → auto-reject
+//!   pending + 清理）、`fs`（fs 读/写请求往返）、`malformed`（流中畸形 JSON 帧）、
 //!   `garbage_init`（initialize 位置畸形帧 + 退出）、`exit_mid`（会话中途退出码
 //!   3）、`bad_version`（initialize 响应 v2）、`version_error`（initialize 错误
 //!   -32022）、`agent_error`（session/new 错误响应）、`exotic`（terminal/未知
@@ -73,7 +75,7 @@ pub mod client;
 pub mod error;
 pub mod types;
 
-pub use client::AcpClient;
+pub use client::{AcpClient, PromptFuture};
 pub use error::AcpError;
 pub use types::{
     AgentCapabilities, AgentRequest, ClientCapabilities, ContentBlock, FsReadTextFileParams,
