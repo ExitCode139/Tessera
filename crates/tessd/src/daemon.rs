@@ -123,6 +123,10 @@ pub fn serve_options(
         allow_injection: config.allow_injection,
         agent: DAEMON_AGENT_LABEL.to_owned(),
         scrollback,
+        // T3 Step 5 接线（workspace_root → RepoIndex/JointStore 适配器）；
+        // 此处暂 None 保编译（index/joint 请求 → 结构化错误）。
+        index: None,
+        joint: None,
     }
 }
 

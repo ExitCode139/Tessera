@@ -318,6 +318,18 @@ impl RepoIndex {
             elapsed: started.elapsed(),
         }
     }
+
+    /// 索引状态快照（T3；tess CLI `index status` / MCP）：文件数、符号总数、
+    /// 最近扫描时刻、根路径。只读访问器（`files`/`symbols`/`last_scan`/`root`
+    /// 私有——本方法为唯一对外窗口）。
+    pub fn status(&self) -> (usize, usize, Option<SystemTime>, PathBuf) {
+        (
+            self.files.len(),
+            self.symbols.values().map(Vec::len).sum(),
+            self.last_scan,
+            self.root.clone(),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

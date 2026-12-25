@@ -707,6 +707,7 @@ dependencies = [
 name = "protocol"
 version = "0.0.0"
 dependencies = [
+ "context",
  "regex",
  "rmcp",
  "serde",

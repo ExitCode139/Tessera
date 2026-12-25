@@ -412,8 +412,10 @@ fn elapsed_ms(started: SystemTime, now: SystemTime) -> Option<u64> {
 }
 
 /// [`SystemTime`] → RFC 3339（UTC，`YYYY-MM-DDTHH:MM:SSZ`）。无第三方依赖
-/// （civil-from-days 用 Hinnant 算法）。
-fn rfc3339(t: SystemTime) -> String {
+/// （civil-from-days 用 Hinnant 算法）。pub（T3）：索引状态 `last_scan` 等
+/// 时间戳格式化（daemon 适配器 / CLI 展示）复用——避免重复实现（audit.rs
+/// 曾因本函数私有而复制；现单一来源）。
+pub fn rfc3339(t: SystemTime) -> String {
     let secs = t
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

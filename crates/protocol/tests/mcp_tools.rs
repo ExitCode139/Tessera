@@ -220,6 +220,10 @@ async fn setup_with(
                 agent: TEST_AGENT.to_owned(),
                 // T2：scrollback 源直通（setup 默认 None；透传测试注入 mock）。
                 scrollback,
+                // T3：索引/联合事件源——mcp_tools 测试不接线（None → 结构化
+                // 错误；index_tools.rs 用真实源钉扎）。
+                index: None,
+                joint: None,
             },
         )
         .expect("serve IPC server");
@@ -454,10 +458,17 @@ async fn default_toolset_excludes_send_input() {
     assert_eq!(
         names,
         vec![
+            // T3：index.* + context.joint_events（ungated 只读工具集）+
+            // 既有 session.list / terminal.read_scrollback。
+            "context.joint_events".to_owned(),
+            "index.files".to_owned(),
+            "index.grep".to_owned(),
+            "index.repo_state".to_owned(),
+            "index.symbols".to_owned(),
             "session.list".to_owned(),
-            "terminal.read_scrollback".to_owned()
+            "terminal.read_scrollback".to_owned(),
         ],
-        "默认（无 --allow-injection）= 只读工具集"
+        "默认（无 --allow-injection）= 只读工具集（T3：+5 index/joint 工具）"
     );
 
     // 调用未注册工具 → JSON-RPC method-not-found（R7：rmcp 默认行为验证）。
@@ -484,7 +495,8 @@ async fn injection_enabled_toolset_includes_send_input() {
         names.contains(&"terminal.send_input".to_owned()),
         "启用 --allow-injection 后应注册 send_input：{names:?}"
     );
-    assert_eq!(names.len(), 3);
+    // T3：7 只读（含 5 index/joint）+ send_input = 8。
+    assert_eq!(names.len(), 8);
 }
 
 #[tokio::test]
@@ -616,7 +628,8 @@ async fn tool_schemas_declare_version_1() {
         .await
         .expect("tools/list")
         .tools;
-    assert_eq!(tools.len(), 3);
+    // T3：8 工具（7 只读 + send_input）。
+    assert_eq!(tools.len(), 8);
     for tool in &tools {
         assert_eq!(
             tool.input_schema.get("version"),

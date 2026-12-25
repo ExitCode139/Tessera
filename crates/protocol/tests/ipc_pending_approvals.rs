@@ -153,6 +153,9 @@ async fn setup(allow_injection: bool) -> Harness {
                 agent: TEST_AGENT.to_owned(),
                 // T2：本测试面不接线 scrollback 源（见 mcp_tools.rs 同注）。
                 scrollback: None,
+                // T3：索引/联合事件源不接线（None → 结构化错误）。
+                index: None,
+                joint: None,
             },
         )
         .expect("serve IPC server");

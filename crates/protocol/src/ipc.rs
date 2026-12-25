@@ -111,6 +111,40 @@ pub enum IpcRequest {
     /// 不可实现（无 list-pending 变体 + bridge pending 表私有）——本变体
     /// 为 controller 批准的最小协议扩展。
     ListPendingApprovals,
+    /// 索引查询（T3；MCP `index.files` / `index.symbols` / `index.grep`）。
+    /// `kind` 判别查询类型；`pattern` = 查询词（symbols/grep = 子串，files =
+    /// glob）；`limit` = 命中上限（响应行预算保护）。经
+    /// [`ServeOptions::index`]（源未配置 → 结构化错误）。
+    IndexQuery {
+        kind: IndexQueryKind,
+        pattern: String,
+        limit: usize,
+    },
+    /// 仓库状态现场查询（T3；MCP `index.repo_state` + tess CLI）。无缓存
+    /// （Review Focus #4：dirty/commit/branch-switch 即时反映）。
+    RepoState,
+    /// 联合事件查询（T3；MCP `context.joint_events`）。`pane` / `since`
+    /// 过滤（[`JointSource::query`]）。经 [`ServeOptions::joint`]。
+    JointEvents {
+        pane: Option<String>,
+        since: Option<u64>,
+    },
+    /// 索引状态（tess CLI `index status`）：files/symbols/last_scan/root。
+    IndexStatus,
+    /// 索引全量重建（tess CLI `index rebuild`）：触发 full_scan，返回统计。
+    IndexRebuild,
+}
+
+/// 索引查询类型（[`IpcRequest::IndexQuery`] 判别；T3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexQueryKind {
+    /// 文件 glob 查询（`index.files`）。
+    Files,
+    /// 符号子串查询（`index.symbols`）。
+    Symbols,
+    /// 正文 grep（`index.grep`）。
+    Grep,
 }
 
 /// IPC 响应（daemon → client）。`type` 字段判别。
@@ -136,6 +170,26 @@ pub enum IpcResponse {
     PendingApprovals {
         approvals: Vec<PendingApprovalSummary>,
     },
+    /// [`IpcRequest::IndexQuery`] 成功（T3）：`kind` 决定 `hits` 载荷形态
+    /// （Files → 路径串；Symbols → [`SymbolHitDto`]；Grep → [`LineHitDto`]）。
+    /// 统一变体 + 判别字段（agent 按请求 kind 解读）。
+    IndexResults {
+        kind: IndexQueryKind,
+        hits: Vec<IndexHitDto>,
+    },
+    /// [`IpcRequest::RepoState`] 成功（T3）：现场仓库状态（无缓存）。
+    RepoStateInfo { state: RepoStateDto },
+    /// [`IpcRequest::JointEvents`] 成功（T3）：联合事件（升序）。`truncated`
+    /// = 响应经行预算封顶（[`fit_joint_events_response`] 自最旧丢弃——诚实
+    /// 标记，仿 [`IpcResponse::Scrollback`]）。
+    JointEventsResponse {
+        events: Vec<JointEventDto>,
+        truncated: bool,
+    },
+    /// [`IpcRequest::IndexStatus`] 成功（tess CLI `index status`）。
+    IndexStatusResponse { status: IndexStatusDto },
+    /// [`IpcRequest::IndexRebuild`] 成功（tess CLI `index rebuild`）。
+    IndexRebuildResponse { stats: ScanStatsDto },
     /// 操作被拒绝 / 失败（消息说明原因）。畸形请求行亦回此变体
     /// （服务器继续服务，R7）。
     Error { message: String },
@@ -335,6 +389,13 @@ pub struct ServeOptions {
     /// 注：本字段为 trait object → `ServeOptions` 不再派生 `Debug`
     /// （`dyn ScrollbackSource` 非 Debug；Clone 保留）。
     pub scrollback: Option<Arc<dyn ScrollbackSource>>,
+    /// 索引源（T3）：daemon 接线 `context::index::RepoIndex`（经 workspace_root
+    /// 配置 + 适配器）。`None`（未配置 `--workspace`）→ 索引请求返回结构化
+    /// 错误（"workspace not configured"——诚实报告，不伪造）。
+    pub index: Option<Arc<dyn IndexSource>>,
+    /// 联合事件源（T3）：daemon 接线 `context::joint::JointStore`（collector
+    /// 喂事件）。`None` → [`IpcRequest::JointEvents`] 返回结构化错误。
+    pub joint: Option<Arc<dyn JointSource>>,
 }
 
 /// Scrollback 读取结果（[`ScrollbackSource::read`] 返回）：行集 + 诚实
@@ -357,6 +418,165 @@ pub trait ScrollbackSource: Send + Sync + 'static {
     /// 读取 `pane` 的行集（`range` = 末尾 N 行；`None` = 全部可用）。
     /// 返回 `None` = 未知 pane（dispatch 映射 [`IpcResponse::Error`]）。
     fn read(&self, pane: &str, range: Option<u64>) -> Option<ScrollbackLines>;
+}
+
+// ---------------------------------------------------------------------------
+// T3：索引 / 联合事件线格式（DTO + 源 trait）
+// ---------------------------------------------------------------------------
+//
+// 设计（仿 [`ScrollbackSource`] / [`ScrollbackLines`] 模式）：protocol 不依赖
+// context（领域 crate），线格式为本 crate 持有的 DTO；daemon（tessd）侧实现
+// 源 trait 并把 context 类型转换为 DTO。DTO 用 String（路径 lossy）/ u64
+// （elapsed 毫秒）避开 `PathBuf` 非 UTF-8 与 `Duration` 不可 serde 的问题。
+
+/// 符号种类（线形态；对应 `context::index::SymbolKind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKindDto {
+    /// 函数（含方法）。
+    Function,
+    /// 结构体。
+    Struct,
+    /// 枚举。
+    Enum,
+    /// trait / interface。
+    Trait,
+    /// impl 块。
+    Impl,
+    /// 常量。
+    Const,
+    /// 类。
+    Class,
+}
+
+/// 一个符号（线形态；位置 0-based）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolDto {
+    /// 符号名。
+    pub name: String,
+    /// 种类。
+    pub kind: SymbolKindDto,
+    /// 起始行（0-based）。
+    pub start_line: u32,
+    /// 起始列（0-based）。
+    pub start_col: u32,
+    /// 结束行（0-based）。
+    pub end_line: u32,
+}
+
+/// 索引命中（[`IpcResponse::IndexResults`] 载荷；`kind` 判别形态）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "hit", rename_all = "snake_case")]
+pub enum IndexHitDto {
+    /// 文件命中（`index.files`）：repo 根相对路径。
+    File { path: String },
+    /// 符号命中（`index.symbols`）。
+    Symbol {
+        /// 所在文件（repo 根相对路径）。
+        path: String,
+        /// 符号。
+        symbol: SymbolDto,
+    },
+    /// grep 行命中（`index.grep`）。
+    Line {
+        /// 所在文件（repo 根相对路径）。
+        path: String,
+        /// 行号（1-based）。
+        line_no: u32,
+        /// 行文本。
+        text: String,
+    },
+}
+
+/// 仓库状态（线形态；对应 `context::index::RepoState`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoStateDto {
+    /// 当前分支（detached → `"HEAD"`；空仓库 → 空串）。
+    pub branch: String,
+    /// HEAD commit sha（空仓库 → 空串）。
+    pub head: String,
+    /// dirty 文件（repo 根相对路径，含未跟踪）。
+    pub dirty: Vec<String>,
+}
+
+/// 扫描统计（线形态；elapsed 毫秒——`Duration` 不可 serde）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanStatsDto {
+    /// 索引内文件数。
+    pub files: usize,
+    /// 索引内符号总数。
+    pub symbols: usize,
+    /// 本次扫描耗时（毫秒）。
+    pub elapsed_ms: u64,
+}
+
+/// 索引状态（tess CLI `index status`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStatusDto {
+    /// 索引内文件数。
+    pub files: usize,
+    /// 索引内符号总数。
+    pub symbols: usize,
+    /// 最近扫描时刻（RFC 3339 UTC；未扫描 → None）。
+    pub last_scan: Option<String>,
+    /// 索引根（绝对路径）。
+    pub root: String,
+}
+
+/// 命令块（线形态；对应 `context::CommandBlock`——联合事件的命令侧）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandBlockDto {
+    /// 来源 pane。
+    pub pane: String,
+    /// 命令文本。
+    pub command: String,
+    /// 工作目录。
+    pub cwd: Option<String>,
+    /// 退出码。
+    pub exit_code: Option<i32>,
+    /// 命令输出。
+    pub output: String,
+    /// 执行时长（毫秒）。
+    pub duration_ms: Option<u64>,
+    /// 时间戳（RFC 3339）。
+    pub timestamp: Option<String>,
+    /// 是否结构化。
+    pub structured: bool,
+}
+
+/// 联合事件（线形态；对应 `context::joint::JointEvent`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointEventDto {
+    /// 命令块。
+    pub block: CommandBlockDto,
+    /// 组合时刻仓库状态。
+    pub repo: RepoStateDto,
+    /// cwd 前缀下的 dirty 文件（绝对路径）。
+    pub dirty_under_cwd: Vec<String>,
+}
+
+/// 索引源（T3）：daemon 侧实现（包装 `context::index::RepoIndex`），IPC
+/// server 经 [`ServeOptions::index`] 持有。同步方法（index 经 `Mutex` 守卫，
+/// 临界区 = 查询/重建；无 await 持有）。`Send + Sync + 'static`。
+pub trait IndexSource: Send + Sync + 'static {
+    /// 符号查询（大小写不敏感子串；`limit` 截断）。
+    fn query_symbols(&self, q: &str, limit: usize) -> Vec<(String, SymbolDto)>;
+    /// 文件 glob 查询（`limit` 截断）。
+    fn query_files(&self, glob: &str, limit: usize) -> Vec<String>;
+    /// 正文 grep（`limit` 截断）。
+    fn grep(&self, q: &str, limit: usize) -> Vec<(String, u32, String)>;
+    /// 仓库状态（现场，无缓存）。
+    fn repo_state(&self) -> RepoStateDto;
+    /// 索引状态。
+    fn status(&self) -> IndexStatusDto;
+    /// 全量重建 → 统计。Err = 重建失败（诚实报告）。
+    fn rebuild(&self) -> Result<ScanStatsDto, String>;
+}
+
+/// 联合事件源（T3）：daemon 侧实现（包装 `context::joint::JointStore`）。
+pub trait JointSource: Send + Sync + 'static {
+    /// 查询联合事件：`pane` 过滤 + `since`（摄入时刻，epoch 毫秒）过滤。
+    fn query(&self, pane: Option<&str>, since_ms: Option<u64>) -> Vec<JointEventDto>;
 }
 
 /// IPC server：绑定端点（[`IpcServer::bind`]）后由 [`IpcServer::serve`]
@@ -650,6 +870,131 @@ async fn dispatch(
                 approvals: bridge.list_pending(),
             }
         }
+        // -------------------------------------------------------------------------
+        // T3：索引 / 联合事件臂（只读约定：先写 v2 ToolCall 审计，fail-closed）
+        // -------------------------------------------------------------------------
+        IpcRequest::IndexQuery {
+            kind,
+            pattern,
+            limit,
+        } => {
+            let tool = match kind {
+                IndexQueryKind::Files => "index.files",
+                IndexQueryKind::Symbols => "index.symbols",
+                IndexQueryKind::Grep => "index.grep",
+            };
+            let summary = format!("kind={tool} pattern={pattern} limit={limit}");
+            if let Err(e) = bridge.log_tool_call(&opts.agent, tool, &summary, None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.index.as_deref() else {
+                return IpcResponse::Error {
+                    message: "workspace not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            let hits = match kind {
+                IndexQueryKind::Files => source
+                    .query_files(&pattern, limit)
+                    .into_iter()
+                    .map(|path| IndexHitDto::File { path })
+                    .collect(),
+                IndexQueryKind::Symbols => source
+                    .query_symbols(&pattern, limit)
+                    .into_iter()
+                    .map(|(path, symbol)| IndexHitDto::Symbol { path, symbol })
+                    .collect(),
+                IndexQueryKind::Grep => source
+                    .grep(&pattern, limit)
+                    .into_iter()
+                    .map(|(path, line_no, text)| IndexHitDto::Line {
+                        path,
+                        line_no,
+                        text,
+                    })
+                    .collect(),
+            };
+            IpcResponse::IndexResults { kind, hits }
+        }
+        IpcRequest::RepoState => {
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "index.repo_state", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.index.as_deref() else {
+                return IpcResponse::Error {
+                    message: "workspace not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            IpcResponse::RepoStateInfo {
+                state: source.repo_state(),
+            }
+        }
+        IpcRequest::JointEvents { pane, since } => {
+            let summary = format!(
+                "pane={} since={}",
+                pane.as_deref().unwrap_or("*"),
+                since.map_or_else(|| "all".to_owned(), |s| s.to_string())
+            );
+            if let Err(e) = bridge.log_tool_call(
+                &opts.agent,
+                "context.joint_events",
+                &summary,
+                pane.as_deref(),
+            ) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.joint.as_deref() else {
+                return IpcResponse::Error {
+                    message: "joint events not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            // 行预算封顶（仿 scrollback）：序列化响应必须 ≤ MAX_LINE_BYTES
+            // （客户端 take 限界）。超限 → 自最旧丢弃，诚实 truncated=true。
+            let (events, truncated) =
+                fit_joint_events_response(source.query(pane.as_deref(), since));
+            IpcResponse::JointEventsResponse { events, truncated }
+        }
+        IpcRequest::IndexStatus => {
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "index.status", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.index.as_deref() else {
+                return IpcResponse::Error {
+                    message: "workspace not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            IpcResponse::IndexStatusResponse {
+                status: source.status(),
+            }
+        }
+        IpcRequest::IndexRebuild => {
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "index.rebuild", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.index.as_deref() else {
+                return IpcResponse::Error {
+                    message: "workspace not configured (daemon started without --workspace)"
+                        .to_owned(),
+                };
+            };
+            match source.rebuild() {
+                Ok(stats) => IpcResponse::IndexRebuildResponse { stats },
+                Err(e) => IpcResponse::Error { message: e },
+            }
+        }
     }
 }
 
@@ -687,6 +1032,49 @@ fn fit_scrollback_response(lines: &[String], truncated: bool) -> (Vec<String>, b
         truncated = true;
     }
     (lines[start..].to_vec(), truncated)
+}
+
+/// 联合事件响应行预算封顶（T3，仿 [`fit_scrollback_response`]）：保证序列化
+/// 响应行 ≤ [`MAX_LINE_BYTES`]（客户端 `take` 限界）。语义：自**最新事件**起
+/// 累计（精确序列化成本），预算耗尽 → 丢弃更旧事件（保留最新尾部），
+/// `truncated=true`（诚实：有事件未送达）。单事件超预算 → 空集 + truncated。
+fn fit_joint_events_response(events: Vec<JointEventDto>) -> (Vec<JointEventDto>, bool) {
+    /// 固定帧开销余量：`{"type":"joint_events_response","truncated":false}` + 换行 + 裕量。
+    const FIXED_OVERHEAD: usize = 112;
+    /// 每事件分隔符（`,`）+ 裕量。
+    const EVENT_SEPARATOR: usize = 2;
+    let mut remaining = (MAX_LINE_BYTES as usize).saturating_sub(FIXED_OVERHEAD);
+    let mut truncated = false;
+    // [start, len) 为保留尾部；自尾向前累计。
+    let mut start = events.len();
+    while start > 0 {
+        let evt = &events[start - 1];
+        // JointEventDto 序列化必成功；map_or 防御分支 = 最坏转义膨胀 + 引号。
+        let cost = serde_json::to_string(evt).map_or(evt_serialized_len_fallback(evt), |s| s.len())
+            + EVENT_SEPARATOR;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        start -= 1;
+    }
+    if start > 0 {
+        truncated = true;
+    }
+    (events[start..].to_vec(), truncated)
+}
+
+/// 单事件序列化长度回退估计（防御分支：理论不可达，serde 对 String 必成功）。
+fn evt_serialized_len_fallback(evt: &JointEventDto) -> usize {
+    // 字段长度 + 控制字符转义膨胀上界（6 倍）+ JSON 结构引号/逗号裕量。
+    let base = evt.block.command.len()
+        + evt.block.output.len()
+        + evt.block.pane.len()
+        + evt.repo.branch.len()
+        + evt.repo.head.len()
+        + evt.dirty_under_cwd.iter().map(|p| p.len()).sum::<usize>()
+        + evt.repo.dirty.iter().map(|p| p.len()).sum::<usize>();
+    base * 6 + 256
 }
 
 /// 连接任务：行协议读写循环。畸形行 → 错误响应并**继续服务**（R7：不

@@ -42,7 +42,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcError, IpcRequest, IpcResponse, ServerHello};
+use crate::ipc::{
+    IPC_PROTOCOL_VERSION, IndexHitDto, IndexQueryKind, IpcClient, IpcError, IpcRequest,
+    IpcResponse, ServerHello,
+};
 
 /// 工具 schema 版本（§4.4）：`inputSchema.version` 声明值。
 pub const SCHEMA_VERSION: u32 = 1;
@@ -273,6 +276,309 @@ fn send_input_route() -> ToolRoute<TesseraMcpHandler> {
 }
 
 // ---------------------------------------------------------------------------
+// T3：index.* + context.joint_events（ungated 只读工具集；T5 ToolPolicy 后
+// 移入 opt-in——行为变更由 T5 测试钉扎）
+// ---------------------------------------------------------------------------
+
+/// 索引查询默认 limit（响应行预算保护；schema 默认值与之对齐）。
+const INDEX_DEFAULT_LIMIT: usize = 100;
+
+fn index_files_tool() -> Tool {
+    Tool::new_with_raw(
+        "index.files",
+        Some(Cow::Borrowed(
+            "List files in the indexed repository whose basename matches a glob pattern (e.g. \"*.rs\"). Returns repo-root-relative paths. Index = git-tracked files intersected with supported languages.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Glob pattern matched against file basenames (e.g. \"*.ts\")." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 100)." },
+            },
+            "required": ["pattern"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn index_symbols_tool() -> Tool {
+    Tool::new_with_raw(
+        "index.symbols",
+        Some(Cow::Borrowed(
+            "Search indexed code symbols (functions, structs, enums, traits, classes, constants) by case-insensitive substring. Returns path + symbol name/kind/line for each hit.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Case-insensitive substring matched against symbol names." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 100)." },
+            },
+            "required": ["pattern"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn index_grep_tool() -> Tool {
+    Tool::new_with_raw(
+        "index.grep",
+        Some(Cow::Borrowed(
+            "Grep indexed source files for a substring. Returns path + line number + line text for each hit (indexed files only).",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Substring to search for in file contents." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 100)." },
+            },
+            "required": ["pattern"],
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn index_repo_state_tool() -> Tool {
+    Tool::new_with_raw(
+        "index.repo_state",
+        Some(Cow::Borrowed(
+            "Get the live git state of the indexed repository: current branch, HEAD commit sha, and dirty files (including untracked). Queried on demand — always current, never cached.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+fn joint_events_tool() -> Tool {
+    Tool::new_with_raw(
+        "context.joint_events",
+        Some(Cow::Borrowed(
+            "List recent joint events: terminal command executions fused with the repository state (branch/HEAD/dirty) at execution time, plus dirty files under the command's cwd. Filter by pane and/or since (epoch milliseconds). The result carries `truncated`: true when older events were dropped to fit the response budget.",
+        )),
+        schema_arc(json!({
+            "type": "object",
+            "properties": {
+                "pane": { "type": "string", "description": "Only events from this pane (omit: all panes)." },
+                "since": { "type": "integer", "minimum": 0, "description": "Only events ingested at or after this epoch-millisecond timestamp (omit: all)." },
+            },
+            "additionalProperties": false,
+            "version": SCHEMA_VERSION,
+        })),
+    )
+    .annotate(ToolAnnotations::new().read_only(true))
+}
+
+#[derive(Deserialize)]
+struct IndexQueryArgs {
+    pattern: String,
+    #[serde(default = "default_index_limit")]
+    limit: usize,
+}
+
+fn default_index_limit() -> usize {
+    INDEX_DEFAULT_LIMIT
+}
+
+#[derive(Deserialize)]
+struct JointEventsArgs {
+    #[serde(default)]
+    pane: Option<String>,
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+fn index_files_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        index_files_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: IndexQueryArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::IndexQuery {
+                        kind: IndexQueryKind::Files,
+                        pattern: args.pattern,
+                        limit: args.limit,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::IndexResults { hits, .. }) => {
+                        let files: Vec<&str> = hits
+                            .iter()
+                            .filter_map(|h| match h {
+                                IndexHitDto::File { path } => Some(path.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        Ok(CallToolResult::structured(json!({ "files": files })).into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn index_symbols_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        index_symbols_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: IndexQueryArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::IndexQuery {
+                        kind: IndexQueryKind::Symbols,
+                        pattern: args.pattern,
+                        limit: args.limit,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::IndexResults { hits, .. }) => {
+                        let symbols: Vec<Value> = hits
+                            .iter()
+                            .filter_map(|h| match h {
+                                IndexHitDto::Symbol { path, symbol } => Some(json!({
+                                    "path": path,
+                                    "name": symbol.name,
+                                    "kind": symbol.kind,
+                                    "start_line": symbol.start_line,
+                                    "start_col": symbol.start_col,
+                                    "end_line": symbol.end_line,
+                                })),
+                                _ => None,
+                            })
+                            .collect();
+                        Ok(CallToolResult::structured(json!({ "symbols": symbols })).into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn index_grep_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        index_grep_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: IndexQueryArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::IndexQuery {
+                        kind: IndexQueryKind::Grep,
+                        pattern: args.pattern,
+                        limit: args.limit,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::IndexResults { hits, .. }) => {
+                        let lines: Vec<Value> = hits
+                            .iter()
+                            .filter_map(|h| match h {
+                                IndexHitDto::Line {
+                                    path,
+                                    line_no,
+                                    text,
+                                } => Some(json!({
+                                    "path": path,
+                                    "line_no": line_no,
+                                    "text": text,
+                                })),
+                                _ => None,
+                            })
+                            .collect();
+                        Ok(CallToolResult::structured(json!({ "lines": lines })).into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn index_repo_state_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        index_repo_state_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                match ctx.service.ipc.request(IpcRequest::RepoState).await {
+                    Ok(IpcResponse::RepoStateInfo { state }) => {
+                        Ok(CallToolResult::structured(json!({
+                            "branch": state.branch,
+                            "head": state.head,
+                            "dirty": state.dirty,
+                        }))
+                        .into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+fn joint_events_route() -> ToolRoute<TesseraMcpHandler> {
+    ToolRoute::new_dyn(
+        joint_events_tool(),
+        |ctx: ToolCallContext<'_, TesseraMcpHandler>| {
+            Box::pin(async move {
+                let args: JointEventsArgs = match parse_tool_args(ctx.arguments) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(tool_error(e).into()),
+                };
+                match ctx
+                    .service
+                    .ipc
+                    .request(IpcRequest::JointEvents {
+                        pane: args.pane,
+                        since: args.since,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::JointEventsResponse { events, truncated }) => {
+                        Ok(CallToolResult::structured(json!({
+                            "events": events,
+                            "truncated": truncated,
+                        }))
+                        .into())
+                    }
+                    Ok(other) => Ok(tool_error(format!("unexpected response: {other:?}")).into()),
+                    Err(e) => Ok(tool_error(e.to_string()).into()),
+                }
+            })
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
 
@@ -314,7 +620,14 @@ where
     router.tool_router.transparent_when_not_found = true;
     router = router
         .with_tool(session_list_route())
-        .with_tool(read_scrollback_route());
+        .with_tool(read_scrollback_route())
+        // T3：index.* + context.joint_events——ungated 注册（只读安全；T5 引入
+        // ToolPolicy 后移入 opt-in，行为变更由 T5 测试钉扎）。
+        .with_tool(index_files_route())
+        .with_tool(index_symbols_route())
+        .with_tool(index_grep_route())
+        .with_tool(index_repo_state_route())
+        .with_tool(joint_events_route());
     // §9.5：send_input 仅在守护进程 allow_injection 时注册（默认 = 只读集）。
     let router = if hello.allow_injection {
         router.with_tool(send_input_route())

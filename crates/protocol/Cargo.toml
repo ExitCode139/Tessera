@@ -42,3 +42,7 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # rmcp 测试客户端（Task 7）：进程内 MCP client 经 duplex 流驱动真实的
 # run_mcp_server_on。feature 并集只影响测试目标——常规构建保持最小 features。
 rmcp = { version = "=3.17.0", default-features = false, features = ["client"] }
+# T3：index_tools.rs 用真实 fixture git 仓库 + context::index::RepoIndex 钉扎
+# "fixture 仓库经 IPC 查询"（测试目标专属——生产依赖图不变：protocol 仍不
+# 依赖 context；线格式 DTO + 源 trait 解耦，daemon 侧适配器转换）。
+context = { path = "../context" }

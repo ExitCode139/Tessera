@@ -171,6 +171,9 @@ async fn setup() -> Result<Harness, String> {
                 agent: HARNESS_AGENT.to_owned(),
                 // T2：harness 不接线 scrollback 源。
                 scrollback: None,
+                // T3：索引/联合事件源不接线（None → 结构化错误）。
+                index: None,
+                joint: None,
             },
         )
         .map_err(|e| format!("serve IPC server: {e}"))?;
