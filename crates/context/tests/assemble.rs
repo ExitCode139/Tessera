@@ -214,6 +214,52 @@ fn enforce_budget_zero_budget_is_honest() {
     assert!(!out.warnings.is_empty());
 }
 
+#[test]
+fn enforce_budget_marker_only_is_honest_floor() {
+    // Minor 5 钉扎：budget ∈ [1, 标记成本) → 前缀 + 标记无法同容纳 →
+    // **仅标记**（诚实下限：tokens_estimate > budget——标记自身超预算，
+    // 不伪造、不静默压到预算内）。已知向量："x"×40 = 10 token；budget=3；
+    // 标记 "\n[... 10 tokens omitted ...]" = 28 chars → ceil(28/4) = 7 > 3。
+    let asm = ContextAssembler::with_budget(3);
+    let text = "x".repeat(40);
+    let est = ContextAssembler::estimate_tokens(&text);
+    assert_eq!(est, 10, "前置：40 ASCII chars → 10 token");
+    let slice = context::assemble::AssembledSlice {
+        text,
+        tokens_estimate: est,
+        truncated: false,
+        warnings: Vec::new(),
+    };
+    let out = asm.enforce_budget(slice);
+    assert!(out.truncated, "必须标记 truncated");
+    // 诚实下限：仅标记的估计**超过**预算（标记自身放不下——不压到预算内）。
+    assert!(
+        out.tokens_estimate > 3,
+        "仅标记诚实下限必须 > 预算：{}",
+        out.tokens_estimate
+    );
+    assert_eq!(
+        out.tokens_estimate, 7,
+        "标记已知向量：28 chars / 4 向上取整"
+    );
+    // 仅标记输出：无任何前缀幸存（前缀完全牺牲）。
+    let expected_marker = format!("\n[... {} tokens omitted ...]", 10);
+    assert_eq!(out.text, expected_marker, "仅标记输出（无前缀）");
+    assert!(
+        !out.text.contains('x'),
+        "前缀必须完全牺牲（不伪造内容）：{}",
+        out.text
+    );
+    // warning 必须解释仅标记降级（事件总线 + 审计通道消费）。
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("only the truncation marker fits")),
+        "warning 必须说明仅标记降级：{:?}",
+        out.warnings
+    );
+}
+
 // ---------------------------------------------------------------------------
 // assemble_static：AGENTS.md 向上查找 + 环境元数据
 // ---------------------------------------------------------------------------

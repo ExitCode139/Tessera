@@ -34,6 +34,21 @@ pub const DEFAULT_RING_PER_PANE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_RING_GLOBAL_BYTES: u64 = 64 * 1024 * 1024;
 /// 上下文 token 预算默认值（T5/D15；`--context-budget` 覆盖）。
 pub const DEFAULT_CONTEXT_BUDGET: u64 = 4096;
+/// `--context-budget` 上界（T5 fix round Minor 2）：保证 `ContextAssembled`
+/// 序列化响应行 ≤ IPC 单行上限 `MAX_LINE_BYTES`（1 MiB——客户端 `take`
+/// 限界；超限 → 读层截断 → 残缺 JSON → 协议错误）。
+///
+/// **推导（最坏情形，代码注释钉扎）**：
+/// - 估计器字节/token 上界：CJK 1 字 = 1 token（≤ 3 UTF-8 字节）；非 CJK
+///   4 字 = 1 token，每字 ≤ 4 UTF-8 字节（astral，如 emoji）→ **≤ 16 字节/
+///   token**（取 astral 上界；CJK 3 字节/token 更低）。
+/// - 行预算半留：512 KiB 留予 `slice.text`，512 KiB 留予 JSON 帧 + warnings
+///   + 控制字符转义膨胀 + 审计邻接结构（裕量）。
+/// - max = 512 KiB / 16 字节/token = **32768**（2^15）token。即便按最坏
+///   转义膨胀（控制字符 → 24 字节/token）亦 32768 × 24 = 768 KiB < 1 MiB。
+///
+/// 默认 4096 的 8×——远超任何现实组装上下文需求（D15 预算本意即受限）。
+pub const MAX_CONTEXT_BUDGET_TOKENS: u64 = 32_768;
 
 /// tessd 命令行接口。
 #[derive(Debug, Parser)]
@@ -89,7 +104,8 @@ pub enum Command {
         /// 任一失败 → 已启动 agent 全部停止、不占端点）。
         #[arg(long, value_name = "SPEC", value_parser = parse_agent_spec)]
         agent: Vec<AgentCli>,
-        /// opt-in 工具组（T5；可重复）。值：`index` | `context-archive`。
+        /// opt-in 工具组（T5；可重复）。值：`index` | `context-archive`
+        /// （snake `context_archive` 亦接受——与 Hello 线形态同组，Minor 8）。
         /// 非法值（含 `core`——Core 恒注册、非 opt-in）→ usage 错误
         /// （exit 2，clap value_parser）。缺席 → 默认工具集（Core 4 工具，
         /// R21 收窄——index.* 不再 ungated）。
@@ -99,11 +115,13 @@ pub enum Command {
             value_parser = parse_tool_group
         )]
         tool_group: Vec<ToolGroup>,
-        /// 上下文 token 预算（T5/D15；默认 4096）。超预算 → 静态/动态层
+        /// 上下文 token 预算（T5/D15；默认 4096，上界
+        /// [`MAX_CONTEXT_BUDGET_TOKENS`]——超限 → usage 错误 exit 2，保证
+        /// `ContextAssembled` 响应行 ≤ 1 MiB IPC 单行限）。超预算 → 静态/动态层
         /// 截断（诚实 `truncated` + 事件总线告警 + 审计注记
         /// `budget_exceeded`）。估计器 = 确定性启发式（无外部 tokenizer，
         /// R13——误差方向见 `context::assemble` 模块文档）。
-        #[arg(long, value_name = "TOKENS")]
+        #[arg(long, value_name = "TOKENS", value_parser = parse_context_budget)]
         context_budget: Option<u64>,
     },
     /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
@@ -121,16 +139,36 @@ fn parse_agent_spec(spec: &str) -> Result<AgentCli, String> {
 
 /// clap `value_parser`：`--tool-group <GROUP>` 解析（T5；非法 → usage
 /// 错误 exit 2）。`core` **拒绝**：Core 组恒注册、非 opt-in（无静默忽略——
-/// 诚实错误提示用户该组无需启用）。
+/// 诚实错误提示用户该组无需启用）。kebab `context-archive`（CLI 惯例）与
+/// snake `context_archive`（Hello 线形态）**同接受**——同组无歧义
+/// （Minor 8：操作者拼写分歧消解）。
 fn parse_tool_group(s: &str) -> Result<ToolGroup, String> {
     match s {
         "index" => Ok(ToolGroup::Index),
-        "context-archive" => Ok(ToolGroup::ContextArchive),
+        "context-archive" | "context_archive" => Ok(ToolGroup::ContextArchive),
         "core" => Err("tool group 'core' is always enabled and cannot be opted into".to_owned()),
         other => Err(format!(
             "invalid tool group '{other}' (expected: index | context-archive)"
         )),
     }
+}
+
+/// clap `value_parser`：`--context-budget <TOKENS>` 解析（T5；非数字 →
+/// clap 解析错误 exit 2；超上界 → usage 错误 exit 2——与 `--tool-group`
+/// 非法值同路径，R7）。上界 [`MAX_CONTEXT_BUDGET_TOKENS`] 保证
+/// `ContextAssembled` 序列化响应行 ≤ 1 MiB IPC 单行限（推导见常量注释；
+/// Minor 2——无界预算 + 大 AGENTS.md → 超限响应 → 客户端读层截断 → 协议错误）。
+fn parse_context_budget(s: &str) -> Result<u64, String> {
+    let v: u64 = s
+        .parse()
+        .map_err(|e| format!("invalid context budget '{s}': {e}"))?;
+    if v > MAX_CONTEXT_BUDGET_TOKENS {
+        return Err(format!(
+            "context budget {v} exceeds maximum {MAX_CONTEXT_BUDGET_TOKENS} \
+             (serialized context response must stay under the 1 MiB IPC line limit)"
+        ));
+    }
+    Ok(v)
 }
 
 /// 审计 sink（Task 1 v2）：生产轮转目录 vs hermetic 单文件。

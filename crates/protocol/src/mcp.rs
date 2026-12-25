@@ -712,7 +712,7 @@ fn context_restore_tool() -> Tool {
     Tool::new_with_raw(
         "context.restore",
         Some(Cow::Borrowed(
-            "Restore a previously archived session context from the sidecar path (or its parent directory) returned by context.archive. Verifies the sha256 integrity anchor and returns the blocks/joints (line-budget capped, honest `truncated`).",
+            "Restore a previously archived session context from the sidecar path (or its parent directory) returned by context.archive. Recomputes the sidecar's sha256 and checks it is self-consistent with the stored reference (a corrupted or truncated file fails the structural/sha check; a path-only reference cannot detect external tampering), then returns the blocks/joints (line-budget capped, honest `truncated`).",
         )),
         schema_arc(json!({
             "type": "object",

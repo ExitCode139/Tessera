@@ -370,6 +370,24 @@ fn tool_group_invalid_value_is_usage_error() {
 }
 
 #[test]
+fn tool_group_accepts_snake_case_alias() {
+    // Minor 8：kebab `context-archive`（CLI 惯例）与 snake `context_archive`
+    // （Hello 线形态）同接受——同组无歧义（操作者拼写分歧消解）。
+    use protocol::ipc::ToolGroup;
+    let cli = Cli::try_parse_from(["tessd", "daemon", "--tool-group", "context_archive"]).unwrap();
+    assert_eq!(
+        Config::from_cli(&cli).tool_groups,
+        vec![ToolGroup::ContextArchive]
+    );
+    // kebab 形态保持（回归钉扎）。
+    let cli = Cli::try_parse_from(["tessd", "daemon", "--tool-group", "context-archive"]).unwrap();
+    assert_eq!(
+        Config::from_cli(&cli).tool_groups,
+        vec![ToolGroup::ContextArchive]
+    );
+}
+
+#[test]
 fn tool_group_is_daemon_only() {
     // mcp 代理无 --tool-group（解析错误——无静默忽略）。
     assert!(Cli::try_parse_from(["tessd", "mcp", "--tool-group", "index"]).is_err());
@@ -396,6 +414,39 @@ fn context_budget_invalid_value_is_parse_error() {
     // 负数 / 非数字 → clap u64 解析错误（无静默回退）。
     assert!(Cli::try_parse_from(["tessd", "daemon", "--context-budget", "-1"]).is_err());
     assert!(Cli::try_parse_from(["tessd", "daemon", "--context-budget", "abc"]).is_err());
+}
+
+#[test]
+fn context_budget_above_max_is_usage_error() {
+    // Minor 2：超上界 → clap value_parser 错误（二进制 exit 2 路径——与
+    // --tool-group 非法值同路）。上界保证 ContextAssembled 响应行 ≤ 1 MiB。
+    use tessd::config::MAX_CONTEXT_BUDGET_TOKENS;
+    let over = MAX_CONTEXT_BUDGET_TOKENS + 1;
+    let err = Cli::try_parse_from(["tessd", "daemon", "--context-budget", &over.to_string()])
+        .expect_err("超上界预算应拒绝");
+    let msg = err.to_string();
+    assert!(msg.contains("exceeds maximum"), "错误应说明上界：{msg}");
+    // 远超上界（如 1_000_000）同拒绝。
+    assert!(Cli::try_parse_from(["tessd", "daemon", "--context-budget", "1000000"]).is_err());
+}
+
+#[test]
+fn context_budget_at_max_accepted() {
+    // 边界值（= 上界）接受；默认不受影响（4096 < 上界）。
+    use tessd::config::{DEFAULT_CONTEXT_BUDGET, MAX_CONTEXT_BUDGET_TOKENS};
+    let cli = Cli::try_parse_from([
+        "tessd",
+        "daemon",
+        "--context-budget",
+        &MAX_CONTEXT_BUDGET_TOKENS.to_string(),
+    ])
+    .expect("上界边界值应接受");
+    assert_eq!(
+        Config::from_cli(&cli).context_budget,
+        MAX_CONTEXT_BUDGET_TOKENS
+    );
+    // 默认仍在界内（4096 ≤ 32768——编译期断言）。
+    const { assert!(DEFAULT_CONTEXT_BUDGET <= MAX_CONTEXT_BUDGET_TOKENS) };
 }
 
 #[test]

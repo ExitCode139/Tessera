@@ -22,9 +22,10 @@
 //!
 //! [`ContextAssembler::estimate_tokens`]：CJK 字符 1 token/字 + 非 CJK 字符
 //! `ceil(chars/4)`。**误差方向（文档钉扎）**：
-//! - ASCII/拉丁文本：chars/4 对典型英文（~4.1-4.4 chars/token）**轻度低估**
-//!   ——偏差有界（~±10%），截断触发略晚；
-//! - CJK：1 token/字 对典型 BPE（~1-2 token/字）**低估**（最坏 ~2×）——
+//! - ASCII/拉丁文本：chars/4 对典型英文（~4.1-4.4 chars/token → 真实 token 数
+//!   < 估计值）**保守高估**——偏差有界（~2-10%），截断触发略早（保守方向：
+//!   宁早勿晚，不溢出预算）；
+//! - CJK：1 token/字 对典型 BPE（~0.6-2 token/字）**低估**（最坏 ~2×）——
 //!   CJK 密集内容的预算保护偏松（诚实记录；精确 tokenizer 属 Phase 2+）。
 //!
 //! 估计器纯确定性（无随机/时钟/网络）：同一输入 → 同一输出。
@@ -102,7 +103,8 @@ impl ContextAssembler {
     }
 
     /// 确定性 token 估计（模块文档"估计器"节：CJK 1/字 + 非 CJK chars/4
-    /// 向上取整；误差方向钉扎——ASCII 轻度低估 ~±10%，CJK 低估最坏 ~2×）。
+    /// 向上取整；误差方向钉扎——ASCII 保守高估 ~2-10%（截断略早），
+    /// CJK 低估最坏 ~2×）。
     pub fn estimate_tokens(text: &str) -> u64 {
         let mut cjk = 0u64;
         let mut other = 0u64;
