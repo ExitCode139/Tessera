@@ -133,6 +133,21 @@ pub enum IpcRequest {
     IndexStatus,
     /// 索引全量重建（tess CLI `index rebuild`）：触发 full_scan，返回统计。
     IndexRebuild,
+    /// 列出运行中 agent（T4B；tess CLI `agent list`）。经
+    /// [`ServeOptions::agents`]（[`AgentControlSource`]）；无源 → 空列表
+    /// （合法查询，零 agent——CLI "no agents"，非错误）。
+    AgentList,
+    /// 停止 agent（T4B；tess CLI `agent stop <id>`）。**异步**：停止请求
+    /// 送达 agent 宿主即返回（[`IpcResponse::AgentStopped`]）；优雅关闭
+    /// （ACP shutdown / 树 kill）由宿主任务执行。未知 id → 源错误映射
+    /// [`IpcResponse::Error`]。
+    AgentStop { id: String },
+    /// 向 agent 发送 prompt（T4B；tess CLI `agent prompt <id> <text>` +
+    /// e2e 驱动）。**异步**：接受即返回（[`IpcResponse::AgentPromptAccepted`]）；
+    /// prompt 执行归 agent 宿主常驻任务（响应不等待 prompt 完成——owning
+    /// task 串行语义不可被长任务阻塞）。审计内容边界（§9.2 保守）：
+    /// prompt 文本**不进**工具调用审计（args 只携带 id）。
+    AgentPrompt { id: String, text: String },
 }
 
 /// 索引查询类型（[`IpcRequest::IndexQuery`] 判别；T3）。
@@ -196,9 +211,72 @@ pub enum IpcResponse {
     IndexStatusResponse { status: IndexStatusDto },
     /// [`IpcRequest::IndexRebuild`] 成功（tess CLI `index rebuild`）。
     IndexRebuildResponse { stats: ScanStatsDto },
+    /// [`IpcRequest::AgentList`] 成功（T4B）：运行中 agent 摘要（id 升序由
+    /// 源侧保证；daemon 接线 = 注册表快照）。
+    AgentList { agents: Vec<AgentInfoDto> },
+    /// [`IpcRequest::AgentStop`] 成功（T4B）：停止请求已送达宿主（异步——
+    /// agent 退出由宿主任务执行；本响应不等待退出完成）。
+    AgentStopped,
+    /// [`IpcRequest::AgentPrompt`] 成功（T4B）：prompt 请求已接受（异步——
+    /// 执行归宿主常驻任务；本响应不等待 prompt 完成）。
+    AgentPromptAccepted,
     /// 操作被拒绝 / 失败（消息说明原因）。畸形请求行亦回此变体
     /// （服务器继续服务，R7）。
     Error { message: String },
+}
+
+/// agent 运行状态（[`AgentInfoDto::state`]；T4B）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStateDto {
+    /// 运行中（initialize + new_session 完成，常驻循环活跃）。
+    Running,
+    /// 停止中（[`IpcRequest::AgentStop`] 已送达，宿主执行优雅关闭）。
+    Stopping,
+}
+
+/// 运行中 agent 摘要（[`IpcResponse::AgentList`] 载荷；T4B）。
+///
+/// `command` = 解析后的命令行（命令 + 参数 join；展示用途——与审计内容
+/// 边界无关：agent 控制臂的审计 args 只携带 id）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfoDto {
+    /// agent 实例 id（daemon 注册表键；`tess agent stop <id>` 消费）。
+    pub id: String,
+    /// CLI 类别（`pi-acp` / `opencode` / `custom`）。
+    pub cli: String,
+    /// 解析后的命令行（展示）。
+    pub command: String,
+    /// ACP 会话 id（new_session 后）；未建立 → `None`。
+    pub session: Option<String>,
+    /// 运行状态。
+    pub state: AgentStateDto,
+}
+
+/// agent 控制源（T4B）：daemon 侧 agent 宿主实现（tessd 的
+/// `agent_host::AgentHost`——protocol 不依赖 tessd，经本 trait 解耦，
+/// 与 [`ScrollbackSource`] / [`IndexSource`] 同一模式）；IPC server 经
+/// [`ServeOptions::agents`] 持有，[`IpcRequest::AgentList`] /
+/// [`IpcRequest::AgentStop`] / [`IpcRequest::AgentPrompt`] 时调用。
+///
+/// **同步方法**（与 [`ScrollbackSource`] / [`IndexSource`] / [`JointSource`]
+/// 同一约定）：实现侧状态经 `Mutex` 守卫（临界区 = 注册表快照 / 命令投递，
+/// 无 await 持有）；stop/prompt 为**投递语义**（unbounded mpsc 命令通道——
+/// 宿主任务异步执行关闭/prompt），IPC owning task 不等待宿主完成（串行
+/// 语义不被长任务阻塞）。`Send + Sync + 'static`：owning task 经 `Arc`
+/// 持有（R9 单拥有者模型兼容）。
+pub trait AgentControlSource: Send + Sync + 'static {
+    /// 运行中 agent 摘要列表（注册表快照；空 = 无 agent）。
+    fn list(&self) -> Vec<AgentInfoDto>;
+
+    /// 请求停止 agent `id`（投递语义）。Err = 源拒绝（未知 id 等——
+    /// dispatch 映射 [`IpcResponse::Error`]）。
+    fn stop(&self, id: &str) -> Result<(), String>;
+
+    /// 向 agent `id` 发送 prompt `text`（投递语义；执行归宿主）。Err =
+    /// 源拒绝（未知 id / prompt 在途等——dispatch 映射
+    /// [`IpcResponse::Error`]）。
+    fn prompt(&self, id: &str, text: &str) -> Result<(), String>;
 }
 
 /// IPC 错误（client 侧）：传输 / 对端拒绝 / 线格式违例。
@@ -402,6 +480,11 @@ pub struct ServeOptions {
     /// 联合事件源（T3）：daemon 接线 `context::joint::JointStore`（collector
     /// 喂事件）。`None` → [`IpcRequest::JointEvents`] 返回结构化错误。
     pub joint: Option<Arc<dyn JointSource>>,
+    /// agent 控制源（T4B）：daemon 接线 `tessd::agent_host::AgentHost`
+    /// （`--agent` 注册表）。`None` → [`IpcRequest::AgentList`] 返回空列表
+    /// （合法查询，零 agent）；[`IpcRequest::AgentStop`] /
+    /// [`IpcRequest::AgentPrompt`] 返回结构化错误（控制操作无对象）。
+    pub agents: Option<Arc<dyn AgentControlSource>>,
 }
 
 /// Scrollback 读取结果（[`ScrollbackSource::read`] 返回）：行集 + 诚实
@@ -617,13 +700,32 @@ impl IpcServer {
     /// 工具调用记录（ToolCall）经同一日志在 owning task 内串行写入——
     /// 无第二句柄、seq / 哈希不分叉。打开语义（目录轮转 / hermetic 单文件）
     /// 由调用方决定（daemon 经 config sink；测试经 `open_file`）。
+    ///
+    /// T4B：bridge 由本方法内部构造并包 `Arc<Mutex>`——需要与 agent 宿主
+    /// 共享 bridge 的调用方（tessd daemon）改用 [`Self::serve_with_bridge`]。
     pub fn serve(
         self,
         backend: Box<dyn SessionBackend>,
         audit: AuditChainLog,
         opts: ServeOptions,
     ) -> io::Result<JoinHandle<()>> {
-        let bridge = ApprovalBridge::new(backend, audit);
+        let bridge = Arc::new(tokio::sync::Mutex::new(ApprovalBridge::new(
+            backend,
+            audit,
+        )));
+        self.serve_with_bridge(bridge, opts)
+    }
+
+    /// 以**共享** bridge 拉起 server（T4B）：daemon 自建 bridge（与
+    /// `tessd::agent_host` 共享同一实例——ACP 原生权限请求经同一 bridge
+    /// `request_permission`、同一审计链决议执行；§4.6:262 两条审批流统一）。
+    /// 其余语义与 [`Self::serve`] 完全一致（accept 循环 + owning task；
+    /// 请求经 `Mutex` 串行——一个 bridge、一条审计链、决策串行）。
+    pub fn serve_with_bridge(
+        self,
+        bridge: Arc<tokio::sync::Mutex<ApprovalBridge>>,
+        opts: ServeOptions,
+    ) -> io::Result<JoinHandle<()>> {
         let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
         // keepalive：owning task 持有一个 sender——全部连接断开时 rx 不关闭
         // （server 随进程生命周期存活；停止机制 = JoinHandle::abort）。
@@ -737,15 +839,25 @@ async fn accept_loop(
 
 /// 单一 owning task：串行处理全部 IPC 请求（一个 bridge、一条审计链、
 /// 决策串行——安全不变量）。
+///
+/// T4B：bridge 经 `Arc<Mutex>` 共享（agent 宿主并发调用 `request_permission`
+/// 等）；owning task 每请求取锁——串行语义不变（同一时刻恰一个 dispatch）。
+/// 锁持有窗口 = dispatch 全程（与改造前 `&mut bridge` 跨请求持有等价——
+/// 此前 bridge 为 owning task 独占值，现经 Mutex 中介；agent 宿主的 bridge
+/// 调用排队于同一锁，无嵌套持锁路径——死锁自由见 task-4B-report.md）。
 async fn owning_task(
-    mut bridge: ApprovalBridge,
+    bridge: Arc<tokio::sync::Mutex<ApprovalBridge>>,
     mut req_rx: mpsc::Receiver<IpcMessage>,
     keepalive: mpsc::Sender<IpcMessage>,
     opts: ServeOptions,
 ) {
     let _keepalive = keepalive;
     while let Some((req, tx)) = req_rx.recv().await {
-        let resp = dispatch(&mut bridge, req, &opts).await;
+        let mut guard = bridge.lock().await;
+        let resp = dispatch(&mut guard, req, &opts).await;
+        // 响应发送前释放锁（dispatch 已完成——缩短持有窗口；发送失败语义
+        // 不变）。
+        drop(guard);
         // 响应发送失败（连接已断开）：请求副作用已应用（pending 审批保留
         // 待决策）——Phase 0 断开语义（模块文档）。
         let _ = tx.send(resp);
@@ -1008,6 +1120,66 @@ async fn dispatch(
             match source.rebuild() {
                 Ok(stats) => IpcResponse::IndexRebuildResponse { stats },
                 Err(e) => IpcResponse::Error { message: e },
+            }
+        }
+        // -------------------------------------------------------------------------
+        // T4B：agent 控制臂（AgentList / AgentStop / AgentPrompt）。
+        // 审计约定：三臂均先写 v2 ToolCall 记录（fail-closed，与其余臂同一
+        // 次序）；args 摘要只携带 id（agent.prompt 的 prompt 文本**不进**
+        // 审计——内容边界 §9.2 保守，与 Injection 审计不同通道）。
+        // -------------------------------------------------------------------------
+        IpcRequest::AgentList => {
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "agent.list", "", None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            // 无源 = 零 agent（合法查询——CLI "no agents"，非错误；daemon
+            // 接线恒有源，None 仅测试/特殊部署）。
+            match opts.agents.as_ref() {
+                Some(source) => IpcResponse::AgentList {
+                    agents: source.list(),
+                },
+                None => IpcResponse::AgentList {
+                    agents: Vec::new(),
+                },
+            }
+        }
+        IpcRequest::AgentStop { id } => {
+            let summary = format!("id={id}");
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "agent.stop", &summary, None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.agents.as_ref() else {
+                return IpcResponse::Error {
+                    message: "no agent control configured (daemon has no agent host)"
+                        .to_owned(),
+                };
+            };
+            match source.stop(&id) {
+                Ok(()) => IpcResponse::AgentStopped,
+                Err(msg) => IpcResponse::Error { message: msg },
+            }
+        }
+        IpcRequest::AgentPrompt { id, text } => {
+            // args 只携带 id——prompt 文本不进审计（§9.2 内容边界保守）。
+            let summary = format!("id={id}");
+            if let Err(e) = bridge.log_tool_call(&opts.agent, "agent.prompt", &summary, None) {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            let Some(source) = opts.agents.as_ref() else {
+                return IpcResponse::Error {
+                    message: "no agent control configured (daemon has no agent host)"
+                        .to_owned(),
+                };
+            };
+            match source.prompt(&id, &text) {
+                Ok(()) => IpcResponse::AgentPromptAccepted,
+                Err(msg) => IpcResponse::Error { message: msg },
             }
         }
     }

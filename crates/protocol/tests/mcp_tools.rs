@@ -224,6 +224,7 @@ async fn setup_with(
                 // 错误；index_tools.rs 用真实源钉扎）。
                 index: None,
                 joint: None,
+                agents: None,
             },
         )
         .expect("serve IPC server");

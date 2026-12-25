@@ -4,10 +4,10 @@
 //! 钉扎（brief Step 1 + controller 审计 kind 映射，基线 D10 三 kind 保持）：
 //! - `request_permission(Inject)` 委托既有注入路径：pending 审计 =
 //!   `Injection{decision:None}`、pane FIFO、resolve(approve) → `send_input`；
-//! - `request_permission(FsWrite/FsWrite)`：pending 审计 =
+//! - `request_permission(FsWrite/Other)`：pending 审计 =
 //!   `PermissionDecision{decision:None}`（**非** Injection kind——非终端注入）；
 //!   resolve 即执行（无 pane 队列）：决策审计 `PermissionDecision{decision:Some}`
-//!   + 审批消费（二次 resolve → unknown id）；**bridge 不执行文件写**（载荷无
+//!   与审批消费（二次 resolve → unknown id）；**bridge 不执行文件写**（载荷无
 //!   内容——宿主经决策广播履约）；`send_input` 零调用；
 //! - 决策广播：resolve 后订阅者收到 `(ApprovalId, ApprovalDecision)`（Inject 与
 //!   非 Inject 同发——宿主据此 respond_permission / 写文件）；

@@ -355,6 +355,7 @@ async fn setup(
                 scrollback: None,
                 index,
                 joint,
+                agents: None,
             },
         )
         .expect("serve IPC server");
@@ -927,6 +928,7 @@ async fn mcp_index_symbols_tool_returns_structured_symbols() {
                 scrollback: None,
                 index: Some(source),
                 joint: None,
+                agents: None,
             },
         )
         .expect("serve");

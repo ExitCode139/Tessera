@@ -156,6 +156,7 @@ async fn setup(allow_injection: bool) -> Harness {
                 // T3：索引/联合事件源不接线（None → 结构化错误）。
                 index: None,
                 joint: None,
+                agents: None,
             },
         )
         .expect("serve IPC server");

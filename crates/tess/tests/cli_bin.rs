@@ -189,6 +189,7 @@ async fn setup_with_index(index: Option<Arc<dyn IndexSource>>) -> Harness {
                 // T3：索引源可注入（setup_with_index）；joint 不接线。
                 index,
                 joint: None,
+                agents: None,
             },
         )
         .expect("serve IPC server");

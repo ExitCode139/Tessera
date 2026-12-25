@@ -72,8 +72,9 @@ use context::index::{RepoIndex, RepoState, Symbol, SymbolKind};
 use context::joint::JointStore;
 use protocol::audit_v2::AuditChainLog;
 use protocol::ipc::{
-    CommandBlockDto, IndexSource, IndexStatusDto, IpcServer, JointEventDto, JointSource,
-    RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions, SymbolDto, SymbolKindDto,
+    AgentControlSource, CommandBlockDto, IndexSource, IndexStatusDto, IpcServer, JointEventDto,
+    JointSource, RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions, SymbolDto,
+    SymbolKindDto,
 };
 use session::SessionBackend;
 use session::bus::EventBus;
@@ -152,6 +153,8 @@ pub struct DaemonSources {
     pub index: Option<Arc<dyn IndexSource>>,
     /// 联合事件源（T3；[`JointStoreSource`] 适配器，`--workspace` 接线）。
     pub joint: Option<Arc<dyn JointSource>>,
+    /// agent 控制源（T4B；[`crate::agent_host::AgentHost`]，`--agent` 接线）。
+    pub agents: Option<Arc<dyn AgentControlSource>>,
 }
 
 impl DaemonSources {
@@ -175,6 +178,7 @@ pub fn serve_options(config: &Config, sources: DaemonSources) -> ServeOptions {
         scrollback: sources.scrollback,
         index: sources.index,
         joint: sources.joint,
+        agents: sources.agents,
     }
 }
 
@@ -384,6 +388,10 @@ fn hosting_inner(
                     scrollback: Some(scrollback),
                     index,
                     joint,
+                    // T4B：agent 控制源——`--agent` 接线在 hosting_inner
+                    // 改造时填入（AgentHost）；暂 None（AgentList 空 /
+                    // AgentStop+Prompt 结构化错误）。
+                    agents: None,
                 },
             ),
         )
