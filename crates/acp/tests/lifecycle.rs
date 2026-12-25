@@ -1,0 +1,466 @@
+//! T4A Step 1/2 生命周期测试：fake agent 全链路（initialize → new_session →
+//! prompt → updates → shutdown）+ 畸形帧 / 断连 / permission / fs / 版本协商 /
+//! 未知 update 类型 / startup-info 过滤。
+//!
+//! brief Step 1 钉扎项：
+//! - 全生命周期绿；
+//! - 畸形帧 → 不 panic（流中存活）/ initialize 位置畸形 → AcpError::Protocol；
+//! - agent 中途退出 → updates 关闭 + prompt 失败 + shutdown 干净；
+//! - permission 请求送达 + respond_permission 往返。
+
+mod common;
+
+use acp::{
+    AcpClient, AcpError, AgentRequest, ClientCapabilities, ContentBlock, ServerNotification,
+    SessionUpdate, StopReason,
+};
+
+/// 与 fake-agent `startup_info` 场景逐字一致（fake_agent_bin/main.rs）。
+const STARTUP_INFO: &str = "pi v1.11.0 fake\n---\n\n## Skills\n- fake skill A\n- fake skill B\n";
+
+fn caps() -> ClientCapabilities {
+    ClientCapabilities {
+        fs_read: true,
+        fs_write: true,
+        terminal: false,
+    }
+}
+
+async fn spawn(scenario: &str) -> AcpClient {
+    spawn_with(scenario, &[]).await
+}
+
+/// spawn + 额外 fake-agent flags（如 `--fs-dir`）。
+async fn spawn_with(scenario: &str, extra_args: &[&str]) -> AcpClient {
+    let mut args = vec![scenario];
+    args.extend_from_slice(extra_args);
+    AcpClient::spawn(
+        &common::fake_agent_bin().display().to_string(),
+        &args,
+        None,
+        caps(),
+    )
+    .await
+    .expect("spawn fake agent")
+}
+
+///  Drain updates：提取 agent_message_chunk 文本（try_recv：prompt 返回后块
+/// 已按 FIFO 入 channel）。
+fn drain_chunk_texts(rx: &mut tokio::sync::mpsc::Receiver<ServerNotification>) -> Vec<String> {
+    let mut texts = Vec::new();
+    while let Ok(notif) = rx.try_recv() {
+        if let ServerNotification::Update(n) = notif
+            && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+            && let ContentBlock::Text(text) = chunk.content
+        {
+            texts.push(text.text);
+        }
+    }
+    texts
+}
+
+#[tokio::test]
+async fn full_lifecycle() {
+    let dir = common::temp_dir("full");
+    let mut client = spawn("full").await;
+
+    let init = client.initialize().await.expect("initialize");
+    assert_eq!(init.protocol_version, acp::PROTOCOL_VERSION);
+    assert_eq!(init.agent_name.as_deref(), Some("fake-agent"));
+    assert_eq!(init.agent_version.as_deref(), Some("0.0.0"));
+
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = client
+        .prompt(&session, vec!["hello".into()])
+        .await
+        .expect("prompt");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(texts.contains(&"Hello".to_string()), "got {texts:?}");
+    assert!(texts.contains(&" world".to_string()), "got {texts:?}");
+
+    // full 场景无入站请求；channel 仍开（连接存活）→ Empty。
+    assert!(matches!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn startup_info_first_chunk_filtered() {
+    // T0 handoff #1：pi-acp 启动信息首块（与 session/new _meta.piAcp.startupInfo
+    // 逐字相等）必须被过滤；后续真实回答保留。
+    let dir = common::temp_dir("startup");
+    let mut client = spawn("startup_info").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let _requests = client.agent_requests();
+
+    client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        !texts.iter().any(|t| t == STARTUP_INFO),
+        "startup-info chunk must be filtered, got {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "real answer"), "got {texts:?}");
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn unknown_update_types_tolerated() {
+    // T0 handoff #2：未知 sessionUpdate 判别类型 → 不 panic，落 UnknownUpdate。
+    let dir = common::temp_dir("unknown");
+    let mut client = spawn("unknown_updates").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let _requests = client.agent_requests();
+
+    client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+
+    let mut unknown_count = 0;
+    let mut texts = Vec::new();
+    while let Ok(notif) = updates.try_recv() {
+        match notif {
+            ServerNotification::UnknownUpdate(params) => {
+                assert_eq!(params["update"]["sessionUpdate"], "tessera_future_update");
+                assert_eq!(params["update"]["payload"], 42);
+                unknown_count += 1;
+            }
+            ServerNotification::Update(n) => {
+                if let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                    && let ContentBlock::Text(text) = chunk.content
+                {
+                    texts.push(text.text);
+                }
+            }
+            other => panic!("unexpected notification: {other:?}"),
+        }
+    }
+    assert_eq!(unknown_count, 1);
+    assert_eq!(texts, vec!["alpha".to_string(), "beta".to_string()]);
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn malformed_frames_do_not_break_stream() {
+    // brief Step 1：畸形 JSON 帧（非 JSON + 断裂 JSON）→ 不 panic、不断流。
+    let dir = common::temp_dir("malformed");
+    let mut client = spawn("malformed").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let _requests = client.agent_requests();
+
+    let resp = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt survives malformed frames");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(texts.contains(&"before".to_string()), "got {texts:?}");
+    assert!(texts.contains(&"after".to_string()), "got {texts:?}");
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn malformed_initialize_response_is_protocol_error() {
+    // initialize 位置畸形帧 + agent 退出 → AcpError::Protocol（不 panic）。
+    let mut client = spawn("garbage_init").await;
+    let err = client.initialize().await.expect_err("initialize must fail");
+    assert!(matches!(err, AcpError::Protocol(_)), "got {err:?}");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn agent_exit_mid_session() {
+    // brief Step 1：agent 中途退出 → updates 关闭 + prompt 失败 + shutdown 干净。
+    let dir = common::temp_dir("exit_mid");
+    let mut client = spawn("exit_mid").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let _requests = client.agent_requests();
+
+    let err = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect_err("prompt must fail on agent exit");
+    assert!(matches!(err, AcpError::Protocol(_)), "got {err:?}");
+
+    // 退出前的块仍送达（帧序保证：chunk 先于 EOF 处理）。
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), updates.recv())
+        .await
+        .expect("chunk must arrive before close")
+        .expect("update delivered");
+    match chunk {
+        ServerNotification::Update(n) => match n.update {
+            SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                ContentBlock::Text(text) => assert_eq!(text.text, "partial"),
+                other => panic!("expected text, got {other:?}"),
+            },
+            other => panic!("expected message chunk, got {other:?}"),
+        },
+        other => panic!("expected update, got {other:?}"),
+    }
+    // 驱动任务结束 → channel 关闭。
+    assert!(
+        updates.recv().await.is_none(),
+        "updates channel must close after agent exit"
+    );
+
+    client.shutdown().await.expect("shutdown after agent exit");
+}
+
+#[tokio::test]
+async fn permission_round_trip() {
+    // brief Step 1：permission 请求送达 + respond_permission 往返。
+    // fake agent 在 session/new 后主动发射（库 API &mut self 无法在 prompt
+    // await 期间并发应答——见 report concerns）。
+    let dir = common::temp_dir("permission");
+    let mut client = spawn("permission").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let request = requests.recv().await.expect("permission request delivered");
+    let (request_id, params) = match request {
+        AgentRequest::Permission(id, params) => (id, params),
+        other => panic!("expected Permission, got {other:?}"),
+    };
+    assert_eq!(params.options.len(), 2);
+    let option_ids: Vec<_> = params
+        .options
+        .iter()
+        .map(|o| o.option_id.0.as_ref().to_string())
+        .collect();
+    assert_eq!(
+        option_ids,
+        vec!["allow_once".to_string(), "reject_once".to_string()]
+    );
+
+    client
+        .respond_permission(request_id, "allow_once")
+        .await
+        .expect("respond_permission");
+
+    // fake agent 收到应答后回显 optionId（往返端到端证据）。
+    let resp = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        texts.iter().any(|t| t == "permission:allow_once"),
+        "permission outcome must echo back, got {texts:?}"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn respond_permission_unknown_id_is_protocol_error() {
+    let dir = common::temp_dir("perm_unknown");
+    let mut client = spawn("permission").await;
+    client.initialize().await.expect("initialize");
+    let _session = client.new_session(&dir).await.expect("new_session");
+    let _requests = client.agent_requests();
+    let err = client
+        .respond_permission(acp::RequestId::Number(12345), "allow_once")
+        .await
+        .expect_err("unknown id must fail");
+    assert!(matches!(err, AcpError::Protocol(_)), "got {err:?}");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn fs_requests_auto_served_and_observed() {
+    // 库自动履约 fs（能力已通告）+ agent_requests 观测副本。
+    let dir = common::temp_dir("fs");
+    std::fs::write(
+        dir.join("hello.txt"),
+        "line one\nline two\nline three\nline four\n",
+    )
+    .expect("write fixture");
+    // fake agent 的 fs 场景以 --fs-dir 为根请求/写入文件。
+    let dir_arg = dir.display().to_string();
+    let mut client = spawn_with("fs", &["--fs-dir", &dir_arg]).await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    // fake agent 收到 read 响应（line 2-3）与 write 响应后回显。
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(
+        texts.iter().any(|t| t == "read:line two\nline three"),
+        "read must serve lines 2-3, got {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "wrote"), "got {texts:?}");
+
+    // 观测副本送达。
+    let mut seen_read = false;
+    let mut seen_write = false;
+    while let Ok(request) = requests.try_recv() {
+        match request {
+            AgentRequest::FsRead(_, params) => {
+                assert!(params.path.ends_with("hello.txt"));
+                assert_eq!(params.line, Some(2));
+                assert_eq!(params.limit, Some(2));
+                seen_read = true;
+            }
+            AgentRequest::FsWrite(_, params) => {
+                assert!(params.path.ends_with("out.txt"));
+                assert_eq!(params.content, "fake wrote this");
+                seen_write = true;
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    assert!(
+        seen_read && seen_write,
+        "read={seen_read} write={seen_write}"
+    );
+
+    // 自动写入真实落盘。
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).expect("out.txt"),
+        "fake wrote this"
+    );
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn exotic_requests_forwarded_and_rejected() {
+    // terminal/*（v1 无）与未知方法：转发观测 + -32601 应答（agent 不挂起）。
+    let dir = common::temp_dir("exotic");
+    let mut client = spawn("exotic").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let mut requests = client.agent_requests();
+
+    let resp = client
+        .prompt(&session, vec!["hi".into()])
+        .await
+        .expect("prompt");
+    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+    let mut seen_terminal = false;
+    let mut seen_other = false;
+    while let Ok(request) = requests.try_recv() {
+        match request {
+            AgentRequest::Terminal(_, _) => seen_terminal = true,
+            AgentRequest::Other(_, method, _) => {
+                assert_eq!(method, "tessera/unknown_thing");
+                seen_other = true;
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    assert!(seen_terminal && seen_other);
+    let texts = drain_chunk_texts(&mut updates);
+    assert!(texts.iter().any(|t| t == "exotic done"));
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn version_selected_by_agent_is_rejected() {
+    // agent 响应选定 v2：v1-only SDK（`unstable_protocol_v2` 关）在协商完成前
+    // 即以 -32600 拒绝该响应（SDK 内部版本闸），库映射为 Agent——版本选择
+    // 不可达本库的版本检查分支。brief 钉扎的 Version(n) 路径是 agent 以
+    // -32022 显式拒绝（见 version_rejected_by_agent）。
+    let mut client = spawn("bad_version").await;
+    let err = client.initialize().await.expect_err("version mismatch");
+    assert!(matches!(err, AcpError::Agent(_)), "got {err:?}");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn version_rejected_by_agent() {
+    // agent 以 -32022 拒绝 → AcpError::Version(-32022)（brief 钉扎）。
+    let mut client = spawn("version_error").await;
+    let err = client.initialize().await.expect_err("version rejection");
+    assert!(
+        matches!(err, AcpError::Version(v) if v == -32022),
+        "got {err:?}"
+    );
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn agent_error_response_maps_to_agent() {
+    let dir = common::temp_dir("agent_error");
+    let mut client = spawn("agent_error").await;
+    client.initialize().await.expect("initialize");
+    let err = client
+        .new_session(&dir)
+        .await
+        .expect_err("session/new error");
+    assert!(matches!(err, AcpError::Agent(_)), "got {err:?}");
+    assert!(err.to_string().contains("invalid cwd"), "got {err}");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn new_session_without_initialize_is_protocol_error() {
+    // brief API 顺序：initialize 必须先于 new_session/prompt。
+    let dir = common::temp_dir("order");
+    let mut client = spawn("full").await;
+    let err = client
+        .new_session(&dir)
+        .await
+        .expect_err("must require initialize");
+    assert!(matches!(err, AcpError::Protocol(_)), "got {err:?}");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn updates_channel_closes_on_driver_end() {
+    // 驱动任务结束（agent 退出）→ updates receiver 关闭（recv → None）。
+    let dir = common::temp_dir("close");
+    let mut client = spawn("exit_mid").await;
+    client.initialize().await.expect("initialize");
+    let session = client.new_session(&dir).await.expect("new_session");
+    let mut updates = client.updates();
+    let _requests = client.agent_requests();
+    let _ = client.prompt(&session, vec!["hi".into()]).await;
+    // 排干后 channel 最终关闭。
+    let mut closed = false;
+    for _ in 0..50 {
+        if updates.recv().await.is_none() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "updates channel must close");
+    client.shutdown().await.expect("shutdown");
+}

@@ -1,0 +1,43 @@
+[package]
+name = "acp"
+description = "ACP (Agent Client Protocol) v1 client 库：包装官方 Rust SDK，stdio/NDJSON JSON-RPC 2.0，进程树 kill（设计文档 §4.4 / T0 D8 定案）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# 测试用脚本化 ACP server 二进制（T4A brief：tests/common/fake_agent_bin）。
+# 显式 [[bin]] 指向 tests/ 下路径，使集成测试可用 CARGO_BIN_EXE_* 取得可执行
+# 路径（cargo 自动发现的 tests/*/main.rs 只扫一层，本路径为两层不会被误认）。
+# T4B/T8 复用契约见 lib.rs 文档与 task-4A-report.md。
+[[bin]]
+name = "fake-agent"
+path = "tests/common/fake_agent_bin/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "io-util", "process", "time"] }
+# tokio ↔ futures IO trait 桥（ByteStreams 收 futures Stream/Sink；子进程管道是
+# tokio 类型）。0.7.20 已在 Cargo.lock（传递依赖），直接依赖不新增包版本；
+# 仅启用 compat feature。
+tokio-util = { version = "0.7", features = ["compat"] }
+# 官方 ACP Rust SDK（D8 定案：包装不手写）。精确钉版（R13 先例 rmcp =3.17.0）。
+# T0 spike §1 复核：Apache-2.0 / MSRV 1.88.0 / edition 2024；v2 隔离于
+# unstable_protocol_v2 opt-in feature（D6：v1 only，不启用）。
+# features 为空集：本 crate 自行 spawn 子进程（进程树 kill 保证归实现方，
+# Review Focus #1），传输走核心 ByteStreams（NDJSON over 任意 AsyncRead/Write），
+# 不用 SDK 的 AcpAgent（Windows 只 kill 直接子进程，树语义缺口）与 stdio
+# 阻塞模块——少拉 rustix/windows-sys/shell-words/async-process 等重依赖。
+agent-client-protocol = { version = "=5.10.0" }
+
+# unix 进程组信号（shutdown：SIGTERM → 宽限 → killpg(SIGKILL)；Review Focus #1）。
+# 0.2.192 已在 Cargo.lock（传递依赖），直接依赖不新增包版本。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# #[tokio::test]：生命周期/树 kill 测试为 async；full features 供测试宏与
+# 进程操作（test 目标专属，生产依赖图不变）。
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "time", "sync", "io-util"] }

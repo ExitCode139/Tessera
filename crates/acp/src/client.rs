@@ -1,0 +1,645 @@
+//! [`AcpClient`]：ACP v1 客户端（包装官方 SDK；T4A）。
+//!
+//! 映射设计（详见 task-4A-report.md「SDK API 映射」节）：
+//! - SDK `connect_with` 是 run-to-completion 模型；本库把它放进一个驱动任务：
+//!   闭包只交出连接句柄（`ConnectionTo<Agent>` clone）并驻留至入站 EOF，
+//!   brief 的 pull 式 API（`updates()`/`agent_requests()`）由 builder 类型化
+//!   handler → `tokio::mpsc` channel 实现。
+//! - `initialize` 由调用方经交出的连接句柄发送（brief API 顺序：initialize →
+//!   new_session → prompt）；未经 initialize 的 new_session/prompt → 协议错误。
+//! - 进程树 kill 归本库（Review Focus #1）：unix `process_group(0)` +
+//!   `killpg` SIGTERM→宽限→SIGKILL；Windows `taskkill /pid <child> /T /F`。
+//!   `Drop` 兜底同样 kill 树（防孤儿；Windows 阻塞 taskkill，unix 发信号不
+//!   reap——zombie 由父进程退出回收）。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::Duration;
+
+use agent_client_protocol::v1::{self as v1api, ConnectionTo, schema};
+use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+use crate::error::AcpError;
+use crate::types::{
+    AgentRequest, ClientCapabilities, ContentBlock, InitializeResult, PROTOCOL_VERSION,
+    PromptResponse, RequestId, ServerNotification, SessionId,
+};
+
+/// shutdown 宽限期：SIGTERM 后等待子进程退出的最长时间，超时 → SIGKILL。
+/// 对齐 SDK `AcpAgent` 的 SIGTERM→SIGKILL 窗口（2s）。仅 unix 路径使用。
+#[cfg(unix)]
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// updates/requests channel 容量（brief 签名 = 有界 `mpsc::Receiver`）。
+/// 消费方停滞时 handler 的 send 形成背压（dispatch 循环暂停）——容量取
+/// 流式块积压的合理上界；T4B 消费循环应常驻。
+const CHANNEL_CAPACITY: usize = 1024;
+
+/// 入站请求应答句柄（`UntypedMessage::Response = serde_json::Value`）。
+type ValueResponder = v1api::Responder<Value>;
+
+/// ACP v1 客户端：子进程 + SDK 连接 + 入站 channel。
+pub struct AcpClient {
+    child: tokio::process::Child,
+    pid: u32,
+    /// spawn 时声明的能力（initialize 时映射到 schema ClientCapabilities）。
+    caps: ClientCapabilities,
+    /// SDK 连接句柄（initialize 时经 oneshot 取得并缓存）。
+    conn: Option<ConnectionTo<Agent>>,
+    conn_rx: Option<oneshot::Receiver<ConnectionTo<Agent>>>,
+    updates_rx: Option<mpsc::Receiver<ServerNotification>>,
+    requests_rx: Option<mpsc::Receiver<AgentRequest>>,
+    /// 暂存的入站请求 responder（permission 等延迟应答；key = JSON-RPC id）。
+    responders: Arc<Mutex<HashMap<RequestId, ValueResponder>>>,
+    /// pi-acp startup-info 待过滤表（session/new `_meta.piAcp.startupInfo`）。
+    startup_infos: Arc<Mutex<HashMap<SessionId, String>>>,
+    driver: tokio::task::JoinHandle<()>,
+    initialized: bool,
+    reaped: bool,
+}
+
+impl AcpClient {
+    /// spawn agent 子进程并建立 ACP 连接（不发送 initialize——见 [`Self::initialize`]）。
+    ///
+    /// # Errors
+    ///
+    /// spawn 失败 → [`AcpError::Io`]；取管道失败 → [`AcpError::Protocol`]。
+    pub async fn spawn(
+        command: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        caps: ClientCapabilities,
+    ) -> Result<AcpClient, AcpError> {
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            // stderr 不入协议通道；Phase 1 不采集（诊断需要时 T4B 再议）。
+            .stderr(std::process::Stdio::null())
+            // 树 kill 归本库：SDK/tokio 的 kill-on-drop 只杀直接子进程。
+            .kill_on_drop(false);
+        #[cfg(unix)]
+        // 新进程组：shutdown 的 killpg 覆盖 agent 及其全部 descendant。
+        cmd.process_group(0);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        let mut child = cmd.spawn().map_err(AcpError::Io)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| AcpError::Protocol("spawned child has no pid".into()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AcpError::Protocol("child stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AcpError::Protocol("child stdout unavailable".into()))?;
+
+        let (updates_tx, updates_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (conn_tx, conn_rx) = oneshot::channel();
+        let responders: Arc<Mutex<HashMap<RequestId, ValueResponder>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let startup_infos: Arc<Mutex<HashMap<SessionId, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // 入站通知 → updates channel。未知 `sessionUpdate` 判别类型容忍
+        // （T0 handoff #2：绝不 panic，落 UnknownUpdate）。
+        let notif_tx = updates_tx.clone();
+        let notif_startup = startup_infos.clone();
+        // 入站请求 → agent_requests channel；fs 自动履约；permission 暂存
+        // responder；terminal/other 转发后 -32601。
+        let req_requests = requests_tx.clone();
+        let req_responders = Arc::clone(&responders);
+
+        let builder = Client
+            .v1()
+            .on_receive_notification(
+                move |notif: UntypedMessage, _cx| {
+                    let notif_tx = notif_tx.clone();
+                    let notif_startup = notif_startup.clone();
+                    async move {
+                        if notif.method == "session/update" {
+                            match serde_json::from_value::<schema::SessionNotification>(
+                                notif.params.clone(),
+                            ) {
+                                Ok(n) => {
+                                    // T0 handoff #1：pi-acp 启动信息首块过滤——
+                                    // 文本与 session/new `_meta.piAcp.startupInfo`
+                                    // 逐字相等的块不投递（spike §2 钉扎：逐字相等）。
+                                    if let schema::SessionUpdate::AgentMessageChunk(
+                                        schema::ContentChunk {
+                                            content: schema::ContentBlock::Text(text),
+                                            ..
+                                        },
+                                    ) = &n.update
+                                    {
+                                        let mut infos =
+                                            notif_startup.lock().unwrap_or_else(|e| e.into_inner());
+                                        if infos
+                                            .get(&n.session_id)
+                                            .is_some_and(|info| info == &text.text)
+                                        {
+                                            infos.remove(&n.session_id);
+                                            return Ok(());
+                                        }
+                                    }
+                                    let _ = notif_tx.send(ServerNotification::Update(n)).await;
+                                }
+                                Err(_) => {
+                                    let _ = notif_tx
+                                        .send(ServerNotification::UnknownUpdate(notif.params))
+                                        .await;
+                                }
+                            }
+                        } else {
+                            let _ = notif_tx
+                                .send(ServerNotification::Other(
+                                    notif.method.clone(),
+                                    notif.params,
+                                ))
+                                .await;
+                        }
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                move |req: UntypedMessage, responder: ValueResponder, _cx| {
+                    let requests_tx = req_requests.clone();
+                    let responders = req_responders.clone();
+                    async move {
+                        let id = responder.id().clone();
+                        let raw_params = req.params.clone();
+                        match req.method.as_str() {
+                            "fs/read_text_file" => {
+                                match serde_json::from_value::<schema::ReadTextFileRequest>(
+                                    raw_params.clone(),
+                                ) {
+                                    Ok(params) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::FsRead(id.clone(), params.clone()))
+                                            .await;
+                                        // 能力已通告 → 必须真实履约（否则 agent 挂起）。
+                                        let result = read_text_file(&params)
+                                            .map(|content| json!({"content": content}));
+                                        send_result_or_error(responder, result)?;
+                                    }
+                                    Err(e) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::Other(
+                                                id.clone(),
+                                                req.method.clone(),
+                                                raw_params,
+                                            ))
+                                            .await;
+                                        let _ = responder.respond_with_error(
+                                            agent_client_protocol::Error::invalid_params()
+                                                .data(e.to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                            "fs/write_text_file" => {
+                                match serde_json::from_value::<schema::WriteTextFileRequest>(
+                                    raw_params.clone(),
+                                ) {
+                                    Ok(params) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::FsWrite(id.clone(), params.clone()))
+                                            .await;
+                                        let result = write_text_file(&params).map(|_| json!({}));
+                                        send_result_or_error(responder, result)?;
+                                    }
+                                    Err(e) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::Other(
+                                                id.clone(),
+                                                req.method.clone(),
+                                                raw_params,
+                                            ))
+                                            .await;
+                                        let _ = responder.respond_with_error(
+                                            agent_client_protocol::Error::invalid_params()
+                                                .data(e.to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                            "session/request_permission" => {
+                                match serde_json::from_value::<schema::RequestPermissionRequest>(
+                                    raw_params,
+                                ) {
+                                    Ok(params) => {
+                                        let _ = requests_tx
+                                            .send(AgentRequest::Permission(id.clone(), params))
+                                            .await;
+                                        // 暂存 responder：由 respond_permission 延迟应答。
+                                        responders
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(id, responder);
+                                    }
+                                    Err(e) => {
+                                        let _ = responder.respond_with_error(
+                                            agent_client_protocol::Error::invalid_params()
+                                                .data(e.to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                            method if method.starts_with("terminal/") => {
+                                let _ = requests_tx
+                                    .send(AgentRequest::Terminal(id.clone(), raw_params))
+                                    .await;
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::method_not_found(),
+                                );
+                            }
+                            method => {
+                                let _ = requests_tx
+                                    .send(AgentRequest::Other(
+                                        id.clone(),
+                                        method.to_string(),
+                                        raw_params,
+                                    ))
+                                    .await;
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::method_not_found(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            );
+
+        // SDK 传输：NDJSON over 子进程管道（ByteStreams 自带行分帧 + 非法
+        // UTF-8 替换；tokio-util compat 桥接 IO trait）。
+        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+        let driver = tokio::spawn(async move {
+            // 连接驻留至入站 EOF（agent 退出 / shutdown kill）。闭包交出的
+            // cx clone 让调用方在连接外发送请求；handler 持有的 tx clone 随
+            // 驱动任务结束 drop → updates/requests receiver 关闭。
+            let _ = builder
+                .connect_with(transport, async |cx: ConnectionTo<Agent>| {
+                    if conn_tx.send(cx.clone()).is_err() {
+                        return Ok(());
+                    }
+                    cx.incoming_closed().await;
+                    Ok(())
+                })
+                .await;
+        });
+
+        Ok(Self {
+            child,
+            pid,
+            caps,
+            conn: None,
+            conn_rx: Some(conn_rx),
+            updates_rx: Some(updates_rx),
+            requests_rx: Some(requests_rx),
+            responders,
+            startup_infos,
+            driver,
+            initialized: false,
+            reaped: false,
+        })
+    }
+
+    /// 版本协商：发送 `initialize`（[`PROTOCOL_VERSION`]），校验 agent 选定版本。
+    ///
+    /// agent 以 `-32022` 拒绝 → [`AcpError::Version`](-32022)（brief 钉扎）。
+    /// agent 选定其他版本：v1-only SDK 在响应送达前即以 -32022 之外的版本闸
+    /// 拒绝（→ [`AcpError::Agent`]）；本方法的 `Version(选定版本)` 检查为
+    /// v2 opt-in 构建下的防御路径（见 [`AcpError`] 模块文档）。
+    ///
+    /// # Errors
+    ///
+    /// 连接/传输失败 → [`AcpError::Protocol`]/[`AcpError::Agent`]；版本不符 →
+    /// [`AcpError::Version`]。
+    pub async fn initialize(&mut self) -> Result<InitializeResult, AcpError> {
+        let cx = self.connection().await?;
+        let mut client_caps = schema::ClientCapabilities::default();
+        client_caps.fs.read_text_file = self.caps.fs_read;
+        client_caps.fs.write_text_file = self.caps.fs_write;
+        client_caps.terminal = self.caps.terminal;
+        let request =
+            schema::InitializeRequest::new(agent_client_protocol::schema::ProtocolVersion::V1)
+                .client_capabilities(client_caps)
+                .client_info(schema::Implementation::new(
+                    "tessera-acp",
+                    env!("CARGO_PKG_VERSION"),
+                ));
+        let response = cx
+            .send_request(request)
+            .block_task()
+            .await
+            .map_err(AcpError::from_sdk)?;
+        let version = response.protocol_version.as_u16() as i64;
+        if version != PROTOCOL_VERSION {
+            // 协议：client SHOULD disconnect——连接随 shutdown/Drop 终止。
+            return Err(AcpError::Version(version));
+        }
+        self.initialized = true;
+        Ok(InitializeResult {
+            protocol_version: version,
+            agent_name: response.agent_info.as_ref().map(|info| info.name.clone()),
+            agent_version: response
+                .agent_info
+                .as_ref()
+                .map(|info| info.version.clone()),
+            agent_capabilities: response.agent_capabilities,
+        })
+    }
+
+    /// 新建会话（`session/new`）。
+    ///
+    /// # Errors
+    ///
+    /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
+    /// [`AcpError::Agent`]。
+    pub async fn new_session(&mut self, cwd: &Path) -> Result<SessionId, AcpError> {
+        self.require_initialized()?;
+        let cx = self
+            .conn
+            .as_ref()
+            .expect("require_initialized sets conn")
+            .clone();
+        let response = cx
+            .send_request(schema::NewSessionRequest::new(cwd))
+            .block_task()
+            .await
+            .map_err(AcpError::from_sdk)?;
+        // T0 handoff #1：记录 pi-acp startup-info 供首块过滤。
+        let startup_info = response
+            .meta
+            .as_ref()
+            .and_then(|meta| serde_json::to_value(meta).ok())
+            .and_then(|value| {
+                value
+                    .get("piAcp")
+                    .and_then(|p| p.get("startupInfo"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        if let Some(info) = startup_info {
+            self.startup_infos
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(response.session_id.clone(), info);
+        }
+        Ok(response.session_id)
+    }
+
+    /// 发送 prompt（`session/prompt`），等待本轮 `stopReason`。
+    ///
+    /// 注意：brief API 为 `&mut self`——await 期间无法并发调用
+    /// [`Self::respond_permission`]（同一 `&mut` 借用）。agent 在 prompt 处理
+    /// 中途发 permission 请求的场景需 T4B 经 channel 顺序驱动或库改 `&self`
+    /// （见 report concerns）。
+    ///
+    /// # Errors
+    ///
+    /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
+    /// [`AcpError::Agent`]；断连 → [`AcpError::Protocol`]。
+    pub async fn prompt(
+        &mut self,
+        session: &SessionId,
+        blocks: Vec<ContentBlock>,
+    ) -> Result<PromptResponse, AcpError> {
+        self.require_initialized()?;
+        let cx = self
+            .conn
+            .as_ref()
+            .expect("require_initialized sets conn")
+            .clone();
+        let response = cx
+            .send_request(schema::PromptRequest::new(session.clone(), blocks))
+            .block_task()
+            .await
+            .map_err(AcpError::from_sdk)?;
+        Ok(response)
+    }
+
+    /// `session/update` 通知流（take 语义：第二次调用返回立即关闭的空接收端）。
+    pub fn updates(&mut self) -> mpsc::Receiver<ServerNotification> {
+        self.updates_rx.take().unwrap_or_else(closed_receiver)
+    }
+
+    /// agent → client 入站请求流（take 语义同上）。
+    pub fn agent_requests(&mut self) -> mpsc::Receiver<AgentRequest> {
+        self.requests_rx.take().unwrap_or_else(closed_receiver)
+    }
+
+    /// 应答 `session/request_permission`：选定 `option_id` 对应选项。
+    ///
+    /// 线格式（T0 spike §7.2 钉扎）：
+    /// `{"outcome": {"outcome": "selected", "optionId": <option_id>}}`。
+    ///
+    /// # Errors
+    ///
+    /// 无该 id 的暂存请求 → [`AcpError::Protocol`]；应答发送失败 →
+    /// [`AcpError::Agent`]/[`AcpError::Protocol`]。
+    pub async fn respond_permission(
+        &mut self,
+        request_id: RequestId,
+        option_id: &str,
+    ) -> Result<(), AcpError> {
+        let responder = self
+            .responders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+        match responder {
+            Some(responder) => {
+                responder
+                    .respond(json!({"outcome": {"outcome": "selected", "optionId": option_id}}))
+                    .map_err(AcpError::from_sdk)?;
+                Ok(())
+            }
+            None => Err(AcpError::Protocol(format!(
+                "no pending permission request for id {request_id}"
+            ))),
+        }
+    }
+
+    /// 关闭：kill 整个进程树（unix SIGTERM→宽限→SIGKILL；Windows
+    /// `taskkill /T /F`），回收子进程，终止驱动任务。
+    ///
+    /// # Errors
+    ///
+    /// 等待/回收失败 → [`AcpError::Io`]。
+    pub async fn shutdown(mut self) -> Result<(), AcpError> {
+        self.kill_tree().await?;
+        self.driver.abort();
+        Ok(())
+    }
+
+    /// 取得（并缓存）SDK 连接句柄。
+    async fn connection(&mut self) -> Result<ConnectionTo<Agent>, AcpError> {
+        if let Some(conn) = self.conn.as_ref() {
+            return Ok(conn.clone());
+        }
+        let rx = self
+            .conn_rx
+            .take()
+            .ok_or_else(|| AcpError::Protocol("connection handle unavailable".into()))?;
+        let conn = rx
+            .await
+            .map_err(|_| AcpError::Protocol("connection ended before handle handoff".into()))?;
+        self.conn = Some(conn.clone());
+        Ok(conn)
+    }
+
+    fn require_initialized(&self) -> Result<(), AcpError> {
+        if self.initialized {
+            Ok(())
+        } else {
+            Err(AcpError::Protocol(
+                "initialize must be called before new_session/prompt".into(),
+            ))
+        }
+    }
+
+    /// 进程树 kill（shutdown 路径：SIGTERM → 宽限 → SIGKILL / taskkill /T /F）。
+    async fn kill_tree(&mut self) -> Result<(), AcpError> {
+        if self.reaped {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            // SIGTERM 到进程组（child 为组首，descendant 同组）。
+            unsafe { libc::killpg(self.pid as libc::pid_t, libc::SIGTERM) };
+            let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+            match tokio::time::timeout_at(deadline, self.child.wait()).await {
+                Ok(Ok(_status)) => {
+                    self.reaped = true;
+                    Ok(())
+                }
+                Ok(Err(e)) => Err(AcpError::Io(e)),
+                Err(_) => {
+                    // 宽限超时：SIGKILL 整组，回收。
+                    unsafe { libc::killpg(self.pid as libc::pid_t, libc::SIGKILL) };
+                    match self.child.wait().await {
+                        Ok(_) => {
+                            self.reaped = true;
+                            Ok(())
+                        }
+                        Err(e) => Err(AcpError::Io(e)),
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            // taskkill /T /F：整树 kill（无新依赖；Review Focus #1——SDK 的
+            // Windows 路径只 kill 直接子进程）。子进程已消失时 taskkill 退出
+            // 非零——容忍（视为已 kill）。
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/pid", &self.pid.to_string(), "/T", "/F"])
+                .status()
+                .await?;
+            match self.child.wait().await {
+                Ok(_) => {
+                    self.reaped = true;
+                    Ok(())
+                }
+                Err(e) => Err(AcpError::Io(e)),
+            }
+        }
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        self.driver.abort();
+        if self.reaped {
+            return;
+        }
+        // 兜底树 kill（调用方未 shutdown 时防孤儿）。Drop 不能 await：
+        // unix 直接发 SIGKILL（不 reap——zombie 由父进程退出回收；killpg 对
+        // 无存活成员的组返回 ESRCH，安全）；Windows 阻塞 taskkill。
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/pid", &self.pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// fs/read_text_file 履约：1-based `line` 起、最多 `limit` 行（`\n` 连接）。
+fn read_text_file(
+    params: &schema::ReadTextFileRequest,
+) -> Result<String, agent_client_protocol::Error> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(&params.path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            schema::Error::resource_not_found(Some(params.path.display().to_string())).into()
+        } else {
+            agent_client_protocol::Error::internal_error()
+                .data(format!("cannot open {}: {e}", params.path.display()))
+        }
+    })?;
+    let reader = std::io::BufReader::new(file);
+    let start = params.line.unwrap_or(1).max(1) as usize;
+    let limit = params.limit.map(|l| l as usize);
+    let mut lines = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| {
+            agent_client_protocol::Error::internal_error()
+                .data(format!("cannot read {}: {e}", params.path.display()))
+        })?;
+        if index + 1 < start {
+            continue;
+        }
+        if limit.is_some_and(|l| lines.len() >= l) {
+            break;
+        }
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// fs/write_text_file 履约。
+fn write_text_file(
+    params: &schema::WriteTextFileRequest,
+) -> Result<(), agent_client_protocol::Error> {
+    std::fs::write(&params.path, &params.content).map_err(|e| {
+        agent_client_protocol::Error::internal_error()
+            .data(format!("cannot write {}: {e}", params.path.display()))
+    })
+}
+
+/// 应答或错误（fs 自动履约路径）。
+fn send_result_or_error(
+    responder: ValueResponder,
+    result: Result<Value, agent_client_protocol::Error>,
+) -> Result<(), agent_client_protocol::Error> {
+    match result {
+        Ok(value) => responder.respond(value),
+        Err(error) => responder.respond_with_error(error),
+    }
+}
+
+fn closed_receiver<T>() -> mpsc::Receiver<T> {
+    let (_tx, rx) = mpsc::channel(1);
+    rx
+}

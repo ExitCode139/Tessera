@@ -6,6 +6,8 @@ members = [
     "crates/session",
     "crates/context",
     "crates/protocol",
+    # Task 4A：ACP (Agent Client Protocol) v1 client 库（D8：包装官方 SDK）。
+    "crates/acp",
     # Task 10：Phase 0 退出标准指标 harness（评测/测量基础设施，非产品面）。
     "tests/eval/metrics_harness",
 ]
