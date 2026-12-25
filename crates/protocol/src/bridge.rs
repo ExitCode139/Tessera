@@ -20,9 +20,11 @@
 //! bridge 自身永远要求审批——这是它的存在理由。
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use session::{PaneId, SessionBackend};
+use tokio::sync::broadcast;
 
 use crate::ApprovalDecision;
 use crate::audit::truncate_args_summary;
@@ -71,15 +73,64 @@ pub struct AgentSource {
     pub session: Option<String>,
 }
 
-/// pending 审批：在 pane 的 FIFO 队列中等待，决策未达或已达但未执行。
+/// pending 审批：在 pane 的 FIFO 队列中等待（仅 `Inject`；`FsWrite`/`Other`
+/// 不入队——决策即消费），决策未达或已达但未执行。
 struct PendingApproval {
-    pane: PaneId,
-    text: String,
+    /// 审批动作（T4B 泛化：pane/text 由 `PermissionAction` 承载）。
+    action: PermissionAction,
     agent: String,
     session: Option<String>,
     /// 用户决策：`None` = pending；`Some(_)` = 已决策（可能尚未执行，
-    /// 等待成为队首）。
+    /// 等待成为队首——仅 `Inject` 有"未执行"窗口）。
     decision: Option<ApprovalDecision>,
+}
+
+/// 审批动作（T4B 泛化，§4.6:262 两条审批流统一）：MCP 注入审批
+/// （[`ApprovalBridge::request_injection`]）与 ACP 原生权限请求
+/// （[`ApprovalBridge::request_permission`]）收敛于同一 bridge——动作类别
+/// 判别审计 kind 与执行路径。
+///
+/// 审计 kind 映射（基线 D10 三 kind 保持，controller 钉扎）：
+/// - [`Inject`] 请求 → `Injection{decision:None}`（pending）；
+/// - [`FsWrite`]/[`Other`] 请求 → `PermissionDecision{decision:None}`（pending）；
+/// - 决策（全部类别）→ `PermissionDecision{decision:Some}`。
+///
+/// 执行语义（[`ApprovalBridge::resolve`]）：
+/// - `Inject`：pane FIFO 队列（同一 pane 串行；跨 pane 独立）——approve →
+///   `backend.send_input`，reject → 丢弃；
+/// - `FsWrite`/`Other`：**决策即执行、无 pane 队列**（非终端注入）。注意
+///   bridge 自身**不执行** `FsWrite` 的文件写（载荷只携带路径——内容不在
+///   bridge 职责内）：决策经 [`ApprovalBridge::subscribe_decisions`] 广播，
+///   宿主（tessd::agent_host）履约写盘 / 应答 agent。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionAction {
+    /// 向 `pane` 注入 `text`（终端注入——MCP send_input / ACP execute 类权限）。
+    Inject { pane: PaneId, text: String },
+    /// 写入 `path`（文件写——ACP fs/write_text_file 审批；内容由宿主履约）。
+    FsWrite { path: PathBuf },
+    /// 其他动作（ACP 非 execute 类权限等）：`description` 为用户决策描述。
+    Other { description: String },
+}
+
+impl PermissionAction {
+    /// 目标 pane（仅 `Inject`；其余 `None`——审计 `pane_id` 字段输入）。
+    fn pane(&self) -> Option<&PaneId> {
+        match self {
+            Self::Inject { pane, .. } => Some(pane),
+            Self::FsWrite { .. } | Self::Other { .. } => None,
+        }
+    }
+
+    /// 决策展示 / 审计 `action` 字段文本：Inject → 命令文本；FsWrite → 目标
+    /// 路径；Other → 描述。（审计内容边界：决策记录携带被决策动作文本——
+    /// 脱敏在 [`AuditChainLog::log`] 内部执行，继承 Phase 0 命令文本策略。）
+    fn summary_text(&self) -> String {
+        match self {
+            Self::Inject { text, .. } => text.clone(),
+            Self::FsWrite { path } => path.to_string_lossy().into_owned(),
+            Self::Other { description } => description.clone(),
+        }
+    }
 }
 
 /// pending 审批摘要（Task 8，R16）：[`ApprovalBridge::list_pending`] 的
@@ -99,11 +150,19 @@ pub struct PendingApprovalSummary {
     pub id: u64,
     /// 请求方 agent 名称（pending 记录的 `agent`）。
     pub agent: String,
-    /// 目标 pane。
+    /// 目标 pane；非 Inject 动作（[`PermissionAction::FsWrite`] /
+    /// [`PermissionAction::Other`]）= `"-"`（诚实 N/A——非终端注入无 pane）。
     pub pane: String,
-    /// 待注入的命令文本（原样——展示用途；审计边界见上方文档）。
+    /// 待决策动作文本（原样——展示用途；审计边界见上方文档）：Inject →
+    /// 命令文本；FsWrite → 目标路径；Other → 动作描述（T4B 泛化：
+    /// [`PermissionAction::summary_text`]）。
     pub command: String,
 }
+
+/// 决策广播容量（[`ApprovalBridge::decisions_tx`]）：订阅者滞后超过此深度 →
+/// `RecvError::Lagged`（宿主记录错误——决策已不可恢复，agent 侧挂起暴露与
+/// prompt 无硬超时同一记录口径，T8 watchdog 候选）。
+const DECISION_BROADCAST_CAPACITY: usize = 256;
 
 /// 审批 bridge：pending 队列 + 审计链日志（v2）+ 后端注入执行者。
 pub struct ApprovalBridge {
@@ -113,8 +172,15 @@ pub struct ApprovalBridge {
     next_id: u64,
     /// approval id → pending 记录。
     pending: HashMap<ApprovalId, PendingApproval>,
-    /// pane → pending 审批 id 的 FIFO 队列；队首是唯一可执行者。
+    /// pane → pending 审批 id 的 FIFO 队列；队首是唯一可执行者。仅
+    /// [`PermissionAction::Inject`] 入队（FsWrite/Other 无 pane 队列——
+    /// 决策即消费）。
     queues: HashMap<PaneId, VecDeque<ApprovalId>>,
+    /// 决策广播（T4B）：[`ApprovalBridge::resolve`] 记录决策后发出
+    /// `(ApprovalId, ApprovalDecision)`——宿主（tessd::agent_host）订阅后
+    /// 据此应答 agent（respond_permission）/ 履约文件写。容量 = 积压上界；
+    /// 无订阅者时 send 为空操作（`let _`）。
+    decisions_tx: broadcast::Sender<(ApprovalId, ApprovalDecision)>,
 }
 
 impl ApprovalBridge {
@@ -122,12 +188,16 @@ impl ApprovalBridge {
     /// `audit` 为已打开的审计链日志（v2：哈希链 + 脱敏；单写者所有权——
     /// bridge 独占，工具调用记录经 [`Self::log_tool_call`] 同一日志串行写入）。
     pub fn new(backend: Box<dyn SessionBackend>, audit: AuditChainLog) -> Self {
+        // 决策广播容量：pending 审批级频率（本地 IPC + agent 请求），积压
+        // 上界充足；宿主消费循环常驻（有界背压继承项 #4 同款哲学）。
+        let (decisions_tx, _) = broadcast::channel(DECISION_BROADCAST_CAPACITY);
         Self {
             backend,
             audit,
             next_id: 0,
             pending: HashMap::new(),
             queues: HashMap::new(),
+            decisions_tx,
         }
     }
 
@@ -164,8 +234,12 @@ impl ApprovalBridge {
             .map(|(id, record)| PendingApprovalSummary {
                 id: id.as_u64(),
                 agent: record.agent.clone(),
-                pane: record.pane.clone(),
-                command: record.text.clone(),
+                pane: record
+                    .action
+                    .pane()
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_owned()),
+                command: record.action.summary_text(),
             })
             .collect();
         summaries.sort_by_key(|s| s.id);
@@ -202,53 +276,110 @@ impl ApprovalBridge {
     }
 
     /// agent 请求向 `pane` 注入 `text`。**不注入**（安全不变量 §3.3）：
+    /// 委托 [`Self::request_permission`]（[`PermissionAction::Inject`]）——
     /// 创建 pending 审批、写入 pending 审计记录（`Injection` 载荷，
-    /// decision = null）、返回审批 id。
-    ///
-    /// **fail-closed（R15）**：pending 审计记录是不变量的一部分——审计写入
-    /// 失败时返回 `Err`，**不插入 pending、绝不注入**：宁可拒绝请求也不让
-    /// 未审计的审批存在。审计先于插入：失败路径不残留任何状态（id 计数器
-    /// 也不消耗，无序号空洞；v2 链的 seq/head_hash 同样只在 flush 成功后
-    /// 推进——见 [`AuditChainLog::log`]）。
-    ///
-    /// 错误类型选 [`std::io::Error`] 而非 String（与 `resolve` 的 String 不
-    /// 对称，是有意为之）：本方法唯一失败源是审计 IO，io::Error 保留 kind /
-    /// OS 错误码（调用方可区分磁盘满 / 权限等并重试或告警）；`resolve` 的
-    /// 失败类混合（未知 id / 重复决策 / 注入失败），String 是其实用选择。
+    /// decision = null）、返回审批 id。既有调用方（MCP 注入流）零回归。
     pub fn request_injection(
         &mut self,
         pane: PaneId,
         text: &str,
         source: AgentSource,
     ) -> Result<ApprovalId, std::io::Error> {
-        let record = PendingApproval {
-            pane: pane.clone(),
-            text: text.to_owned(),
-            agent: source.agent,
-            session: source.session,
-            decision: None,
-        };
-        // fail-closed（§3.3）：审计先于插入，写入失败 → Err，无未审计状态残留。
-        // 脱敏在 AuditChainLog::log 内部执行（写入前；明文 secret 不落盘）。
-        self.audit.log(
-            AuditKind::Injection,
-            &record.agent,
-            record.session.as_deref(),
-            Some(&record.pane),
-            AuditPayload::Injection(InjectionPayload {
-                command: record.text.clone(),
-                // 前向兼容字段：请求时恒 None（exit_code 回填属 Phase 2+）。
-                exit_code: None,
-                cwd: None,
-                // pending 语义：决策经 PermissionDecision 记录承载。
+        self.request_permission(
+            PermissionAction::Inject {
+                pane,
+                text: text.to_owned(),
+            },
+            source,
+        )
+    }
+
+    /// agent 权限请求（T4B，§4.6:262 统一）：按 [`PermissionAction`] 创建
+    /// pending 审批——**不执行任何副作用**（安全不变量 §3.3 同款）。
+    ///
+    /// 审计 kind 映射（基线 D10 三 kind 保持）：
+    /// - `Inject` → `Injection{decision:None}`（pane_id = 目标 pane）；
+    /// - `FsWrite`/`Other` → `PermissionDecision{decision:None}`（pane_id =
+    ///   null；`action` = 路径 / 描述；`approval_id` = 即将签发的 id——审计
+    ///   先于插入，失败则 id 不消耗、无序号空洞，与 [`Self::request_injection`]
+    ///   同一 fail-closed 次序）。
+    ///
+    /// 执行语义见 [`PermissionAction`] 文档（Inject = pane FIFO；其余 = 决策
+    /// 即消费 + 广播）。错误类型选 [`std::io::Error`]：唯一失败源是审计 IO，
+    /// io::Error 保留 kind / OS 错误码（调用方可区分磁盘满 / 权限等并重试或
+    /// 告警）；[`Self::resolve`] 的失败类混合（未知 id / 重复决策 / 注入
+    /// 失败），String 是其实用选择（不对称有意为之，继承 Phase 0 文档）。
+    pub fn request_permission(
+        &mut self,
+        action: PermissionAction,
+        source: AgentSource,
+    ) -> Result<ApprovalId, std::io::Error> {
+        // 候选 id：审计先于插入（fail-closed R15）——审计失败时 next_id 不
+        // 推进，无序号空洞（与既有 request_injection 次序同一保证）。
+        let candidate = self.next_id + 1;
+        match &action {
+            PermissionAction::Inject { pane, text } => {
+                // 脱敏在 AuditChainLog::log 内部执行（写入前；明文 secret 不落盘）。
+                self.audit.log(
+                    AuditKind::Injection,
+                    &source.agent,
+                    source.session.as_deref(),
+                    Some(pane.as_str()),
+                    AuditPayload::Injection(InjectionPayload {
+                        command: text.clone(),
+                        // 前向兼容字段：请求时恒 None（exit_code 回填属 Phase 2+）。
+                        exit_code: None,
+                        cwd: None,
+                        // pending 语义：决策经 PermissionDecision 记录承载。
+                        decision: None,
+                    }),
+                )?;
+            }
+            other => {
+                self.audit.log(
+                    AuditKind::PermissionDecision,
+                    &source.agent,
+                    source.session.as_deref(),
+                    None,
+                    AuditPayload::PermissionDecision(PermissionDecisionPayload {
+                        approval_id: candidate,
+                        // pending 语义：决策未达（T4B 泛化：非 Inject 请求的
+                        // pending 记录 = PermissionDecision{decision:None}）。
+                        decision: None,
+                        action: other.summary_text(),
+                    }),
+                )?;
+            }
+        }
+        self.next_id = candidate;
+        let id = ApprovalId(candidate);
+        // pane FIFO 队列：仅 Inject（pane 串行语义）；FsWrite/Other 无队列。
+        if let Some(pane) = action.pane() {
+            self.queues.entry(pane.clone()).or_default().push_back(id);
+        }
+        self.pending.insert(
+            id,
+            PendingApproval {
+                action,
+                agent: source.agent,
+                session: source.session,
                 decision: None,
-            }),
-        )?;
-        self.next_id += 1;
-        let id = ApprovalId(self.next_id);
-        self.pending.insert(id, record);
-        self.queues.entry(pane).or_default().push_back(id);
+            },
+        );
         Ok(id)
+    }
+
+    /// 决策广播订阅（T4B）：订阅者收到 [`ApprovalBridge::resolve`] 发出的
+    /// `(ApprovalId, ApprovalDecision)`（决策记录时刻——先于 Inject 的 FIFO
+    /// 执行窗口；非 Inject 决策即消费）。宿主（tessd::agent_host）据此应答
+    /// agent / 履约文件写。
+    ///
+    /// **同步 `&self`**（与 [`Self::list_pending`] 同一约定：纯内存读，无
+    /// future）。订阅须在决策发出前建立（broadcast 语义：不回放历史）；
+    /// 订阅者滞后超过 [`DECISION_BROADCAST_CAPACITY`] → `Lagged`（调用方
+    /// 记录错误——决策不可恢复）。
+    pub fn subscribe_decisions(&self) -> broadcast::Receiver<(ApprovalId, ApprovalDecision)> {
+        self.decisions_tx.subscribe()
     }
 
     /// 用户对审批 `id` 作出决策。
@@ -257,6 +388,14 @@ impl ApprovalBridge {
     /// approve → `backend.send_input`，reject → 丢弃；否则只记录决策
     /// （决策审计记录已写入），待其成为队首时按请求顺序执行。队首执行后
     /// 级联：下一队首若已决策则继续执行（FIFO 串行，Review Focus 3）。
+    ///
+    /// **非 Inject 动作（T4B）**：无 pane 队列——决策记录 + 审计后**即消费**
+    /// （`FsWrite` 的文件写由宿主经决策广播履约，bridge 无内容不执行；
+    /// `Other` 无 bridge 侧副作用）。
+    ///
+    /// **决策广播（T4B）**：决策记录后发出 `(id, decision)`
+    /// （[`Self::subscribe_decisions`]）——先于 Inject 的 FIFO 执行窗口
+    /// （宿主应答 agent 的时机；pane 串行语义不受影响）。
     ///
     /// 决策记录与决策审计记录同生共死：审计写入失败时回滚决策（可重试）。
     ///
@@ -272,8 +411,9 @@ impl ApprovalBridge {
     ) -> Result<(), String> {
         // Phase 1：记录决策 + 追加决策审计记录（原子：审计失败则回滚）。
         // v2：决策记录 = PermissionDecision 载荷（approval_id + decision +
-        // action = 被决策命令文本，脱敏在 AuditChainLog::log 内部执行）。
-        let pane = {
+        // action = 被决策动作文本（Inject → 命令 / FsWrite → 路径 / Other →
+        // 描述），脱敏在 AuditChainLog::log 内部执行）。
+        let action = {
             let record = self
                 .pending
                 .get_mut(&id)
@@ -286,19 +426,29 @@ impl ApprovalBridge {
                 AuditKind::PermissionDecision,
                 &record.agent,
                 record.session.as_deref(),
-                Some(&record.pane),
+                record.action.pane().map(String::as_str),
                 AuditPayload::PermissionDecision(PermissionDecisionPayload {
                     approval_id: id.as_u64(),
-                    decision,
-                    action: record.text.clone(),
+                    decision: Some(decision.clone()),
+                    action: record.action.summary_text(),
                 }),
             ) {
-                Ok(()) => record.pane.clone(),
+                Ok(()) => record.action.clone(),
                 Err(e) => {
                     record.decision = None;
                     return Err(format!("audit log write failed: {e}"));
                 }
             }
+        };
+
+        // 决策广播（T4B）：记录时刻发出——宿主应答 agent / 履约文件写。
+        // 无订阅者 = 空操作；订阅者滞后 = Lagged（宿主记录，见 subscribe 文档）。
+        let _ = self.decisions_tx.send((id, decision));
+
+        // 非 Inject：决策即消费（无 pane 队列；FsWrite 写盘由宿主履约）。
+        let PermissionAction::Inject { pane, .. } = action else {
+            self.pending.remove(&id);
+            return Ok(());
         };
 
         // Phase 2：FIFO 闸门——仅队首可执行。非队首：决策已记录，等待。
@@ -325,7 +475,10 @@ impl ApprovalBridge {
                     .decision
                     .clone()
                     .expect("队首执行前必已决策（Phase 2/级联检查保证）");
-                (record.pane.clone(), record.text.clone(), decision)
+                let PermissionAction::Inject { pane, text } = &record.action else {
+                    unreachable!("队首仅 Inject 入队（request_permission 保证）")
+                };
+                (pane.clone(), text.clone(), decision)
             };
             let injection = match decision {
                 ApprovalDecision::Approve => self.backend.send_input(&pane, &text).await,

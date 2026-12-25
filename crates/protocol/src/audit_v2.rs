@@ -100,16 +100,20 @@ pub struct ToolCallPayload {
     pub args: String,
 }
 
-/// 权限决策载荷（bridge `resolve`）。`action` = 被决策的命令文本
-/// （已脱敏——继承 Phase 0 命令文本策略）。
+/// 权限决策载荷（bridge `resolve`；T4B 泛化：pending 非 Inject 请求亦经本
+/// 载荷承载——`decision = None`）。`action` = 被决策动作文本（Inject → 命令 /
+/// FsWrite → 路径 / Other → 描述；已脱敏——继承 Phase 0 命令文本策略）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionDecisionPayload {
     /// 审批 id（[`crate::bridge::ApprovalId`] 线格式 u64）。
     pub approval_id: u64,
-    /// 用户决策。
-    pub decision: ApprovalDecision,
-    /// 被决策的命令文本（已脱敏）。
+    /// 用户决策：`None` = pending（T4B：非 Inject 权限请求的 pending 记录，
+    /// decision = null）；`Some(_)` = 已决策。线格式：`Some` 序列化为裸
+    /// `"approve"`/`"reject"`（与 T1 既有决策记录**逐字节一致**——serde
+    /// Option 语义）；`None` → `null`。
+    pub decision: Option<ApprovalDecision>,
+    /// 被决策的动作文本（已脱敏）。
     pub action: String,
 }
 

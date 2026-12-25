@@ -394,7 +394,7 @@ fn open_file_chain_basics() {
         Some("p1"),
         AuditPayload::PermissionDecision(PermissionDecisionPayload {
             approval_id: 1,
-            decision: ApprovalDecision::Approve,
+            decision: Some(ApprovalDecision::Approve),
             action: "ls\n".to_owned(),
         }),
     )
