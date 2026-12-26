@@ -1,10 +1,10 @@
 //! 指标 3：tessd 内存（设计文档 §8 / 北极星：1000 命令 scrollback 场景
 //! < 100 MB）。
 //!
-//! 真实 `tessd daemon`（PtyBackend headless 会话——**注**：Phase 0 daemon CLI
-//! 仅托管 PtyBackend（`daemon.rs::spawn_backend`；TmuxBackend 未接线，Phase 1
-//! 候选）——简报"tmux 后端推荐"在 daemon 路径不可用，按真实托管路径测量并
-//! 记录）。驱动 1000 条命令经 **IPC + 审批 bridge**（RequestInjection →
+//! 真实 `tessd daemon`（PtyBackend headless 会话——**注**：本 harness 以默认
+//! `--backend pty` 托管；TmuxBackend 已于 T10 接线 `--backend tmux`（仅
+//! unix），但本内存数字的测量拓扑 = PtyBackend 路径，如实记录）。驱动 1000
+//! 条命令经 **IPC + 审批 bridge**（RequestInjection →
 //! ResolveApproval——注入仅经审批，不变量绝不绕过）；命令执行以 **proof 文件
 //! 侧证**（注入文本将 echo 输出重定向到盘——Phase 0 无 scrollback 回读通道
 //! （R17），执行不可经 MCP 观测，文件侧证 = 诚实的执行证明）。

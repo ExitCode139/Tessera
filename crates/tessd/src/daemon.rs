@@ -13,7 +13,10 @@
 //!     ——fix round Important 3）+ JointStore
 //!   → spawn_collector 订阅总线（同步订阅先于后端 spawn——无丢事件窗口；
 //!     T3：JointFeed 喂联合事件）
-//!   → 构建后端（Phase 0 Windows 先行：PtyBackend headless 会话）
+//!   → 构建后端（T10：`--backend <pty|tmux>`——`pty` = PtyBackend headless
+//!     会话（默认，全平台）；`tmux` = TmuxBackend::attach control mode
+//!     （仅 unix；Windows → 诚实错误 "tmux backend requires unix (WSL)"，
+//!     无静默回退））
 //!   → 打开审计链（config.audit sink：Dir = 轮转 / File = hermetic 单文件）
 //!   → （T4B）ApprovalBridge 由本模块构造（daemon 自建——与 AgentHost 共享；
 //!     serve_with_bridge 注入 IPC server）
@@ -97,9 +100,11 @@ use protocol::ipc::{
 use session::SessionBackend;
 use session::bus::EventBus;
 use session::pty::PtyBackend;
+#[cfg(unix)]
+use session::tmux::TmuxBackend;
 
 use crate::agent_host::AgentHost;
-use crate::config::{AuditSink, Config};
+use crate::config::{AuditSink, BackendKind, Config};
 use crate::host::DEFAULT_CHANNEL_CAPACITY;
 use crate::lease::LeaseGateAdapter;
 use crate::scrollback::{JointFeed, ScrollbackStore, SharedScrollbackStore, spawn_collector};
@@ -122,6 +127,15 @@ pub const SCAN_BATCH_FILES: usize = context::index::DEFAULT_SCAN_BATCH;
 pub enum DaemonError {
     /// 后端构建失败（shell 不可用 / PTY 创建失败）。
     Backend(session::pty::PtyError),
+    /// tmux 后端构建失败（T10：`--backend tmux`——目标会话不存在 / tmux
+    /// 不可用 / control-mode spawn 失败；fail-fast，不占端点）。
+    /// `#[cfg(unix)]`：`session::tmux` 模块仅 unix 编译（Windows 上 tmux
+    /// 后端经 [`DaemonError::BackendUnsupported`] 诚实拒绝）。
+    #[cfg(unix)]
+    Tmux(session::tmux::TmuxError),
+    /// 后端在本平台不支持（T10：Windows `--backend tmux`——tmux 需
+    /// unix/WSL；诚实错误，无静默回退 PtyBackend、无伪造成功）。
+    BackendUnsupported(&'static str),
     /// IPC 端点绑定失败（already running / 权限 / 路径无效）。
     Bind {
         /// 目标端点路径。
@@ -144,6 +158,11 @@ impl fmt::Display for DaemonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Backend(e) => write!(f, "hosting backend failed: {e}"),
+            #[cfg(unix)]
+            Self::Tmux(e) => write!(f, "tmux backend failed: {e}"),
+            // 诚实错误消息逐字呈现（T10 brief 钉扎："tmux backend requires
+            // unix (WSL)"——无包装前缀，操作者/测试可精确匹配）。
+            Self::BackendUnsupported(msg) => write!(f, "{msg}"),
             Self::Bind { path, source } => {
                 write!(f, "cannot bind IPC endpoint {}: {source}", path.display())
             }
@@ -158,9 +177,11 @@ impl std::error::Error for DaemonError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Backend(e) => Some(e),
+            #[cfg(unix)]
+            Self::Tmux(e) => Some(e),
             Self::Bind { source, .. } => Some(source),
             Self::Serve(e) => Some(e),
-            Self::Workspace(_) | Self::Agent(_) => None,
+            Self::BackendUnsupported(_) | Self::Workspace(_) | Self::Agent(_) => None,
         }
     }
 }
@@ -234,16 +255,54 @@ pub fn default_shell() -> String {
     }
 }
 
-/// 构建托管后端：一个 headless PTY 会话（[`PtyBackend::spawn`]），输出事件
-/// 发布到调用方传入的 `bus`（collector 订阅同一总线——T2）。
+/// 构建托管后端（T10：`--backend <pty|tmux>` 分支），输出事件发布到调用方
+/// 传入的 `bus`（collector 订阅同一总线——T2）。
 ///
-/// Phase 0 Windows 先行路径（brief 行 48）；tmux 路径（TmuxBackend，T4）
-/// 属 Phase 0-WSL / 后续任务——**未**在此接线（见报告 deferrals）。
-fn spawn_backend(bus: EventBus) -> Result<Box<dyn SessionBackend>, DaemonError> {
-    let shell = default_shell();
-    let backend = PtyBackend::spawn(&shell, &[], bus).map_err(DaemonError::Backend)?;
-    tracing::info!(shell = %shell, "hosting backend spawned (headless PTY session)");
+/// - [`BackendKind::Pty`]（默认）：一个 headless PTY 会话
+///   （[`PtyBackend::spawn`]）——Phase 0 Windows 先行路径，全平台。
+/// - [`BackendKind::Tmux`]：[`spawn_tmux_backend`]——unix attach 显式命名
+///   tmux 会话（[`TmuxBackend::attach`] control mode）；Windows 诚实错误
+///   （无静默回退）。
+fn spawn_backend(bus: EventBus, config: &Config) -> Result<Box<dyn SessionBackend>, DaemonError> {
+    match config.backend {
+        BackendKind::Pty => {
+            let shell = default_shell();
+            let backend = PtyBackend::spawn(&shell, &[], bus).map_err(DaemonError::Backend)?;
+            tracing::info!(shell = %shell, "hosting backend spawned (headless PTY session)");
+            Ok(Box::new(backend))
+        }
+        BackendKind::Tmux => spawn_tmux_backend(bus, &config.tmux_session),
+    }
+}
+
+/// tmux 后端构建（T10）：unix → [`TmuxBackend::attach`]（control-mode 子
+/// 进程 + reader 线程；attach 显式命名会话——会话所有权不变量；会话缺失 /
+/// tmux 不可用 → [`DaemonError::Tmux`] fail-fast，不占端点）。
+///
+/// **Output 载荷 = 真实终端字节**（`%output` 八进制解码后按序 emit——与
+/// PtyBackend 同构；不同于 ZellijBackend 的事件 JSONL——TmuxBackend 无内容
+/// 捕获前置条件，scrollback/context 消费者按终端内容处理字节成立）。
+#[cfg(unix)]
+fn spawn_tmux_backend(
+    bus: EventBus,
+    session: &str,
+) -> Result<Box<dyn SessionBackend>, DaemonError> {
+    let backend = TmuxBackend::attach(session, bus).map_err(DaemonError::Tmux)?;
+    tracing::info!(session = %session, "hosting backend spawned (tmux control-mode attach)");
     Ok(Box::new(backend))
+}
+
+/// tmux 后端构建——Windows：诚实错误 "tmux backend requires unix (WSL)"
+/// （T10 brief 钉扎；silent-exec=0 族——**无静默回退 PtyBackend、无伪造
+/// 成功**；调用方 fail-fast，不占端点）。
+#[cfg(windows)]
+fn spawn_tmux_backend(
+    _bus: EventBus,
+    _session: &str,
+) -> Result<Box<dyn SessionBackend>, DaemonError> {
+    Err(DaemonError::BackendUnsupported(
+        "tmux backend requires unix (WSL)",
+    ))
 }
 
 /// 运行中的守护进程：owning task 句柄 + collector 句柄 + agent 宿主（停止
@@ -428,7 +487,7 @@ async fn hosting_after_collector(
     workspace: Option<WorkspaceSources>,
     collector: tokio::task::JoinHandle<()>,
 ) -> Result<RunningDaemon, (DaemonError, Option<Arc<AgentHost>>)> {
-    let backend = match spawn_backend(bus.clone()) {
+    let backend = match spawn_backend(bus.clone(), config) {
         Ok(b) => b,
         Err(e) => {
             collector.abort();

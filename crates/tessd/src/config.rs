@@ -23,6 +23,13 @@
 //! pane 租约 TTL（T9/D14/M3）：`tessd daemon --pane-lease-ttl <SECONDS>`
 //! （默认 60s，范围 1..=86400——`Config.pane_lease_ttl`）——daemon 以该值
 //! 接线 `lease::LeaseGateAdapter`（bridge 注入前租约检查）。
+//!
+//! 会话后端选择（T10）：`tessd daemon --backend <pty|tmux>`（默认 `pty`）
+//! 与 `--tmux-session <NAME>`（默认 `tessd`，仅 `--backend tmux` 消费）。
+//! `tmux` 后端 = attach 显式命名 tmux 会话（**仅 unix**：
+//! `TmuxBackend::attach` control mode；Windows → 诚实错误 "tmux backend
+//! requires unix (WSL)"——无静默回退 PtyBackend、无伪造成功）。CLI 配置
+//! 非 IPC 变更（协议版本保持 2，R22）。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -63,6 +70,24 @@ pub const MAX_PANE_LEASE_TTL: Duration = Duration::from_secs(86_400);
 ///
 /// 默认 4096 的 8×——远超任何现实组装上下文需求（D15 预算本意即受限）。
 pub const MAX_CONTEXT_BUDGET_TOKENS: u64 = 32_768;
+
+/// 会话后端选择（T10；`--backend <pty|tmux>`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendKind {
+    /// PTY/ConPTY headless 会话（[`session::pty::PtyBackend`]；默认——
+    /// Phase 0 Windows 先行路径，全平台可用）。
+    #[default]
+    Pty,
+    /// tmux control-mode 会话（[`session::tmux::TmuxBackend`]；**仅 unix**——
+    /// attach 显式命名会话；Windows → 诚实错误 "tmux backend requires unix
+    /// (WSL)"，无静默回退）。
+    Tmux,
+}
+
+/// `--tmux-session` 默认会话名（T10）：`tessd`——与守护进程名一致；
+/// `tessd daemon --backend tmux` 自含（attach 名为 `tessd` 的会话；缺失 →
+/// 诚实错误 fail-fast）。用户以 `--tmux-session <NAME>` 覆盖。
+pub const DEFAULT_TMUX_SESSION: &str = "tessd";
 
 /// tessd 命令行接口。
 #[derive(Debug, Parser)]
@@ -149,6 +174,20 @@ pub enum Command {
             value_parser = clap::value_parser!(u64).range(1..=MAX_PANE_LEASE_TTL.as_secs())
         )]
         pane_lease_ttl: Option<u64>,
+        /// 会话后端（T10；默认 `pty`）。`tmux` = attach 显式命名 tmux 会话
+        /// （**仅 unix**——`TmuxBackend::attach` control mode；Windows →
+        /// 诚实错误 "tmux backend requires unix (WSL)"——无静默回退
+        /// PtyBackend、无伪造成功）。非法值 → usage 错误 exit 2
+        /// （clap value_parser）。CLI 配置非 IPC 变更（协议版本保持 2，
+        /// R22）。
+        #[arg(long, value_name = "KIND", value_parser = parse_backend, default_value = "pty")]
+        backend: BackendKind,
+        /// attach 的 tmux 会话名（T10；仅 `--backend tmux` 消费；默认
+        /// [`DEFAULT_TMUX_SESSION`] = "tessd"）。TmuxBackend 仅 attach 显式
+        /// 命名会话（会话所有权不变量）；会话缺失 → 诚实错误 fail-fast
+        /// （不占端点）。pty 后端忽略此值。
+        #[arg(long, value_name = "NAME", default_value = DEFAULT_TMUX_SESSION)]
+        tmux_session: String,
     },
     /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
     ///
@@ -161,6 +200,17 @@ pub enum Command {
 /// 二进制 exit 2——R7 CLI 面）。
 fn parse_agent_spec(spec: &str) -> Result<AgentCli, String> {
     AgentCli::parse(spec).map_err(|e| e.to_string())
+}
+
+/// clap `value_parser`：`--backend <KIND>` 解析（T10；非法 → usage 错误
+/// exit 2——与 `--tool-group` 非法值同路径，R7）。大小写敏感（`PTY` 拒绝
+/// ——无静默规范化）。
+fn parse_backend(s: &str) -> Result<BackendKind, String> {
+    match s {
+        "pty" => Ok(BackendKind::Pty),
+        "tmux" => Ok(BackendKind::Tmux),
+        other => Err(format!("invalid backend '{other}' (expected: pty | tmux)")),
+    }
 }
 
 /// clap `value_parser`：`--tool-group <GROUP>` 解析（T5；非法 → usage
@@ -242,6 +292,14 @@ pub struct Config {
     /// `lease::LeaseGateAdapter`（bridge 注入前租约检查——D14 互斥 +
     /// 超时自动释放窗口）。
     pub pane_lease_ttl: Duration,
+    /// 会话后端（T10；`--backend`，默认 [`BackendKind::Pty`]）。
+    /// `BackendKind::Tmux` → daemon [`crate::daemon`] 接线
+    /// `session::tmux::TmuxBackend::attach`（仅 unix；Windows → 诚实错误）。
+    pub backend: BackendKind,
+    /// attach 的 tmux 会话名（T10；`--tmux-session`，默认
+    /// [`DEFAULT_TMUX_SESSION`] = "tessd"）。仅
+    /// [`Config::backend`] = [`BackendKind::Tmux`] 时消费。
+    pub tmux_session: String,
     /// 归档目录（T5；`context.archive` 写盘点——每归档唯一子目录
     /// `archive-<millis>-<pid>-<counter>`）。无 CLI flag（brief 最小面；
     /// hermetic 测试经直接 Config 构造覆盖）。平台默认见
@@ -256,6 +314,8 @@ impl Config {
     /// `tool_groups` 恒空（T5：仅 `--tool-group` 显式给出）；
     /// `context_budget` 恒 [`DEFAULT_CONTEXT_BUDGET`]（T5/D15）；
     /// `pane_lease_ttl` 恒 [`DEFAULT_PANE_LEASE_TTL`]（T9/D14/M3）；
+    /// `backend` 恒 [`BackendKind::Pty`] + `tmux_session` 恒
+    /// [`DEFAULT_TMUX_SESSION`]（T10：仅 flag 显式给出时改变）；
     /// `archive_dir` = [`default_archive_dir`]（T5）。
     pub fn default_paths() -> Self {
         Self {
@@ -269,6 +329,8 @@ impl Config {
             tool_groups: Vec::new(),
             context_budget: DEFAULT_CONTEXT_BUDGET,
             pane_lease_ttl: DEFAULT_PANE_LEASE_TTL,
+            backend: BackendKind::Pty,
+            tmux_session: DEFAULT_TMUX_SESSION.to_owned(),
             archive_dir: default_archive_dir(),
         }
     }
@@ -308,6 +370,8 @@ impl Config {
                 tool_group,
                 context_budget,
                 pane_lease_ttl,
+                backend,
+                tmux_session,
             } => {
                 config.allow_injection = *allow_injection;
                 config.workspace_root = workspace.clone();
@@ -319,6 +383,8 @@ impl Config {
                 if let Some(ttl) = pane_lease_ttl {
                     config.pane_lease_ttl = Duration::from_secs(*ttl);
                 }
+                config.backend = *backend;
+                config.tmux_session = tmux_session.clone();
             }
             // MCP 代理：无 flag——allow_injection / tool_groups 以守护进程
             // 为准（IPC Hello 握手）。
