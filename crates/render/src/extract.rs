@@ -6,8 +6,12 @@
 //! `Result<_, i32>` -> `Result<_, RenderError>`（silent-exec=0，诚实传播）；
 //! 逻辑保持——row iterator + cells 句柄跨帧复用、GRAPHEMES_UTF8 buffer
 //! OUT_OF_SPACE 增长重试、overscan 行跳过、cursor sized-struct 读取。fg/bg
-//! 映射经 fix-wave T4 Q2 收紧：SUCCESS → Some、NO_VALUE → None、**其余非
-//! SUCCESS → 诚实报错**（严格 silent-exec=0；N2 结果码同波落地）。
+//! 映射：SUCCESS → Some、**其余（含 NO_VALUE）→ None**（帧默认色）。
+//! **诚实降级记录（fix-wave2 revert）**：库的 fg/bg 颜色查询在新建/默认
+//! cell 态可返回非 SUCCESS 码（独立审查者实测 `CELLS_DATA_FG_COLOR` → -3，
+//! 任何写入之前；真实 cmd.exe banner 即触发）——T4 Q2 的严格传播会让真实
+//! 窗口在渲染任何内容之前退出，故颜色保真度让位于存活：未解析色的 cell
+//! 以帧默认色渲染。有意记录的降级，非静默吞错（N2 结果码命名保留——正交）。
 //!
 //! Render-state row/cell data is only valid until the next update, so
 //! extraction copies everything it keeps (text + resolved colors).
@@ -37,7 +41,7 @@ use crate::ffi::{
     ghostty_terminal_get, GhosttyBuffer, GhosttyColorRgb, GhosttyRenderState,
     GhosttyRenderStateCursor, GhosttyRenderStateRowCells, GhosttyRenderStateRowIterator,
     GhosttyTerminal, CELLS_DATA_BG_COLOR, CELLS_DATA_FG_COLOR, CELLS_DATA_GRAPHEMES_UTF8,
-    GHOSTTY_NO_VALUE, GHOSTTY_OUT_OF_SPACE, GHOSTTY_SUCCESS, ROW_DATA_CELLS, ROW_DATA_VIEWPORT_Y,
+    GHOSTTY_OUT_OF_SPACE, GHOSTTY_SUCCESS, ROW_DATA_CELLS, ROW_DATA_VIEWPORT_Y,
     RS_DATA_COLOR_BACKGROUND, RS_DATA_COLOR_CURSOR, RS_DATA_COLOR_FOREGROUND, RS_DATA_COLS,
     RS_DATA_CURSOR, RS_DATA_DIRTY, RS_DATA_ROWS, RS_DATA_ROW_ITERATOR, T_DATA_COLS, T_DATA_ROWS,
 };
@@ -239,9 +243,10 @@ impl Extractor {
                             );
                         }
 
-                        // Resolved fg / bg（T4 Q2 严格传播）：SUCCESS → Some；
-                        // NO_VALUE → None（数据语义：无显式色，渲染面用默认）；
-                        // 其余非 SUCCESS → 诚实报错（silent-exec=0）。
+                        // Resolved fg / bg：SUCCESS → Some；其余（NO_VALUE 及
+                        // 库在默认/新建态可能返回的其他非 SUCCESS 码，实测
+                        // -3）→ None（帧默认色）——诚实降级（fix-wave2 revert
+                        // 严格传播：真实窗口会在渲染前退出），见模块文档。
                         let mut fg_c = GhosttyColorRgb::default();
                         let rf = ghostty_render_state_row_cells_get(
                             self.cells,
@@ -277,23 +282,11 @@ impl Extractor {
                         }
                         cell.fg = match rf {
                             GHOSTTY_SUCCESS => Some(fg_c),
-                            GHOSTTY_NO_VALUE => None,
-                            r => {
-                                return Err(RenderError::ffi(
-                                    "ghostty_render_state_row_cells_get(CELLS_DATA_FG_COLOR)",
-                                    r,
-                                ))
-                            }
+                            _ => None,
                         };
                         cell.bg = match rb {
                             GHOSTTY_SUCCESS => Some(bg_c),
-                            GHOSTTY_NO_VALUE => None,
-                            r => {
-                                return Err(RenderError::ffi(
-                                    "ghostty_render_state_row_cells_get(CELLS_DATA_BG_COLOR)",
-                                    r,
-                                ))
-                            }
+                            _ => None,
                         };
                     }
                 }

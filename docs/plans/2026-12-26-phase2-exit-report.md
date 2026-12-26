@@ -182,6 +182,22 @@ p95 两 run 均在预算内——spike 更严的 `p95 ≤ 33.3ms` 口径（spike
 
 见 §5（bus hop + present 未计入测量段）与 §3（帧数为定时器推断值；像素级 = 控制器目视）。
 
+### 7. fg/bg 颜色查询默认态非 SUCCESS 码（fix-wave2 revert 记录）
+
+**现象**（独立审查者实测复现）：libghostty-vt 的 cell 颜色查询
+（`ghostty_render_state_row_cells_get(CELLS_DATA_FG_COLOR)`）在**新建 terminal、
+任何写入之前**返回非 SUCCESS 码（实测 **-3 = OUT_OF_SPACE**）；真实 cmd.exe
+banner 即触发此路径。fix-wave 曾按 T4 Q2 把「非 SUCCESS 且非 NO_VALUE」严格
+传播为 `RenderError`——产品路径（tess-ui 真实窗口）因此在渲染任何内容之前
+`render_frame` 报错退出。确定性测试先写 SGR 色、未触及默认态，故保持绿——
+**gate-green ≠ product-good** 的实例。
+
+**处置**：严格传播 **revert**（fix-wave2）——fg/bg 映射回到 SUCCESS → Some、
+其余（含 NO_VALUE 与默认态非 SUCCESS 码）→ None（帧默认色）。**取舍记录：
+颜色保真度让位于存活**——未解析色的 cell 以帧默认色渲染。有意记录的诚实
+降级（extract.rs 模块文档 + inline 注释载明），非静默吞错。N2 结果码命名
+（IO_ERROR/LIMIT_EXCEEDED/REJECTED）保留——正交，无 sequencing 问题。
+
 ---
 
 ## Parked Minors（final fix-wave 清单）
@@ -193,7 +209,7 @@ p95 两 run 均在预算内——spike 更严的 `p95 ≤ 33.3ms` 口径（spike
 | T1 | M1-M6 | M1 DLL staging 仅 PROFILE（cross-target）；M2 相对 CARGO_TARGET_DIR 被忽略（已注释）；M3 PowerShell 单引号/-UseBasicParsing hardening；M4 缓存手删 → 不透明 linker error；M5 trailing newline；M6 unused_dependencies warning（Windows 侧 T9 已消；unix 侧 3 warning 为 cfg-gate 自然结果） |
 | T2 | N1 | result codes 缺 3 个（IO_ERROR=-5/LIMIT_EXCEEDED=-6/REJECTED=-7）——module doc 列九但代码六常量，3-line fix |
 | T3 | O1, O3 | O1 `render_error_displays_ffi_name` 在 cfg-gated terminal.rs（仅 Windows 跑，acceptable；可选移 error.rs）；O3 trailing newline |
-| T4 | Q1-Q3 | Q1 module doc 称 storage reuse 但 `frame.rows.clear()` 每帧 drop RowInfo；Q2 cell fg/bg 把 every non-SUCCESS 映射 None（严格 silent-exec=0 应只 NO_VALUE→None、余 propagate）；Q3 clean 测试未断言 clean 前 dirty non-exhausted（可能 vacuous pass） |
+| T4 | Q1-Q3 | Q1 module doc 称 storage reuse 但 `frame.rows.clear()` 每帧 drop RowInfo；Q2 cell fg/bg 把 every non-SUCCESS 映射 None（严格 silent-exec=0 应只 NO_VALUE→None、余 propagate）——**fix-wave2 裁决 revert propagate**：真实窗口实测默认态颜色查询返回 -3 → 窗口渲染前退出（诚实缺口 #7），维持 None 映射 + 诚实降级文档；Q3 clean 测试未断言 clean 前 dirty non-exhausted（可能 vacuous pass） |
 | T5 | R1, R2, R4, R5 | R1 `get_rgb`/`idx` 无守卫 public accessor（加 # Panics doc/debug_assert）；R2 `Restore` 删 TESSERA_FONT 而非恢复 prior value；R4 trailing newline；R5 无 unit 测试走 cell loop（**T10 e2e perf 的 render_offscreen 已覆盖 cell loop**——gap 实质关闭，记录在案） |
 | T6 | S2, S4 | S2 brief-verbatim 测试用字面 `action: 1`（cosmetic）；S4 trailing newline |
 | T7 | U1-U3 | U1 trailing newline；U2 `drain` mid-loop error 丢弃余 chunk（theoretical only——vt_write 恒 Ok）；U3 测试名 over-claim（可选 rename `frame_reflects_latest_writes`） |

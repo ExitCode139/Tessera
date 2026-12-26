@@ -375,6 +375,7 @@ pub(crate) mod tests {
     use crate::error::RenderError;
     use crate::ffi::{CURSOR_STYLE_BLOCK, GhosttyColorRgb};
     use crate::font::{cell_size, load_system_font};
+    use crate::snapshot::{CellInfo, RowInfo};
     use std::sync::Mutex;
 
     /// 触碰 `TESSERA_FONT` env 的测试串行化：cargo test 默认并行，env-变更
@@ -454,5 +455,77 @@ pub(crate) mod tests {
         // Consolas @ 18px：spike 验证过的 10×22 网格。
         assert_eq!(cell_size(18.0), (10, 22));
         assert_eq!(cell_size(12.0), (7, 15));
+    }
+
+    /// fix-wave2 回归覆盖（审查者 last-pixel 主张的实证）：`fill_rect` 触及
+    /// framebuffer 最右/最底边缘（x_end == width、y_end == height）是**合法**
+    /// 调用——`idx` 的越界 debug_assert 只约束索引语义，排他端点经 `start`
+    /// 派生（fill_rect 内 `start + (x_end - x)`），恰填充最后一个像素且仅此
+    /// 像素。debug 构建下 assert 不触发 = 主张对已提交代码不成立。
+    #[test]
+    fn fill_rect_last_pixel_is_exact() {
+        let mut fb = Framebuffer::new(4, 3);
+        fb.fill_rect(3, 2, 1, 1, GhosttyColorRgb {
+            r: 255,
+            g: 0,
+            b: 0,
+        });
+        // 恰最后一个像素 (3,2)（index 11）被填充。
+        assert_eq!(fb.get_rgb(3, 2), (255, 0, 0));
+        // 全量扫描：其余像素仍为 0（恰 1 个非零）。
+        assert_eq!(
+            fb.pixels.iter().filter(|&&p| p != 0).count(),
+            1,
+            "应恰填充 1 个像素"
+        );
+        // 邻近像素未被波及（无越界写）。
+        assert_eq!(fb.get_rgb(2, 2), (0, 0, 0));
+        assert_eq!(fb.get_rgb(3, 1), (0, 0, 0));
+    }
+
+    /// fix-wave2 回归覆盖：draw_frame 产品路径渲染**最后一行 × 最后一列**
+    /// 的 cell（80×24 网格的 (79, 23)）——边缘 fill_rect（x_end == width、
+    /// y_end == height）在 debug 构建合法通过（idx debug_assert 不触发），
+    /// 且像素精确落位（红块 = 最后 cell；邻行/邻列仍为帧 bg）。
+    #[test]
+    #[cfg(windows)]
+    fn draw_frame_renders_last_row_last_col_cell() {
+        let _guard = lock_font_env();
+        let data = load_system_font().unwrap();
+        let mut r = Renderer::new(80, 24, 10, 20, data, 18.0).unwrap();
+        // 单行（y=23，最后一行）80 cell；最后一列（x=79）cell 带红 bg、
+        // 无文本（纯 fill_rect 路径，像素断言精确）。
+        let red = GhosttyColorRgb {
+            r: 255,
+            g: 0,
+            b: 0,
+        };
+        let mut cells: Vec<CellInfo> = (0..80)
+            .map(|_| CellInfo {
+                text: String::new(),
+                fg: None,
+                bg: None,
+            })
+            .collect();
+        cells[79].bg = Some(red);
+        let frame = FrameSnapshot {
+            bg: GhosttyColorRgb {
+                r: 0,
+                g: 0,
+                b: 255,
+            },
+            rows: vec![RowInfo { y: 23, cells }],
+            ..Default::default()
+        };
+        r.draw_frame(&frame);
+        // 最后 cell 块（x 790..800 × y 460..480）被红填充：块左上角、
+        // 块内、最右下角像素（fb 最后一像素 index 383999）。
+        assert_eq!(r.fb.get_rgb(790, 460), (255, 0, 0));
+        assert_eq!(r.fb.get_rgb(795, 470), (255, 0, 0));
+        assert_eq!(r.fb.get_rgb(799, 479), (255, 0, 0));
+        // 上一行（row 22）同列仍是帧 bg（蓝）——填充未越界。
+        assert_eq!(r.fb.get_rgb(795, 459), (0, 0, 255));
+        // 同行 x=78 cell（bg None）仍是帧 bg——块左缘精确。
+        assert_eq!(r.fb.get_rgb(785, 470), (0, 0, 255));
     }
 }
