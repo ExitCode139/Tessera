@@ -16,6 +16,8 @@ pub mod snapshot;
 pub mod font;
 pub mod render;
 #[cfg(windows)]
+pub mod app;
+#[cfg(windows)]
 pub mod extract;
 #[cfg(windows)]
 pub mod input;
