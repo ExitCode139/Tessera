@@ -15,8 +15,9 @@
 判断**需要拆分**——spike 实测后：
 
 - **① Ghostty 级替代**（完整生产终端，含 shaping/GPU 渲染器/多平台窗口）：
-  **多季度工程判断成立**。~117k LOC 多年硬化 Zig，**无 C ABI 不可 Rust 嵌入**；
-  Windows 窗口是净新增（Ghostty 官方已弃 Windows 应用）。
+  **多季度工程判断成立**。~117k LOC 多年硬化代码（**派生式**：文本引擎 30.7k Zig +
+  渲染器 15.9k Zig + 窗口 70k+〔macOS 39k Swift + Linux 31.9k C/GTK〕，S3 审计），
+  **无 C ABI 不可 Rust 嵌入**；Windows 窗口是净新增（Ghostty 官方已弃 Windows 应用）。
 - **② 功能性 libghostty-vt 渲染面**（Windows + Linux，非 Ghostty-parity）：
   **可行性已证、工作量中等**——libghostty-vt 1.1.0 ABI 稳定 + Windows prebuilts +
   7 分钟 Rust FFI 集成实测跑通（S1 实验）；RenderState API 桥生产验证（S3）；
@@ -163,8 +164,8 @@ Ghostty 本体）。官方 demo 用 Raylib 简单 2D 渲染（非 GPU 渲染器/
 
 - **DOWN**：可行性风险退役（RenderState + 3 生产/半生产验证线 + Windows 先例）+
   in-tree 资产比假设厚。
-- **UP/维持**：Ghostty-parity 质量栏 = ~117k LOC 多年硬化 Zig 无 C ABI + Windows 窗口
-  净新增。
+- **UP/维持**：Ghostty-parity 质量栏 = ~117k LOC 多年硬化代码（Zig/Swift/C 混合）无 C ABI +
+  Windows 窗口净新增。
 - **Net = split verdict**（§0）。
 
 ---
@@ -175,8 +176,8 @@ Ghostty 本体）。官方 demo 用 Raylib 简单 2D 渲染（非 GPU 渲染器/
 
 | 路径 | 工作量 | 依据 |
 |---|---|---|
-| **① Ghostty 级替代** | **多季度**（判断成立） | ~117k LOC 多年硬化 Zig 无 C ABI；文本渲染 30.7k + GPU 15.9k + 窗口 macOS 39k/Linux 31.9k；Windows 净新增 |
-| **② 功能性 libghostty-vt 渲染面**（Win+Linux，非 Ghostty-parity） | **中等**（可行性已证） | libghostty-vt 1.1.0 ABI 稳定 + Windows prebuilts + 7 分钟 Rust FFI 实证（S1）；RenderState 桥生产验证（S3 PR #9662）；薄引擎路径已证（mite/Kwi/Ghostling）；in-tree PtyBackend 复用 ~2/3 |
+| **① Ghostty 级替代** | **多季度**（判断成立） | ~117k LOC 多年硬化代码（Zig/Swift/C 混合）无 C ABI；文本渲染 30.7k + GPU 15.9k + 窗口 macOS 39k/Linux 31.9k；Windows 净新增 |
+| **② 功能性 libghostty-vt 渲染面**（Win+Linux，非 Ghostty-parity） | **中等**（可行性已证；**窗口集成为最大剩余单项**——§3.2 维持「大」） | libghostty-vt 1.1.0 ABI 稳定 + Windows prebuilts + 7 分钟 Rust FFI 实证（S1）；RenderState 桥生产验证（S3 PR #9662）；薄引擎路径已证（mite/Kwi/Ghostling）；in-tree PtyBackend 复用 ~2/3。**限定**：文本/GPU 渲染「功能级=中」以薄引擎路径（mite/Kwi 类）为前提，但**窗口集成按 §3.2 维持「大」**（Windows 净新增、无 Ghostty 参照）——窄 spike 应先验证 Windows 窗口（§5.1） |
 
 ### 4.2 路径 ② 的诚实未验证区间
 
@@ -199,8 +200,13 @@ Ghostty 本体）。官方 demo 用 Raylib 简单 2D 渲染（非 GPU 渲染器/
 
 ## 5. 建议（数据驱动，不预设）
 
-**方案 A 以「功能性 libghostty-vt 渲染面」形态启动是数据支持的**——但**必须先走一个
-窄路径验证 spike**，而非直接投入完整 Phase 2：
+> **维度限定**：本 spike 仅评估**工作量/性能**维度（§3 组件分解 + 性能可行性）。案头
+> 评估「保持 controller 形态」的原推荐还基于**产品定位**论据
+> （`phase1-g1-assessment.md` §4/§5——协议层价值、差异化定位），本 spike **未重新审查、
+> 未推翻**。用户门应结合两维度决策。
+
+**方案 A 以「功能性 libghostty-vt 渲染面」形态启动是数据支持的**（工作量/性能维度）
+——但**必须先走一个窄路径验证 spike**，而非直接投入完整 Phase 2：
 
 1. **窄路径验证 spike**（对象 = §4.2 未验证区间）：
    - Rust 绑定 libghostty-vt **渲染层**（RenderState，非仅解析层——S1 实验只证了解析层）
@@ -225,6 +231,9 @@ Ghostty 本体）。官方 demo 用 Raylib 简单 2D 渲染（非 GPU 渲染器/
 - **bindgen 兼容性**——未验证（本机无 libclang）。
 - **社区 crate `ghostty-vt` 质量**——未审计（~32k 下载，pin 1.0.1）。
 - **RenderState API 未实测**（S1 实验只走解析层；S3 引用 PR #9662 + example 但未跑）。
+- **murrtty/Polter 先例形态注记**：两者为 **fork 复用** libghostty-vt（源码级 fork），
+  **非 C ABI 嵌入**——其可行性不能完全外推到 tessera 的「C ABI/prebuilt DLL 嵌入」形态
+  （S1 仅证解析层 FFI 可行；渲染层未实测）。
 - **Ghostty benchmark 数字 = published data**（本地未跑；无 C/Zig 工具链）。
 - **Ghostling 未 build/run**（无 runtime/perf 数据）；pinned ghostty commit 版本未验证。
 - **tmux control mode 在非 Windows 官方 build 的状态**——S1 仅测 Windows DLL（OFF）；
@@ -260,3 +269,5 @@ spike 结论 → 用户决定：
 - **保持 controller 形态**（案头评估原推荐）→ 协议层投资不浪费，归档本 spike。
 
 **数据不预设任一方向**——split verdict 把「多季度」拆成两条路径，让用户基于实测做决策。
+**维度注记**：本 spike 仅覆盖工作量/性能维度；`phase1-g1-assessment.md` §4/§5 的产品定位
+论据未被重新审查——门决策应结合两维度（§5）。
