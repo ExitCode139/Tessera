@@ -12,10 +12,12 @@
 //! [`ZELLIJ_LOCK`] 串行化（tmux 测试同型）。
 //!
 //! **确定性（无 sleep-flake）**：会话创建 = 有界轮询 `list-sessions -s` 至出现
-//! （deadline 15s）；事件等待 = 有界 bus 接收（deadline 10s）；attach 同步消费
-//! events 首帧（initial_state）⇒ 返回后流必已连接 ⇒ 其后触发的会话事件必达
-//! reader（免"attach 与事件触发竞态"）；只读拒绝的"无输入注入"钉扎 = 有界负向
-//! 观察窗（5s 内 dump-screen 绝不出现注入标记——注入若发生必在 <1s 内显现）。
+//! （deadline 15s）；pane 就绪前置 = 有界轮询 `list_panes()` 至非空（`wait_for_panes`，
+//! deadline 15s——修复 T9 官方门实证竞态：会话出现后默认终端 pane 可能尚未注册进
+//! events 首帧，CPU 争用下窗口扩大）；事件等待 = 有界 bus 接收（deadline 10s）；
+//! attach 同步消费 events 首帧（initial_state）⇒ 返回后流必已连接 ⇒ 其后触发的会话
+//! 事件必达 reader（免"attach 与事件触发竞态"）；只读拒绝的"无输入注入"钉扎 = 有界
+//! 负向观察窗（5s 内 dump-screen 绝不出现注入标记——注入若发生必在 <1s 内显现）。
 
 #![cfg(unix)]
 
@@ -98,6 +100,42 @@ fn kill_test_session(name: &str) {
     let _ = Command::new("zellij").args(["kill-session", name]).output();
 }
 
+/// panic 清理守卫（次要修复——T9 官方门实证泄漏）：测试在 `kill_test_session`
+/// 之前 panic 会泄漏会话（实证：`tess-t7-readonly` 存活）。Drop = kill-session
+/// ——正常返回与 panic 展开均执行；与测试末尾显式清理重复 kill 幂等（失败忽略）。
+/// 约定：置于 `create_test_session` **之前**（连带覆盖"创建超时 panic"泄漏路径）。
+struct SessionGuard(String);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        kill_test_session(&self.0);
+    }
+}
+
+/// pane 就绪前置等待（有界轮询——flaky 修复，T9 官方门实证竞态）：
+/// `create_test_session` 在"会话出现于 list-sessions"即返回，但默认终端 pane
+/// 可能尚未注册进 events `initial_state.panes`（全套件 CPU 争用下窗口扩大——
+/// `send_input_read_only_rejection` 实证空列表 → `remove(0)` panic；
+/// `attach_lists_panes` 同竞态）。轮询 `list_panes()` 至非空（deadline 15s，
+/// 与 create_test_session 对齐；250ms 间隔），超时 = 清晰断言失败（**非 skip**
+/// ——静默跳过会掩盖竞态 + 弱化断言；**非无界重试**——有界）。产品侧
+/// `list_panes()` pane 未就绪时返回空是诚实快照语义（非产品 bug——修复仅在
+/// 测试侧等前置条件，产品代码零变更）。
+async fn wait_for_panes(backend: &ZellijBackend) -> Vec<PaneId> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let panes = backend.list_panes().await;
+        if !panes.is_empty() {
+            return panes;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no terminal pane appeared within 15s after session creation (pane-registration race window exceeded deadline)"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// 在会话内起命令 pane（`zellij run`），返回 pane id（`terminal_<id>`，stdout）。
 fn run_in_session(session: &str, command: &str) -> PaneId {
     let out = Command::new("zellij")
@@ -159,12 +197,14 @@ async fn attach_lists_panes() {
     }
     let _lock = lock_zellij().await;
     let session = "tess-t7-list";
+    let _guard = SessionGuard(session.to_owned());
     create_test_session(session);
 
     let bus = EventBus::new(16);
     let backend = ZellijBackend::attach(session, bus).expect("attach to fresh session");
 
-    let panes = backend.list_panes().await;
+    // pane 就绪前置（wait_for_panes）：等默认 pane 注册后再断言恰一。
+    let panes = wait_for_panes(&backend).await;
     assert_eq!(
         panes.len(),
         1,
@@ -220,11 +260,13 @@ async fn send_input_read_only_rejection() {
     }
     let _lock = lock_zellij().await;
     let session = "tess-t7-readonly";
+    let _guard = SessionGuard(session.to_owned());
     create_test_session(session);
 
     let bus = EventBus::new(16);
     let backend = ZellijBackend::attach(session, bus).expect("attach");
-    let pane = backend.list_panes().await.remove(0);
+    // pane 就绪前置（T9 门实证竞态点）：等默认 pane 注册后再 remove(0)。
+    let pane = wait_for_panes(&backend).await.remove(0);
 
     // 精确错误字符串（真实 pane / 未知 pane / 空文本 / 任意文本——无条件拒绝）。
     for (target, text) in [
@@ -277,6 +319,7 @@ async fn event_stream_delivers_pane_opened() {
     }
     let _lock = lock_zellij().await;
     let session = "tess-t7-events";
+    let _guard = SessionGuard(session.to_owned());
     create_test_session(session);
 
     let bus = EventBus::new(256);
@@ -333,6 +376,7 @@ async fn pane_closed_publishes_destroyed() {
     }
     let _lock = lock_zellij().await;
     let session = "tess-t7-close";
+    let _guard = SessionGuard(session.to_owned());
     create_test_session(session);
 
     let bus = EventBus::new(256);
@@ -400,7 +444,8 @@ async fn pane_closed_publishes_destroyed() {
 }
 
 /// 会话死亡（`kill-session` → events 流 EOF）→ 对已知 pane 发布
-/// `PaneDestroyed`；后端**进程存活**（不 panic）：`list_panes` 空、`send_input`
+/// `PaneDestroyed`（已知 pane = run 创建 + pane_opened 注册确认——确定性，
+/// flaky 修复）；后端**进程存活**（不 panic）：`list_panes` 空、`send_input`
 /// 仍只读拒绝（tmux server-kill 测试同型）。
 #[tokio::test]
 async fn session_kill_marks_dead() {
@@ -410,13 +455,33 @@ async fn session_kill_marks_dead() {
     }
     let _lock = lock_zellij().await;
     let session = "tess-t7-kill";
+    let _guard = SessionGuard(session.to_owned());
     create_test_session(session);
 
     let bus = EventBus::new(256);
     let mut rx = bus.subscribe();
     let backend = ZellijBackend::attach(session, bus).expect("attach");
-    let panes = backend.list_panes().await;
-    assert!(!panes.is_empty(), "fresh session lists panes");
+
+    // 已知 pane = run 创建 + pane_opened 等待确认 reader 注册表（确定性——
+    // flaky 修复：默认 pane 注册时机是 T9 门实证竞态源，且 CLI 列表非空不
+    // 蕴含已 attach 流的注册表含该 pane（initial_state 可能早于注册）；run
+    // pane 经 pane_opened 事件入册，与 pane_closed_publishes_destroyed 同路径）。
+    let known = run_in_session(session, "echo T7_KILL_ME; sleep 300");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(SessionEvent::Output { pane, bytes })
+                    if pane == known && bytes.windows(11).any(|w| w == b"pane_opened") =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("pane_opened not observed for known pane before kill");
 
     kill_test_session(session);
 
@@ -424,7 +489,7 @@ async fn session_kill_marks_dead() {
     let destroyed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match rx.recv().await {
-                Ok(SessionEvent::PaneDestroyed { pane }) if pane == panes[0] => break true,
+                Ok(SessionEvent::PaneDestroyed { pane }) if pane == known => break true,
                 Ok(_) => {}
                 Err(_) => {}
             }
@@ -449,6 +514,6 @@ async fn session_kill_marks_dead() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(empty, "dead session should list no panes");
-    let err = backend.send_input(&panes[0], "x").await.unwrap_err();
+    let err = backend.send_input(&known, "x").await.unwrap_err();
     assert_eq!(err, READ_ONLY_REJECTION, "rejection is unconditional");
 }
