@@ -13,6 +13,8 @@
 pub mod error;
 pub mod ffi;
 pub mod snapshot;
+pub mod font;
+pub mod render;
 #[cfg(windows)]
 pub mod extract;
 #[cfg(windows)]
