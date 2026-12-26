@@ -36,8 +36,9 @@ serde_json = "1"
 # feature 并集与 protocol dev-dependencies 相同（client+server+transport-io）
 # ——Cargo.lock 无新增包（rmcp =3.17.0 已钉版，R13）。
 rmcp = { version = "=3.17.0", default-features = false, features = ["client", "server", "transport-io"] }
-# async 运行时 + 真实 socket（IPC）+ duplex（MCP 传输）。feature 为 workspace
-# 既有子集（tessd/protocol 同型）——无新增包。
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+# async 运行时 + 真实 socket（IPC）+ duplex（MCP 传输）+ 有界子进程（git /
+# pi 就绪探测每调用超时，T8 fix round Minor 2）。feature 为 workspace 既有
+# 子集（tessd/acp 同型，含 process）——无新增包。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process"] }
 # CLI 子命令分发（与 tessd/tess 同版本同 feature——已锁定）。
 clap = { version = "4", features = ["derive"] }

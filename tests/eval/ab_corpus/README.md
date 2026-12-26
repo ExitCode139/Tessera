@@ -49,9 +49,18 @@ agent 在合成定位任务上的表现，不代表真实用户工作流。
 - **control 臂**：裸 scrollback 内嵌 prompt（无 tessera 上下文）；agent cwd = 空
   temp 目录（非 git 仓库——无法经自身 bash 发现 fixture 仓库状态）。
 - **treatment 臂**：同一 agent 经 tessera MCP 工具面取上下文（T0 §4.6 投递机制：
-  OpenCode = MCP-over-ACP；Pi = 用户级 mcp.json）；cwd 同为空 temp 目录。
-- 两臂唯一差异 = tessera 上下文投递。**joint 条目的 dirty 文件名是 joint-only
-  事实**（不在 scrollback）→ control 臂结构性无法命中 → Δ 由 joint 条目贡献。
+  OpenCode = MCP-over-ACP；Pi = 用户级 mcp.json）。**cwd 非空（臂不对称——诚实
+  注记）**：后端在同一 `work` temp 目录下创建真实 git fixture 仓库 `work/ws`
+  （RepoIndex / compose repo_state 的必要条件——T3/T5 需真实工作区）。该磁盘
+  fixture 为 **setup artifact**：只含源文件 + git dirty 状态（文件名），**不含
+  命令输出**（失败命令 + 错误仅在 tessera ring 经 MCP 投递）；联合证据须同时
+  命中「dirty 文件 + 失败命令」，后者无 tessera 不可得 → **无 tessera 不可能
+  产生 treatment 命中**（mitigation 严密；实证 treatment joint=100% vs control
+  joint=0%，报告 §7.1）。
+- 两臂间**能产生评分命中**的唯一差异 = tessera 上下文投递（treatment 磁盘 fixture
+  为惰性 setup artifact——不含命令输出，无法独立产生命中）。**joint 条目的 dirty
+  文件名是 joint-only 事实**（不在 scrollback）→ control 臂结构性无法命中 → Δ 由
+  joint 条目贡献。
 - **同源公平性**：scrollback fixture 同时是 control 臂内嵌源与 treatment 臂 ring
   种子源（`metrics_harness::ab` fairness 测试钉扎 ring 内容 == fixture）。
 

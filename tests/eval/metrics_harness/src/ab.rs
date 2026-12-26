@@ -230,15 +230,15 @@ pub fn validate_corpus(entries: &[AbEntry]) -> Result<(), String> {
 /// # Errors
 ///
 /// git 不可运行 / 文件写入失败。
-pub fn make_git_fixture(root: &Path, dirty_files: &[String]) -> Result<(), String> {
+pub async fn make_git_fixture(root: &Path, dirty_files: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
-    git(root, &["init"])?;
-    git(root, &["config", "user.email", "tessera-ab@fixture.local"])?;
-    git(root, &["config", "user.name", "Tessera AB Fixture"])?;
-    git(root, &["add", "-A"])?;
-    git(root, &["commit", "--allow-empty", "-m", "fixture init"])?;
+    git(root, &["init"]).await?;
+    git(root, &["config", "user.email", "tessera-ab@fixture.local"]).await?;
+    git(root, &["config", "user.name", "Tessera AB Fixture"]).await?;
+    git(root, &["add", "-A"]).await?;
+    git(root, &["commit", "--allow-empty", "-m", "fixture init"]).await?;
     // 确定性分支名（rename 初始分支——不依赖 init.defaultBranch / git 版本）。
-    git(root, &["branch", "-M", "fixture"])?;
+    git(root, &["branch", "-M", "fixture"]).await?;
     // dirty 化：追加标记（tracked → modified dirty；缺失 → 创建 untracked dirty）。
     // porcelain `repo_state.dirty` 含 modified + untracked。
     use std::io::Write;
@@ -258,13 +258,33 @@ pub fn make_git_fixture(root: &Path, dirty_files: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-/// `git` 子命令（fixture 工作区构造；失败如实报告 stderr）。
-fn git(root: &Path, args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("spawn git {}: {e}", args.join(" ")))?;
+/// 快速子命令（git fixture 操作 / `pi mcp list` 就绪探测）的**每调用有界超
+/// 时**——消除潜在无界等待（确定性裁定，T8 fix round Minor 2）。这些操作实际
+/// 亚秒级；界对齐 `AbConfig::startup_timeout`（90s），正常跑动不会误触发
+/// （已记录 run 全部有界完成——加性安全网，不改动已记录数字）。
+const BOUNDED_SUBCMD_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// `git` 子命令（fixture 工作区构造；失败如实报告 stderr）。**有界**：
+/// `tokio::process` + 每调用 [`BOUNDED_SUBCMD_TIMEOUT`]（`kill_on_drop`——挂起
+/// git 超时即杀）——消除潜在无界等待（T8 fix round Minor 2）。
+async fn git(root: &Path, args: &[&str]) -> Result<(), String> {
+    let out = tokio::time::timeout(
+        BOUNDED_SUBCMD_TIMEOUT,
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "git {} timed out ({}s)",
+            args.join(" "),
+            BOUNDED_SUBCMD_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("spawn git {}: {e}", args.join(" ")))?;
     if !out.status.success() {
         return Err(format!(
             "git {} failed ({}): {}",
@@ -583,7 +603,7 @@ async fn build_treatment_backend(entry: &AbEntry, work: &Path) -> Result<Treatme
         std::fs::write(&p, format!("# fixture source: {rel}\n"))
             .map_err(|e| format!("write ws source {rel}: {e}"))?;
     }
-    make_git_fixture(&ws, &dirty)?;
+    make_git_fixture(&ws, &dirty).await?;
 
     // T2：bus + store + collector（真实摄入路径）+ JointFeed。
     let bus = EventBus::new(256);
@@ -692,16 +712,26 @@ fn pi_mcp_json_path() -> Option<PathBuf> {
 /// 修改态用户配置）。
 struct PiMcpJsonGuard {
     path: PathBuf,
-    original: Vec<u8>,
+    /// 原始内容；`None` = 运行前文件**不存在**（或不可读）——restore **删除**
+    /// 而非写空字节（避免在用户主目录遗留空 `mcp.json`；T8 fix round Minor 3）。
+    original: Option<Vec<u8>>,
 }
 
 impl PiMcpJsonGuard {
-    /// 恢复原始内容（**幂等——每次调用都写**）。逐条目收尾 + Drop 兜底均
-    /// 依赖真实写入：旧版一次性 `restored` 标志会被第 1 个条目的恢复消耗，
-    /// 致后续条目与最终 Drop 全部空转 → 跑完残留指向前已删除临时 socket 的
-    /// 陈旧 tessera 条目（违背崩溃安全初衷）。original 固定，重复写无害。
+    /// 恢复原始状态（**幂等——每次调用都执行**）。`original` 固定，重复调用
+    /// 无害。逐条目收尾 + Drop 兜底均依赖真实执行：旧版一次性 `restored` 标志
+    /// 会被第 1 个条目的恢复消耗，致后续条目与最终 Drop 全部空转 → 跑完残留
+    /// 指向前已删除临时 socket 的陈旧 tessera 条目（违背崩溃安全初衷）。
+    /// `Some` → 写回原始字节；`None`（运行前不存在）→ 删除（幂等：已无 → 忽略）。
     fn restore(&mut self) {
-        let _ = std::fs::write(&self.path, &self.original);
+        match self.original.as_ref() {
+            Some(bytes) => {
+                let _ = std::fs::write(&self.path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
@@ -748,12 +778,19 @@ async fn pi_mcp_readiness() -> Result<(), String> {
     let cmd = pi_cli_command();
     let mut last = String::new();
     for attempt in 1..=3 {
-        let out = std::process::Command::new(&cmd)
-            .arg("mcp")
-            .arg("list")
-            .output();
+        // **有界**：tokio::process + 每调用 BOUNDED_SUBCMD_TIMEOUT（kill_on_drop
+        // ——挂起探测超时即杀）——消除潜在无界等待（T8 fix round Minor 2）。
+        let out = tokio::time::timeout(
+            BOUNDED_SUBCMD_TIMEOUT,
+            tokio::process::Command::new(&cmd)
+                .arg("mcp")
+                .arg("list")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
         match out {
-            Ok(o) => {
+            Ok(Ok(o)) => {
                 let text = format!(
                     "{}{}",
                     String::from_utf8_lossy(&o.stdout),
@@ -767,7 +804,13 @@ async fn pi_mcp_readiness() -> Result<(), String> {
                     return Ok(());
                 }
             }
-            Err(e) => last = format!("spawn {cmd}: {e}"),
+            Ok(Err(e)) => last = format!("spawn {cmd}: {e}"),
+            Err(_) => {
+                last = format!(
+                    "pi mcp list timed out ({}s)",
+                    BOUNDED_SUBCMD_TIMEOUT.as_secs()
+                )
+            }
         }
         if attempt < 3 {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1068,9 +1111,10 @@ pub async fn run_ab(config: &AbConfig) -> Result<AbReport, String> {
     validate_corpus(&entries)?;
     let tessd = resolve_tessd_binary()?;
 
-    // pi mcp.json 守卫（读原始内容；Drop/逐条目恢复）。
+    // pi mcp.json 守卫（读原始内容；Drop/逐条目恢复）。`original = None`
+    // （运行前不存在/不可读）→ restore 删除而非遗留空文件（T8 fix round Minor 3）。
     let mut pi_guard = pi_mcp_json_path().map(|path| {
-        let original = std::fs::read(&path).unwrap_or_default();
+        let original = std::fs::read(&path).ok();
         PiMcpJsonGuard { path, original }
     });
 
@@ -1494,14 +1538,16 @@ mod tests {
 
     // -- joint compose（真实 T5 compose 路径）------------------------------
 
-    #[test]
-    fn compose_joint_filters_dirty_under_cwd() {
+    #[tokio::test]
+    async fn compose_joint_filters_dirty_under_cwd() {
         let dir = std::env::temp_dir().join(format!("tessera-ab-compose-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).expect("mkdir");
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").expect("write");
         std::fs::write(dir.join("README.md"), "# fixture\n").expect("write");
-        make_git_fixture(&dir, &["src/main.rs".to_owned()]).expect("git fixture");
+        make_git_fixture(&dir, &["src/main.rs".to_owned()])
+            .await
+            .expect("git fixture");
 
         let fixture = JointFixture {
             block: JointBlock {
