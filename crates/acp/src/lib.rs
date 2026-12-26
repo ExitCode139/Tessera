@@ -54,7 +54,9 @@
 //!   -32022）、`agent_error`（session/new 错误响应）、`exotic`（terminal/未知
 //!   方法请求）、`tree`（派生孙进程 + 最小生命周期）、`trap_term`（**unix
 //!   only**：派生忽略 SIGTERM 的孙进程且 child 立即退出——树 kill 无条件
-//!   清扫钉扎；Windows 下退出码 2）。
+//!   清扫钉扎；Windows 下退出码 2）、`mcp_echo`（**T8**：session/new 收到的
+//!   `mcpServers` 经 `--mcp-echo <path>` 落盘——MCP-over-ACP 端到端线格式
+//!   断言；仅本副本，tessd 副本无此场景）。
 //! - 协议行为：stdio NDJSON；initialize/session/new/session/prompt 应答、
 //!   `session/update` 流、`session/request_permission` / `fs/*` 请求发射；
 //!   对未知客户端请求回 `-32601`；stdin EOF 后退出码 0。
@@ -79,7 +81,7 @@ pub use client::{AcpClient, PromptFuture};
 pub use error::AcpError;
 pub use types::{
     AgentCapabilities, AgentRequest, ClientCapabilities, ContentBlock, FsReadTextFileParams,
-    FsWriteTextFileParams, InitializeResult, PROTOCOL_VERSION, PermissionOptionKind,
-    PromptResponse, RequestId, RequestPermissionParams, ServerNotification, SessionId,
-    SessionNotification, SessionUpdate, StopReason, ToolKind,
+    FsWriteTextFileParams, InitializeResult, McpEnvVariable, McpServerStdioSpec, PROTOCOL_VERSION,
+    PermissionOptionKind, PromptResponse, RequestId, RequestPermissionParams, ServerNotification,
+    SessionId, SessionNotification, SessionUpdate, StopReason, ToolKind,
 };

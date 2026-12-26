@@ -23,8 +23,10 @@
 //! 嵌入 mini 语料的单元测试（已知期望值，可手算验证）；集成层 = 本 bin 端到端
 //! 跑出三项数字（Task 10 Step 3）；UI 层不适用（无产品 UI 面）。
 
+pub mod ab;
 pub mod accuracy;
 pub mod eval;
+pub mod eventbus;
 pub mod latency;
 pub mod memory;
 pub mod stats;

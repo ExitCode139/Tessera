@@ -11,7 +11,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use metrics_harness::{accuracy, eval, latency, memory};
+use metrics_harness::{ab, accuracy, eval, eventbus, latency, memory};
+use tessd::agent_host::AgentCli;
 
 #[derive(Parser)]
 #[command(
@@ -53,8 +54,54 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         sample_every: usize,
     },
+    /// T8：环满内存重测（D11）——大输出命令填帽（8 MiB/pane）+ 溢出，
+    /// RSS < 100 MB 门禁；环满经 ReadScrollback `truncated` 直接证明。
+    RingFull {
+        /// 注入目标字节数（默认 32 MiB——> 8 MiB/pane 帽 4 倍）。
+        #[arg(long, default_value_t = 32 * 1024 * 1024)]
+        target_bytes: u64,
+        /// tessd 二进制（默认 = 本二进制同目录 target/<profile>/tessd）。
+        #[arg(long)]
+        tessd_bin: Option<PathBuf>,
+        /// 每 chunk 字节（None = 平台默认：unix 1 MiB / windows ~180 KiB）。
+        #[arg(long)]
+        chunk_bytes: Option<u64>,
+        /// 每 N 条命令采样一次 RSS（默认 3）。
+        #[arg(long, default_value_t = 3)]
+        sample_every: usize,
+    },
     /// 评测集 v0：mock-agent 自测（机制证明；无 live agent——Phase 1 范围）。
     EvalSelftest,
+    /// T8：事件总线 harness（注入→回流 P95 < 100 ms 门禁 + 特征化）。
+    Eventbus {
+        /// 门禁测量次数（publish→recv；默认 1000）。
+        #[arg(long, default_value_t = 1000)]
+        calls: usize,
+        /// ring 回流特征化次数（publish→collector→read_lines；默认 200）。
+        #[arg(long, default_value_t = 200)]
+        ring_calls: usize,
+        /// 大事件摄入特征化（MiB；0 = 跳过；默认 100——T2 热点 ~92M pop_front）。
+        #[arg(long, default_value_t = 100)]
+        large_event_mb: u64,
+    },
+    /// T8：A/B 校准（双臂实跑——真实 agent 经 ACP；退出标准）。
+    Ab {
+        /// 语料目录（默认 = 本包同级 `tests/eval/ab_corpus`）。
+        #[arg(long)]
+        corpus_dir: Option<PathBuf>,
+        /// 参跑 agent（逗号分隔：`pi-acp` / `opencode`；默认两者）。
+        #[arg(long, value_delimiter = ',', default_value = "pi-acp,opencode")]
+        agents: Vec<String>,
+        /// 单 prompt 超时秒数（默认 120；超时 = 诚实 miss）。
+        #[arg(long, default_value_t = 120)]
+        prompt_timeout_secs: u64,
+        /// spawn/initialize/new_session 超时秒数（默认 90）。
+        #[arg(long, default_value_t = 90)]
+        startup_timeout_secs: u64,
+        /// 结果 JSON 落盘路径（可缺省）。
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// 全部指标（accuracy + latency + eval-selftest + memory）。
     All {
         #[arg(long, default_value_t = 100)]
@@ -86,7 +133,34 @@ async fn main() -> ExitCode {
             tessd_bin,
             sample_every,
         } => memory_cmd(commands, tessd_bin, sample_every).await,
+        Cmd::RingFull {
+            target_bytes,
+            tessd_bin,
+            chunk_bytes,
+            sample_every,
+        } => ring_full_cmd(target_bytes, tessd_bin, chunk_bytes, sample_every).await,
         Cmd::EvalSelftest => eval_selftest_cmd(),
+        Cmd::Eventbus {
+            calls,
+            ring_calls,
+            large_event_mb,
+        } => eventbus_cmd(calls, ring_calls, large_event_mb).await,
+        Cmd::Ab {
+            corpus_dir,
+            agents,
+            prompt_timeout_secs,
+            startup_timeout_secs,
+            out,
+        } => {
+            ab_cmd(
+                corpus_dir,
+                agents,
+                prompt_timeout_secs,
+                startup_timeout_secs,
+                out,
+            )
+            .await
+        }
         Cmd::All {
             calls,
             warmup,
@@ -97,6 +171,8 @@ async fn main() -> ExitCode {
             pass &= ok(latency_cmd(calls, warmup).await);
             pass &= ok(eval_selftest_cmd());
             pass &= ok(memory_cmd(commands, None, 50).await);
+            // T8：环满重测（退出标准：ring-full < 100 MB）。
+            pass &= ok(ring_full_cmd(32 * 1024 * 1024, None, None, 3).await);
             if pass {
                 ExitCode::SUCCESS
             } else {
@@ -304,6 +380,87 @@ async fn memory_cmd(commands: usize, tessd_bin: Option<PathBuf>, sample_every: u
     }
 }
 
+/// T8：环满内存重测子命令（D11）——大输出命令填帽 + 溢出，RSS < 100 MB。
+async fn ring_full_cmd(
+    target_bytes: u64,
+    tessd_bin: Option<PathBuf>,
+    chunk_bytes: Option<u64>,
+    sample_every: usize,
+) -> ExitCode {
+    println!(
+        "== T8：环满内存重测（D11；目标 {} MiB 注入 > 8 MiB/pane 帽）==",
+        target_bytes / 1024 / 1024
+    );
+    match memory::run_memory_ring_full(tessd_bin, target_bytes, chunk_bytes, sample_every).await {
+        Err(e) => {
+            eprintln!("ring-full harness 失败: {e}");
+            ExitCode::FAILURE
+        }
+        Ok(report) => {
+            println!("平台: {}", report.platform);
+            if let Some(reason) = &report.skipped_reason {
+                println!("SKIPPED（如实报告）: {reason}");
+                for note in &report.notes {
+                    println!("注: {note}");
+                }
+                // 跳过 ≠ 失败（简报明文允许 windows 记录跳过）。
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "命令: 请求 {}（大输出注入；每命令一条）",
+                report.commands_requested
+            );
+            println!(
+                "RSS: 基线 {} | 峰值 {} | 稳态 {}",
+                report
+                    .baseline_bytes
+                    .map(fmt_mb)
+                    .unwrap_or_else(|| "?".to_owned()),
+                report
+                    .peak_bytes
+                    .map(fmt_mb)
+                    .unwrap_or_else(|| "?".to_owned()),
+                report
+                    .steady_bytes
+                    .map(fmt_mb)
+                    .unwrap_or_else(|| "?".to_owned()),
+            );
+            if let Some(hwm) = report.hwm_bytes {
+                println!("VmHWM（内核观测峰值，交叉验证）: {}", fmt_mb(hwm));
+            }
+            println!(
+                "采样序列（命令# → RSS）: {:?}",
+                report
+                    .samples
+                    .iter()
+                    .map(|(cmd, b)| (*cmd, fmt_mb(*b)))
+                    .collect::<Vec<_>>()
+            );
+            match report.ring_full_evicted {
+                Some(true) => println!(
+                    "环满证明: marker 可见（顺序证明）+ 淘汰探针 truncated → 淘汰直接证明 ✓"
+                ),
+                Some(false) => {
+                    println!("环满证明: marker 可见但探针无淘汰（环未满）——场景未满足（如实）")
+                }
+                None => println!("环满证明: 未测（跳过/失败路径）"),
+            }
+            match report.pass() {
+                Some(true) => println!("判定（< 100 MB）: PASS"),
+                Some(false) => println!("判定（< 100 MB）: FAIL（如实）"),
+                None => println!("判定（< 100 MB）: 无测量"),
+            }
+            for note in &report.notes {
+                println!("注: {note}");
+            }
+            match report.pass() {
+                Some(true) => ExitCode::SUCCESS,
+                _ => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
 fn eval_selftest_cmd() -> ExitCode {
     println!("== 评测集 v0：mock-agent 自测 ==");
     let report = eval::run_selftest();
@@ -325,5 +482,128 @@ fn eval_selftest_cmd() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// T8：事件总线 harness 子命令（注入→回流 P95 < 100 ms 门禁 + 特征化）。
+async fn eventbus_cmd(calls: usize, ring_calls: usize, large_event_mb: u64) -> ExitCode {
+    println!(
+        "== T8：事件总线 harness（注入→事件回流 P95 < {} ms）==",
+        eventbus::P95_THRESHOLD_MS
+    );
+    match eventbus::run_eventbus(calls, ring_calls, large_event_mb).await {
+        Err(e) => {
+            eprintln!("eventbus harness 失败: {e}");
+            ExitCode::FAILURE
+        }
+        Ok(report) => {
+            println!(
+                "门禁：N={} | P50 {:.3} ms | P95 {:.3} ms | max {:.3} ms | 判定(<{} ms): {}",
+                report.samples,
+                report.recv_p50_ms,
+                report.recv_p95_ms,
+                report.recv_max_ms,
+                eventbus::P95_THRESHOLD_MS,
+                if report.pass {
+                    "PASS"
+                } else {
+                    "FAIL（如实）"
+                }
+            );
+            if let Some(ring_p95) = report.ring_p95_ms {
+                println!(
+                    "特征化 ring 回流（T2 全路径）：P95 {:.3} ms（publish→collector→read_lines）",
+                    ring_p95
+                );
+            }
+            println!(
+                "特征化 Lagged 突发：发布 {} / 收到 {} / 丢弃 {}（fire-and-forget 语义）",
+                report.lagged.published, report.lagged.received, report.lagged.dropped
+            );
+            if let Some(le) = &report.large_event {
+                println!(
+                    "特征化大事件摄入：{:.0} MiB → {:.1} ms（T2 热点——详见注）",
+                    le.event_bytes as f64 / 1048576.0,
+                    le.ingest_ms
+                );
+            }
+            if let Some(rs) = &report.repo_scan {
+                println!(
+                    "特征化仓库扫描（T3）：{} files / {} symbols / {:.1} ms",
+                    rs.files, rs.symbols, rs.full_scan_ms
+                );
+            }
+            for note in &report.notes {
+                println!("注: {note}");
+            }
+            if report.pass {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// T8：A/B 校准子命令（双臂实跑——真实 agent 经 ACP；退出标准）。
+/// exit 契约：0 = 门通过（pooled ≥80% 且 Δ ≥20pp）；1 = 未达（诚实）或运行失败。
+async fn ab_cmd(
+    corpus_dir: Option<PathBuf>,
+    agents: Vec<String>,
+    prompt_timeout_secs: u64,
+    startup_timeout_secs: u64,
+    out: Option<PathBuf>,
+) -> ExitCode {
+    println!("== T8：A/B 校准（退出标准）==");
+    let mut parsed = Vec::new();
+    for spec in &agents {
+        match AgentCli::parse(spec) {
+            Ok(cli) => parsed.push(cli),
+            Err(e) => {
+                eprintln!("agent spec 无效 '{spec}': {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let config = ab::AbConfig {
+        corpus_dir: corpus_dir
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ab_corpus")),
+        agents: parsed,
+        prompt_timeout: std::time::Duration::from_secs(prompt_timeout_secs),
+        startup_timeout: std::time::Duration::from_secs(startup_timeout_secs),
+        json_out: out.clone(),
+    };
+    println!(
+        "agent: {} | prompt 超时 {}s | 启动超时 {}s",
+        agents.join(", "),
+        prompt_timeout_secs,
+        startup_timeout_secs
+    );
+    match ab::run_ab(&config).await {
+        Err(e) => {
+            eprintln!("A/B harness 失败: {e}");
+            ExitCode::FAILURE
+        }
+        Ok(report) => {
+            print!("{}", ab::render_report(&report));
+            if let Some(path) = &out {
+                let value = ab::report_to_json(&report);
+                match serde_json::to_string_pretty(&value) {
+                    Ok(text) => {
+                        if let Err(e) = std::fs::write(path, text) {
+                            eprintln!("JSON 落盘失败: {e}");
+                        } else {
+                            println!("JSON 已写入: {}", path.display());
+                        }
+                    }
+                    Err(e) => eprintln!("JSON 序列化失败: {e}"),
+                }
+            }
+            if report.gate_pass {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
     }
 }

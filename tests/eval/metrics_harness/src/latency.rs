@@ -1,4 +1,5 @@
-//! 指标 2：MCP 往返 P95（设计文档 §8 Phase 0：< 300 ms）。
+//! 指标 2：MCP 往返 P95（设计文档 §8 Phase 0：< 300 ms；**T8 校准收紧至
+//! < 200 ms**——brief Step 4）。
 //!
 //! 3 工具（`session.list` / `terminal.read_scrollback` / `terminal.send_input`）
 //! 各 N≥100 次调用，统计 P95（nearest-rank）+ 中位数。传输 = 进程内全链路：
@@ -36,8 +37,9 @@ use session::{PaneId, SessionBackend};
 
 use crate::stats;
 
-/// 退出标准阈值：P95 < 300 ms（设计文档 §8 Phase 0；Phase 1 校准至 200 ms）。
-pub const P95_THRESHOLD_MS: f64 = 300.0;
+/// 退出标准阈值：P95 < 200 ms（设计文档 §8 Phase 0 基线 300 ms；**T8 Phase 1
+/// 校准收紧至 200 ms**——brief Step 4 明文）。
+pub const P95_THRESHOLD_MS: f64 = 200.0;
 
 /// 退出标准最小调用数（N≥100）。
 pub const MIN_CALLS: usize = 100;

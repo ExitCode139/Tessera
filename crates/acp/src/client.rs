@@ -28,8 +28,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::error::AcpError;
 use crate::types::{
-    AgentRequest, ClientCapabilities, ContentBlock, InitializeResult, PROTOCOL_VERSION,
-    PromptResponse, RequestId, ServerNotification, SessionId,
+    AgentRequest, ClientCapabilities, ContentBlock, InitializeResult, McpServerStdioSpec,
+    PROTOCOL_VERSION, PromptResponse, RequestId, ServerNotification, SessionId,
 };
 
 /// shutdown 宽限期：SIGTERM 后等待子进程退出的最长时间，超时 → SIGKILL。
@@ -530,6 +530,36 @@ impl AcpClient {
     /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
     /// [`AcpError::Agent`]。
     pub async fn new_session(&mut self, cwd: &Path) -> Result<SessionId, AcpError> {
+        // T8：委托 `new_session_with_mcp`（空 servers → `"mcpServers":[]`，
+        // 与 SDK `NewSessionRequest::new` 默认线形态完全一致——reuse ladder
+        // 第 1 级，单一实现，零 wire 变化）。
+        self.new_session_with_mcp(cwd, &[]).await
+    }
+
+    /// 新建会话并携带 MCP servers（`session/new` `mcpServers`；T8）。
+    ///
+    /// T0 spike §4.2 实证通道：OpenCode 经 `session/new` `mcpServers` 接收
+    /// stdio MCP server（SDK `NewSessionRequest::mcp_servers`；"All Agents
+    /// MUST support this transport"）。T8 A/B treatment 臂（OpenCode）经此
+    /// 投递 tessera MCP server（`tessd --socket <nonce> mcp`）。
+    ///
+    /// 空列表 = 与 [`Self::new_session`] 完全一致的线形态（SDK 1.26.1
+    /// `mcp_servers` 无 `skip_serializing_if` → 两形态均携带 `"mcpServers":[]`）。
+    ///
+    /// # 超时契约
+    ///
+    /// 无内部超时——host 须以 `tokio::time::timeout` 包裹（同
+    /// [`Self::initialize`]；drop 后 SDK 自动 `$/cancel_request`）。
+    ///
+    /// # Errors
+    ///
+    /// 未经 [`Self::initialize`] → [`AcpError::Protocol`]；agent 错误响应 →
+    /// [`AcpError::Agent`]。
+    pub async fn new_session_with_mcp(
+        &mut self,
+        cwd: &Path,
+        mcp_servers: &[McpServerStdioSpec],
+    ) -> Result<SessionId, AcpError> {
         self.require_initialized()?;
         // Minor 3：产品路径禁 expect——require_initialized 已保证 conn 就位，
         // 此处 ok_or_else 为不可达防御（违反契约时落 Protocol 而非 panic）。
@@ -539,7 +569,9 @@ impl AcpClient {
             .ok_or_else(|| AcpError::Protocol("connection handle unavailable".into()))?
             .clone();
         let response = cx
-            .send_request(schema::NewSessionRequest::new(cwd))
+            .send_request(
+                schema::NewSessionRequest::new(cwd).mcp_servers(mcp_specs_to_schema(mcp_servers)),
+            )
             .block_task()
             .await
             .map_err(AcpError::from_sdk)?;
@@ -1003,4 +1035,97 @@ fn send_result_or_error(
 fn closed_receiver<T>() -> mpsc::Receiver<T> {
     let (_tx, rx) = mpsc::channel(1);
     rx
+}
+
+/// T8：[`McpServerStdioSpec`] 列表 → schema `McpServer::Stdio` 列表（保序；
+/// 线格式 = untagged `{name, command, args, env}` camelCase——单元测试
+/// `mcp_wire_tests` 钉扎）。`#[non_exhaustive]` schema 类型经 builder 构造。
+fn mcp_specs_to_schema(specs: &[McpServerStdioSpec]) -> Vec<schema::McpServer> {
+    specs
+        .iter()
+        .map(|spec| {
+            schema::McpServer::Stdio(
+                schema::McpServerStdio::new(spec.name.clone(), spec.command.clone())
+                    .args(spec.args.clone())
+                    .env(spec.env.clone()),
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// T8：MCP-over-ACP 线格式单元测试（逻辑层；已知向量）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod mcp_wire_tests {
+    use super::*;
+    use crate::types::McpServerStdioSpec;
+
+    /// spec → schema 转换的线格式已知向量：camelCase 键、stdio untagged
+    /// 形态（无 `type` 标签）、env 数组元素 `{name, value}`。
+    #[test]
+    fn mcp_spec_converts_to_wire_json() {
+        let specs = vec![McpServerStdioSpec {
+            name: "tessera".to_owned(),
+            command: "tessd".to_owned(),
+            args: vec!["--socket".to_owned(), "n1".to_owned(), "mcp".to_owned()],
+            env: vec![schema::EnvVariable::new("TESSERA_HOME", "/tmp/x")],
+        }];
+        let servers = mcp_specs_to_schema(&specs);
+        let request = schema::NewSessionRequest::new("/cwd").mcp_servers(servers);
+        let value = serde_json::to_value(&request).expect("serialize");
+
+        // NewSessionRequest camelCase：cwd + mcpServers。
+        assert_eq!(value["cwd"], serde_json::json!("/cwd"));
+        let expected = json!([
+            {
+                "name": "tessera",
+                "command": "tessd",
+                "args": ["--socket", "n1", "mcp"],
+                "env": [{"name": "TESSERA_HOME", "value": "/tmp/x"}]
+            }
+        ]);
+        assert_eq!(value["mcpServers"], expected);
+    }
+
+    /// 空列表 → `"mcpServers": []`（schema 1.26.1 `mcp_servers` 字段**无**
+    /// `skip_serializing_if`——与 `additional_directories`/`config_options`
+    /// 不同；源钉扎）。与 `new_session`（`NewSessionRequest::new` 默认空
+    /// vec）线形态**完全一致**——委托零 wire 变化。
+    #[test]
+    fn empty_spec_list_wires_as_empty_array() {
+        let servers = mcp_specs_to_schema(&[]);
+        let request = schema::NewSessionRequest::new("/cwd").mcp_servers(servers);
+        let value = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(
+            value["mcpServers"],
+            json!([]),
+            "empty mcp_servers must wire as []: {value}"
+        );
+    }
+
+    /// 多 server 保序（数组语义；agent 按序连接）。
+    #[test]
+    fn multiple_specs_keep_order() {
+        let specs = vec![
+            McpServerStdioSpec {
+                name: "first".to_owned(),
+                command: "a".to_owned(),
+                args: vec![],
+                env: vec![],
+            },
+            McpServerStdioSpec {
+                name: "second".to_owned(),
+                command: "b".to_owned(),
+                args: vec!["x".to_owned()],
+                env: vec![],
+            },
+        ];
+        let servers = mcp_specs_to_schema(&specs);
+        let request = schema::NewSessionRequest::new("/cwd").mcp_servers(servers);
+        let value = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(value["mcpServers"][0]["name"], json!("first"));
+        assert_eq!(value["mcpServers"][1]["name"], json!("second"));
+    }
 }

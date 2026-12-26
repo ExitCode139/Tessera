@@ -73,6 +73,9 @@ pub type RequestPermissionParams = agent_client_protocol::v1::schema::RequestPer
 /// 工具种类（schema `ToolKind`；T4B 宿主分类输入：`Execute` → 终端注入类
 /// 权限请求）。线格式 snake_case；`#[non_exhaustive]` + 未知值落 `Other`。
 pub type ToolKind = agent_client_protocol::v1::schema::ToolKind;
+/// MCP stdio server 环境变量（schema `EnvVariable`：camelCase `{name, value}`
+/// + 可选 `_meta`；T8 `McpServerStdioSpec::env` 元素）。
+pub type McpEnvVariable = agent_client_protocol::v1::schema::EnvVariable;
 /// 权限选项种类（schema `PermissionOptionKind`；T4B 决策映射：approve →
 /// `AllowOnce`/`AllowAlways`，reject → `RejectOnce`/`RejectAlways`）。
 pub type PermissionOptionKind = agent_client_protocol::v1::schema::PermissionOptionKind;
@@ -93,6 +96,24 @@ pub struct InitializeResult {
     pub agent_version: Option<String>,
     /// agent 能力通告（load_session/prompt_capabilities/…）。
     pub agent_capabilities: AgentCapabilities,
+}
+
+/// MCP stdio server 规格（T8：[`AcpClient::new_session_with_mcp`] 输入）。
+///
+/// 线形态 = schema `McpServer::Stdio`（untagged `{name, command, args, env}`，
+/// camelCase）；T0 spike §4.2 实证 OpenCode 经 `session/new` `mcpServers`
+/// 接收 stdio MCP server（"All Agents MUST support this transport"）。
+/// T8 A/B treatment 臂（OpenCode）经此投递 tessera MCP server。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStdioSpec {
+    /// 人类可读名称（agent 侧工具命名空间前缀）。
+    pub name: String,
+    /// MCP server 可执行文件（绝对路径或 PATH 可解析名）。
+    pub command: String,
+    /// 命令行参数（如 `["--socket", "<nonce>", "mcp"]`）。
+    pub args: Vec<String>,
+    /// 环境变量（可空；schema `EnvVariable` 线形态 `{name, value}`）。
+    pub env: Vec<McpEnvVariable>,
 }
 
 /// agent → client 入站请求（`agent_requests()` 流）。

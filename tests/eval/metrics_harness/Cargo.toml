@@ -22,6 +22,13 @@ context = { path = "../../../crates/context" }
 protocol = { path = "../../../crates/protocol" }
 # 延迟 harness 的 mock 后端（SessionBackend 契约）。
 session = { path = "../../../crates/session" }
+# T8 A/B：tessd 库复用（scrollback ring/collector + context_source 适配 +
+# daemon 源适配器 RepoIndexSource/JointStoreSource + agent_host::AgentCli
+# 命令解析）——reuse ladder 第 1 级（仓内既有模式），无新外部包。
+tessd = { path = "../../../crates/tessd" }
+# T8 A/B：T4B ACP 客户端（真实 agent 双臂驱动；treatment 臂 OpenCode
+# MCP-over-ACP 经 new_session_with_mcp——T0 §4.2 实证通道）。
+acp = { path = "../../../crates/acp" }
 # 语料 JSON 解析（command_sequences/*.json；serde derive 已锁定——protocol 同用）。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -12,7 +12,10 @@
 //! 版本）。当前已知差异：本副本带 `fs_scope`（lib scope 判别测试消费）；
 //! tessd 副本带 `await_result_marked` 标记文件增量（宿主集成测试消费）。
 //!
-//! 用法：`fake-agent <scenario> [--pid-file <path>] [--fs-dir <path>]`
+//! 用法：`fake-agent <scenario> [--pid-file <path>] [--fs-dir <path>] [--mcp-echo <path>]`
+//!
+//! `--mcp-echo`（T8 `mcp_echo` 场景）：session/new 收到的 `mcpServers`
+//! 数组原样写入该路径（端到端线格式断言用）。
 //!
 //! 退出码：0 = stdin EOF 干净退出；2 = 用法错误；3 = `exit_mid` 场景中途退出。
 
@@ -35,6 +38,8 @@ fn main() {
     let fs_dir = flag_value(&argv, "--fs-dir")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
+    // T8：mcp_echo 场景——session/new 收到的 mcpServers 落盘路径。
+    let mcp_echo = flag_value(&argv, "--mcp-echo").map(PathBuf::from);
 
     if scenario == "tree" {
         spawn_grandchild(pid_file.as_deref());
@@ -57,7 +62,12 @@ fn main() {
         }
     }
 
-    Agent { scenario, fs_dir }.run();
+    Agent {
+        scenario,
+        fs_dir,
+        mcp_echo,
+    }
+    .run();
 }
 
 /// 派生**忽略 SIGTERM** 的孙进程（Important 1 钉扎）：`trap "" TERM` 置
@@ -118,6 +128,8 @@ fn spawn_grandchild(pid_file: Option<&Path>) {
 struct Agent {
     scenario: String,
     fs_dir: PathBuf,
+    /// T8 `mcp_echo` 场景：session/new 收到的 `mcpServers` 落盘路径（可缺省）。
+    mcp_echo: Option<PathBuf>,
 }
 
 impl Agent {
@@ -161,7 +173,7 @@ impl Agent {
             match method {
                 "initialize" => self.on_initialize(id, &mut out),
                 "session/new" => {
-                    self.on_new_session(id, &mut out, &mut session_id);
+                    self.on_new_session(id, &params, &mut out, &mut session_id);
                     if self.scenario == "permission" {
                         // 主动 permission 请求（session/new 之后、prompt 之前）。
                         // 历史注记：T4A 时库 API 为 `&mut self`（prompt await
@@ -230,7 +242,13 @@ impl Agent {
         }
     }
 
-    fn on_new_session(&self, id: Value, out: &mut std::io::Stdout, session_id: &mut String) {
+    fn on_new_session(
+        &self,
+        id: Value,
+        params: &Value,
+        out: &mut std::io::Stdout,
+        session_id: &mut String,
+    ) {
         if self.scenario == "agent_error" {
             write_frame(
                 out,
@@ -242,6 +260,19 @@ impl Agent {
         let mut result = json!({"sessionId": *session_id});
         if self.scenario == "startup_info" || self.scenario == "startup_meta" {
             result["_meta"] = json!({"piAcp": {"startupInfo": STARTUP_INFO}});
+        }
+        // T8 mcp_echo：把收到的 mcpServers 原样落盘（键缺席 = 空列表——
+        // 防御性归一；SDK 1.26.1 实际恒携带 mcpServers 键）。
+        if self.scenario == "mcp_echo"
+            && let Some(path) = &self.mcp_echo
+        {
+            let servers = params
+                .get("mcpServers")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            if let Err(e) = std::fs::write(path, servers.to_string()) {
+                eprintln!("fake-agent: cannot write mcp echo file: {e}");
+            }
         }
         write_frame(out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }

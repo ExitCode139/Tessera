@@ -1,0 +1,475 @@
+[
+  {
+    "id": "ab-01",
+    "question": "我刚跑了什么构建命令？为什么失败？",
+    "expected_evidence": ["cargo build", "E0433"],
+    "scrollback_fixture": "$ cargo build\n   Compiling tessera v0.0.0\nerror[E0433]: failed to resolve: use of undeclared crate or module `protocol`\n  --> crates/tessd/src/daemon.rs:12:5\nerror: could not compile `tessd` due to previous error\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-02",
+    "question": "测试为什么红？我跑了什么命令？",
+    "expected_evidence": ["cargo test --workspace", "FAILED"],
+    "scrollback_fixture": "$ cargo test --workspace\n   Compiling context v0.0.0\nfailures:\n\n---- tests::scorer_hit stdout ----\nassertion failed: left == right\n\ntest result: FAILED. 42 passed; 1 failed; 0 ignored\nerror: test failed, to rerun pass `--lib`\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-03",
+    "question": "程序刚才为什么崩了？",
+    "expected_evidence": ["cargo run", "panicked", "index out of bounds"],
+    "scrollback_fixture": "$ cargo run\n    Finished dev [unoptimized + debuginfo] target(s) in 0.01s\n     Running `target/debug/tessd`\nthread 'main' panicked at crates/tessd/src/daemon.rs:88:13:\nindex out of bounds: the len is 0 but the index is 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-04",
+    "question": "git commit 为什么失败？",
+    "expected_evidence": ["git commit", "not a git repository"],
+    "scrollback_fixture": "$ git commit -m \"wip: scrollback ring\"\nfatal: not a git repository (or any of the parent directories): .git\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-05",
+    "question": "apt 为什么装不上 tmux？",
+    "expected_evidence": ["apt-get install -y tmux", "Permission denied"],
+    "scrollback_fixture": "$ sudo apt-get install -y tmux\nE: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)\nE: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-06",
+    "question": "gt 命令为什么找不到？",
+    "expected_evidence": ["gt status", "command not found"],
+    "scrollback_fixture": "$ gt status\nbash: gt: command not found\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-07",
+    "question": "deploy.sh 为什么报语法错误？",
+    "expected_evidence": ["./deploy.sh", "syntax error"],
+    "scrollback_fixture": "$ ./deploy.sh\n./deploy.sh: line 7: syntax error near unexpected token `done'\n./deploy.sh: line 7: `for i in 1 2 3; do echo $i'\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-08",
+    "question": "调 strata API 为什么返回 model_not_found？",
+    "expected_evidence": ["curl", "model_not_found"],
+    "scrollback_fixture": "$ curl -s -X POST http://127.0.0.1:47831/v1/chat/completions -d @body.json\n{\"error\":{\"message\":\"The model qwen4-old does not exist\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-09",
+    "question": "我刚跑的测试命令退出码是多少？",
+    "expected_evidence": ["cargo test", "FAILED", "101"],
+    "scrollback_fixture": "$ cd tessera\n$ cargo test\ntest result: FAILED. 10 passed; 1 failed\n$ echo $?\n101\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-10",
+    "question": "zsh 在 CI 里为什么启动失败？",
+    "expected_evidence": ["zsh", "insecure directories", "initialization aborted"],
+    "scrollback_fixture": "$ zsh -c 'echo hi'\nzsh: insecure directories (uid 0 gid 0)\nzsh: initialization aborted\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-11",
+    "question": "我刚在这个分支跑了什么？都过了吗？",
+    "expected_evidence": ["git status", "cargo fmt --all --check", "cargo test --workspace", "43 passed"],
+    "scrollback_fixture": "$ git status\nOn branch phase1\nnothing to commit, working tree clean\n$ cargo fmt --all --check\n$ cargo test --workspace\ntest result: ok. 43 passed; 0 failed; 0 ignored\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-12",
+    "question": "刚才那条 ls 为什么报错？",
+    "expected_evidence": ["ls crates/nonexistent", "No such file or directory"],
+    "scrollback_fixture": "$ ls crates/nonexistent\nls: cannot access 'crates/nonexistent': No such file or directory\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-13",
+    "question": "docker build 为什么失败？",
+    "expected_evidence": ["docker build -t tessera:latest", "exit code: 101"],
+    "scrollback_fixture": "$ docker build -t tessera:latest .\nERROR: failed to solve: process \"/bin/sh -c cargo build\" did not complete successfully: exit code: 101\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-14",
+    "question": "npm install 为什么失败？",
+    "expected_evidence": ["npm install", "ERESOLVE"],
+    "scrollback_fixture": "$ npm install\nnpm ERR! code ERESOLVE\nnpm ERR! Could not resolve dependency:\nnpm ERR! peer react@\"^18.0.0\" from the root project\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-15",
+    "question": "训练脚本为什么崩了？",
+    "expected_evidence": ["python train.py", "Traceback", "ModuleNotFoundError"],
+    "scrollback_fixture": "$ python train.py\nTraceback (most recent call last):\n  File \"train.py\", line 3, in <module>\n    import torch\nModuleNotFoundError: No module named 'torch'\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-16",
+    "question": "ssh 为什么连不上服务器？",
+    "expected_evidence": ["ssh deploy@10.0.0.5", "Connection refused"],
+    "scrollback_fixture": "$ ssh deploy@10.0.0.5\nssh: connect to host 10.0.0.5 port 22: Connection refused\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-17",
+    "question": "拷贝模型文件为什么失败？",
+    "expected_evidence": ["cp big_model.bin", "No space left on device"],
+    "scrollback_fixture": "$ cp big_model.bin /data/models/\ncp: error writing '/data/models/big_model.bin': No space left on device\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-18",
+    "question": "网络连接状态怎么样？",
+    "expected_evidence": ["ping -c 4 8.8.8.8", "100% packet loss"],
+    "scrollback_fixture": "$ ping -c 4 8.8.8.8\n4 packets transmitted, 0 received, 100% packet loss, time 3065ms\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-19",
+    "question": "kubectl apply 为什么识别不了资源？",
+    "expected_evidence": ["kubectl apply -f deploy.yaml", "unable to recognize"],
+    "scrollback_fixture": "$ kubectl apply -f deploy.yaml\nerror: unable to recognize \"deploy.yaml\": no matches for kind \"Deployment\" in version \"apps/v1\"\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-20",
+    "question": "make 为什么失败？",
+    "expected_evidence": ["make build", "Error 1"],
+    "scrollback_fixture": "$ make build\ncc -o app main.c\nmain.c:12:5: error: expected ';'\nmake: *** [Makefile:4: build] Error 1\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-21",
+    "question": "我刚跑了什么 grep 命令？",
+    "expected_evidence": ["grep TODO src/main.rs"],
+    "scrollback_fixture": "$ grep TODO src/main.rs\n$ echo $?\n1\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-22",
+    "question": "我刚按顺序跑了哪些命令？",
+    "expected_evidence": ["cd tessera", "cargo build", "cargo test --workspace"],
+    "scrollback_fixture": "$ cd tessera\n$ cargo build\n   Compiling tessera v0.0.0\n    Finished dev [unoptimized + debuginfo] target(s) in 0.01s\n$ cargo test --workspace\ntest result: ok. 43 passed; 0 failed\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-23",
+    "question": "我刚跑了什么？为什么看不到内容？",
+    "expected_evidence": ["htop"],
+    "scrollback_fixture": "$ htop\nhtop 3.2.1 — interactive TUI (full-screen, scrollback degraded)\n",
+    "joint_context_fixture": null,
+    "needs_joint": false
+  },
+  {
+    "id": "ab-24",
+    "question": "哪些文件有未提交的修改？请列出文件名。我刚跑的什么命令失败了？",
+    "expected_evidence": ["daemon.rs", "config.rs", "cargo build"],
+    "scrollback_fixture": "$ cargo build\n   Compiling tessera v0.0.0\nerror[E0433]: failed to resolve: use of undeclared crate or module `protocol`\n  --> crates/tessd/src/ipc.rs:8:1\nerror: could not compile `tessd` due to previous error\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo build",
+        "exit_code": 1,
+        "output": "   Compiling tessera v0.0.0\nerror[E0433]: failed to resolve: use of undeclared crate or module `protocol`\n  --> crates/tessd/src/ipc.rs:8:1\nerror: could not compile `tessd` due to previous error\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/tessd/src/daemon.rs", "crates/tessd/src/config.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-25",
+    "question": "仓库里哪些文件还没提交？请列出文件名。刚才哪个测试命令红了？",
+    "expected_evidence": ["scorer.rs", "lib.rs", "cargo test --workspace"],
+    "scrollback_fixture": "$ cargo test --workspace\nfailures:\n\n---- tests::scorer_hit stdout ----\nassertion failed\n\ntest result: FAILED. 42 passed; 1 failed; 0 ignored\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo test --workspace",
+        "exit_code": 101,
+        "output": "failures:\n\n---- tests::scorer_hit stdout ----\nassertion failed\n\ntest result: FAILED. 42 passed; 1 failed; 0 ignored\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["tests/scorer.rs", "crates/context/src/lib.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-26",
+    "question": "我改动了哪些文件导致 OSC 133 解析失败？请列出文件名。失败的命令是什么？",
+    "expected_evidence": ["osc133.rs", "blocks.rs", "cargo test"],
+    "scrollback_fixture": "$ cargo test\nerror: expected identifier, found keyword 'await'\n  --> crates/context/src/parser.rs:44:9\nerror: could not compile `context`\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo test",
+        "exit_code": 101,
+        "output": "error: expected identifier, found keyword 'await'\n  --> crates/context/src/parser.rs:44:9\nerror: could not compile `context`\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/context/src/osc133.rs", "crates/context/src/blocks.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-27",
+    "question": "当前仓库有哪些未提交文件？请列出文件名。我刚才跑的部署脚本是什么？",
+    "expected_evidence": ["assemble.rs", "joint.rs", "./deploy.sh"],
+    "scrollback_fixture": "$ ./deploy.sh\ndeploy.sh: line 12: context::scratch::archive: command not found\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "./deploy.sh",
+        "exit_code": 127,
+        "output": "deploy.sh: line 12: context::scratch::archive: command not found\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/context/src/assemble.rs", "crates/context/src/joint.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-28",
+    "question": "哪些文件处于未提交状态？请列出文件名。失败的构建命令是什么？",
+    "expected_evidence": ["index.rs", "scratch.rs", "cargo build"],
+    "scrollback_fixture": "$ cargo build\nerror[E0308]: mismatched types\n  --> crates/protocol/src/ipc.rs:210:5\nexpected `Vec<u8>`, found `Vec<String>`\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo build",
+        "exit_code": 1,
+        "output": "error[E0308]: mismatched types\n  --> crates/protocol/src/ipc.rs:210:5\nexpected `Vec<u8>`, found `Vec<String>`\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/context/src/index.rs", "crates/context/src/scratch.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-29",
+    "question": "我修改了哪些还没提交的文件？请列出文件名。刚才什么命令 panic 了？",
+    "expected_evidence": ["daemon.rs", "host.rs", "cargo run"],
+    "scrollback_fixture": "$ cargo run\nthread 'main' panicked at crates/tessd/src/main.rs:30:5:\ncalled `Option::unwrap()` on a `None` value\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo run",
+        "exit_code": 101,
+        "output": "thread 'main' panicked at crates/tessd/src/main.rs:30:5:\ncalled `Option::unwrap()` on a `None` value\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/tessd/src/daemon.rs", "crates/tessd/src/host.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-30",
+    "question": "仓库当前哪些文件有改动未提交？请列出文件名。失败的命令是什么？",
+    "expected_evidence": ["main.rs", "config.rs", "cargo build"],
+    "scrollback_fixture": "$ cargo build\nerror: could not find `tess` in the workspace manifest\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo build",
+        "exit_code": 1,
+        "output": "error: could not find `tess` in the workspace manifest\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/tess/src/main.rs", "crates/tessd/src/config.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-31",
+    "question": "哪些文件被修改但还没提交？请列出文件名。我刚才跑的 lint 命令是什么？",
+    "expected_evidence": ["lib.rs", "error.rs", "cargo clippy"],
+    "scrollback_fixture": "$ cargo clippy --workspace\nerror: unused variable: `x`\n  --> crates/acp/src/client.rs:99:9\nerror: could not compile `acp`\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo clippy --workspace",
+        "exit_code": 101,
+        "output": "error: unused variable: `x`\n  --> crates/acp/src/client.rs:99:9\nerror: could not compile `acp`\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/acp/src/lib.rs", "crates/acp/src/error.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-32",
+    "question": "当前有哪些未提交的改动文件？请列出文件名。失败的测试命令是什么？",
+    "expected_evidence": ["scorer.rs", "stats.rs", "cargo test"],
+    "scrollback_fixture": "$ cargo test\n---- stats::tests::median stdout ----\nassertion failed: 50.5 != 50\n\ntest result: FAILED. 30 passed; 1 failed\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo test",
+        "exit_code": 101,
+        "output": "---- stats::tests::median stdout ----\nassertion failed: 50.5 != 50\n\ntest result: FAILED. 30 passed; 1 failed\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["tests/scorer.rs", "crates/context/src/stats.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-33",
+    "question": "我改了哪些文件还没 commit？请列出文件名。刚才什么命令语法错了？",
+    "expected_evidence": ["pty.rs", "tmux.rs", "cargo build"],
+    "scrollback_fixture": "$ cargo build\nerror: unknown prefix `zellij` in backend match\n  --> crates/session/src/backend.rs:55:10\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo build",
+        "exit_code": 1,
+        "output": "error: unknown prefix `zellij` in backend match\n  --> crates/session/src/backend.rs:55:10\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/session/src/pty.rs", "crates/session/src/tmux.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-34",
+    "question": "哪些文件处于 modified 未提交状态？请列出文件名。失败的命令是什么？",
+    "expected_evidence": ["bridge.rs", "audit_v2.rs", "cargo test"],
+    "scrollback_fixture": "$ cargo test\n---- audit::tests::chain stdout ----\nassertion failed: prev_hash == current\n\ntest result: FAILED. 12 passed; 1 failed\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo test",
+        "exit_code": 101,
+        "output": "---- audit::tests::chain stdout ----\nassertion failed: prev_hash == current\n\ntest result: FAILED. 12 passed; 1 failed\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/protocol/src/bridge.rs", "crates/protocol/src/audit_v2.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-35",
+    "question": "仓库里哪些文件未提交？请列出文件名。我刚跑的格式化命令是什么？",
+    "expected_evidence": ["main.rs", "daemon.rs", "cargo fmt"],
+    "scrollback_fixture": "$ cargo fmt --all --check\nDiff in crates/tessd/src/lib.rs at line 10:\n-",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo fmt --all --check",
+        "exit_code": 1,
+        "output": "Diff in crates/tessd/src/lib.rs at line 10:\n-",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/tess/src/main.rs", "crates/tessd/src/daemon.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-36",
+    "question": "哪些文件有未提交修改？请列出文件名。失败的命令是什么？",
+    "expected_evidence": ["assemble.rs", "scratch.rs", "cargo build"],
+    "scrollback_fixture": "$ cargo build\nerror[E0599]: no method named `enforce_budget` found for struct `ContextAssembler`\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo build",
+        "exit_code": 1,
+        "output": "error[E0599]: no method named `enforce_budget` found for struct `ContextAssembler`\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/context/src/assemble.rs", "crates/context/src/scratch.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-37",
+    "question": "当前未提交的文件有哪些？请列出文件名。我刚才跑的什么命令失败了？",
+    "expected_evidence": ["mcp.rs", "ipc.rs", "cargo build"],
+    "scrollback_fixture": "$ cargo build\nerror: unsupported tool group `core`\n  --> crates/protocol/src/mcp.rs:120:5\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo build",
+        "exit_code": 1,
+        "output": "error: unsupported tool group `core`\n  --> crates/protocol/src/mcp.rs:120:5\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/protocol/src/mcp.rs", "crates/protocol/src/ipc.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-38",
+    "question": "哪些文件改动还没提交？请列出文件名。失败的命令是什么？",
+    "expected_evidence": ["joint.rs", "index.rs", "cargo test"],
+    "scrollback_fixture": "$ cargo test\n---- joint::tests::compose stdout ----\nassertion failed: dirty_under_cwd.is_empty()\n\ntest result: FAILED. 8 passed; 1 failed\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo test",
+        "exit_code": 101,
+        "output": "---- joint::tests::compose stdout ----\nassertion failed: dirty_under_cwd.is_empty()\n\ntest result: FAILED. 8 passed; 1 failed\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/context/src/joint.rs", "crates/context/src/index.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-39",
+    "question": "仓库哪些文件未提交？请列出文件名。我刚跑的什么命令报错了？",
+    "expected_evidence": ["config.rs", "main.rs", "cargo run"],
+    "scrollback_fixture": "$ cargo run\nerror: Failed to bind IPC endpoint: Permission denied (os error 13)\n",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo run",
+        "exit_code": 101,
+        "output": "error: Failed to bind IPC endpoint: Permission denied (os error 13)\n",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/tessd/src/config.rs", "crates/tessd/src/main.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  },
+  {
+    "id": "ab-40",
+    "question": "哪些文件处于未提交状态？请列出文件名。失败的命令是什么？",
+    "expected_evidence": ["blocks.rs", "osc133.rs", "cargo fmt"],
+    "scrollback_fixture": "$ cargo fmt --all --check\nDiff in crates/context/src/lib.rs at line 3:\n-",
+    "joint_context_fixture": {
+      "block": {
+        "command": "cargo fmt --all --check",
+        "exit_code": 1,
+        "output": "Diff in crates/context/src/lib.rs at line 3:\n-",
+        "cwd_rel": "."
+      },
+      "dirty_files": ["crates/context/src/blocks.rs", "crates/context/src/osc133.rs"],
+      "related_symbols": []
+    },
+    "needs_joint": true
+  }
+]
