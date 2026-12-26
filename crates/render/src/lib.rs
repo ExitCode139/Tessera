@@ -14,4 +14,6 @@ pub mod error;
 pub mod ffi;
 pub mod snapshot;
 #[cfg(windows)]
+pub mod extract;
+#[cfg(windows)]
 pub mod terminal;
