@@ -1,0 +1,29 @@
+[package]
+name = "render"
+description = "Phase 2 产品级渲染面：libghostty-vt RenderState → 软件光栅化 → winit 窗口（Windows 首增量）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+session = { path = "../session" }
+# R13 exact-pin + license/MSRV 核验（2026-12-26，registry cache crate manifest）：
+#   winit 0.30.13     Apache-2.0，rust-version 1.70.0
+#   softbuffer 0.4.8  MIT OR Apache-2.0，rust-version 1.71.0
+#   ab_glyph 0.2.33   Apache-2.0，无 rust-version 声明
+# 三者及全部传递依赖（cargo tree 闭包 71 包）均 ≤ workspace MSRV 1.88。
+# 注：计划简报对 winit/ab_glyph 的许可证标注（MIT / MIT OR Apache-2.0）与
+# manifest 不符，实为 Apache-2.0——仍属许可约束（MIT/ISC/Apache/BSD）范围内。
+winit = "=0.30.13"        # Apache-2.0（manifest 核验）
+softbuffer = "=0.4.8"     # MIT OR Apache-2.0
+ab_glyph = "=0.2.33"      # Apache-2.0（manifest 核验）
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[dev-dependencies]
+# T10 共存测试用真实 context 消费者（dev-dep，不入产品图；§12.4）
+context = { path = "../context" }
+
+# [[bin]] tess-ui (path = "src/main.rs") 由 T9 随 main.rs 一并加入：cargo 对已声明但
+# 文件不存在的 bin target 直接报错（2026-12-26 实测），T1 只交付 lib + 链接 provisioning。

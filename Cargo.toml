@@ -10,6 +10,8 @@ members = [
     "crates/acp",
     # Task 10：Phase 0 退出标准指标 harness（评测/测量基础设施，非产品面）。
     "tests/eval/metrics_harness",
+    # Phase 2 Task 1：产品级渲染面 crate（libghostty-vt → 软件光栅化 → winit 窗口，Windows 首增量）。
+    "crates/render",
 ]
 
 [workspace.package]
