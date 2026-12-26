@@ -1,6 +1,8 @@
-//! T9 Step 1：daemon ↔ agent 宿主 × pane 租约集成测试（`daemon_lease.rs`）。
+//! T9 Step 1：agent 宿主级 × pane 租约集成测试（`daemon_lease.rs`，
+//! host-level integration——进程内 harness，**非进程级 e2e**：无 tessd
+//! daemon 进程、无 IPC socket；socket 臂钉扎见 tess 侧 cli 测试）。
 //!
-//! 钉扎（brief Step 1「双 agent 同 pane」+ D14/M3 语义，e2e 层）：
+//! 钉扎（brief Step 1「双 agent 同 pane」+ D14/M3 语义，宿主级集成层）：
 //! 1. **双 agent 同 pane 串行**：agent-a（custom-1）prompt → execute 类
 //!    permission → bridge 租约检查 acquire（pane-1）→ 审批创建；agent-b
 //!    （custom-2）随后 prompt → permission → **拒绝**（Held{custom-1}——

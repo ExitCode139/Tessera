@@ -82,35 +82,30 @@ impl LeaseRegistry {
     /// - 其他持有者 → `Err(LeaseError::Held)`（**不改变**现有持有者）。
     pub fn acquire(&mut self, pane: &str, holder: &str, ttl: Duration) -> Result<(), LeaseError> {
         let now = Instant::now();
-        match self.leases.get(pane) {
-            Some(existing) if existing.expires > now => {
-                if existing.holder == holder {
-                    // 同持有者再 acquire = 续租（不报 Held）。
-                    let lease = self
-                        .leases
-                        .get_mut(pane)
-                        .expect("命中分支必在表中（上方 get 已证）");
-                    lease.expires = now + ttl;
-                    Ok(())
-                } else {
-                    Err(LeaseError::Held {
-                        holder: existing.holder.clone(),
-                    })
-                }
+        // 单一 get_mut 引用完成判定 + 变更（Review Minor 2：原"get 判定 →
+        // get_mut + expect"双查形态移除——同一 &mut self 同步段内两次查询
+        // 逻辑等价，但产品路径零 panic 约定下 expect 不应存在）。
+        if let Some(existing) = self.leases.get_mut(pane)
+            && existing.expires > now
+        {
+            if existing.holder == holder {
+                // 同持有者再 acquire = 续租（不报 Held）。
+                existing.expires = now + ttl;
+                return Ok(());
             }
-            _ => {
-                // 空闲 / 已过期：安装新租约（过期条目被原位覆盖——无需先 sweep）。
-                self.leases.insert(
-                    pane.to_owned(),
-                    PaneLease {
-                        pane: pane.to_owned(),
-                        holder: holder.to_owned(),
-                        expires: now + ttl,
-                    },
-                );
-                Ok(())
-            }
+            let held = existing.holder.clone();
+            return Err(LeaseError::Held { holder: held });
         }
+        // 空闲 / 已过期 / 无条目：安装新租约（过期条目被原位覆盖——无需先 sweep）。
+        self.leases.insert(
+            pane.to_owned(),
+            PaneLease {
+                pane: pane.to_owned(),
+                holder: holder.to_owned(),
+                expires: now + ttl,
+            },
+        );
+        Ok(())
     }
 
     /// 持有者续租（期限 = 注册表默认 TTL——[`PaneLease`] 钉扎无 ttl 字段）。
@@ -121,25 +116,22 @@ impl LeaseRegistry {
     ///   待 acquire 覆盖或 sweep 清除）。
     pub fn renew(&mut self, pane: &str, holder: &str) -> Result<(), LeaseError> {
         let now = Instant::now();
-        match self.leases.get(pane) {
-            Some(existing) if existing.expires > now => {
-                if existing.holder == holder {
-                    let lease = self
-                        .leases
-                        .get_mut(pane)
-                        .expect("命中分支必在表中（上方 get 已证）");
-                    lease.expires = now + self.default_ttl;
-                    Ok(())
-                } else {
-                    Err(LeaseError::Held {
-                        holder: existing.holder.clone(),
-                    })
-                }
+        // 单一 get_mut 引用（Review Minor 2 同 acquire：双查 + expect 形态移除）。
+        if let Some(existing) = self.leases.get_mut(pane)
+            && existing.expires > now
+        {
+            if existing.holder == holder {
+                existing.expires = now + self.default_ttl;
+                return Ok(());
             }
-            _ => Err(LeaseError::NotHeld {
-                pane: pane.to_owned(),
-            }),
+            let held = existing.holder.clone();
+            return Err(LeaseError::Held { holder: held });
         }
+        // 无租约或已过期 → NotHeld（诚实：无活跃租约可续——过期条目
+        // 待 acquire 覆盖或 sweep 清除）。
+        Err(LeaseError::NotHeld {
+            pane: pane.to_owned(),
+        })
     }
 
     /// 释放租约（无条件移除——签名钉扎无 holder：release = 放弃对该 pane 的

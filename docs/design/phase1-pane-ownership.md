@@ -107,11 +107,11 @@ D14 用户优先级是设计决策，非请求参数）。
 `> 24h` = `Instant` 算术溢出守护 + 误配置检测；均 usage 错误 exit 2）。
 daemon 专属（与 `--workspace` 同约定；MCP 代理无此 flag）。
 
-## 4. 测试钉扎（R7 三层，37 项全绿）
+## 4. 测试钉扎（R7 三层，38 项全绿）
 
 | 层 | 文件 | 钉扎 |
 |---|---|---|
-| 逻辑 | `tessd/src/lease.rs`（13 单测） | acquire/renew/release/force_take/sweep_expired 全语义；双 agent 同 pane 串行（注册表层面）；过期 → 第二 agent 获取；惰性过期不依赖 sweeper |
+| 逻辑 | `tessd/src/lease.rs`（14 单测） | acquire/renew/release/force_take/sweep_expired 全语义；双 agent 同 pane 串行（注册表层面）；过期 → 第二 agent 获取；惰性过期不依赖 sweeper |
 | 接口 | `protocol/tests/bridge_lease.rs`（8） | 注入前检查（拒绝无审批/无注入/拒绝审计在案）；空闲 acquire；持有者放行；force_take 经 bridge；无 gate 直通；FsWrite/Other 不受门 |
 | 接口 | `tessd/tests/config_lease.rs`（7）+ `tess/tests/cli_lease.rs`（3）+ `cli_bin_lease.rs`（3） | TTL 解析/默认/边界/拒绝；CLI dispatch（含无 gate 诚实错误、daemon 缺席 Connect）；真实二进制端到端 + usage exit 2 |
 | 集成 | `tessd/tests/daemon_lease.rs`（3） | **双 agent 同 pane e2e**（fake-agent × 2：custom-1 持有 → custom-2 拒绝 = 诚实错误含持有者 + force-take 提示）；租约过期 → 第二 agent 获取 + 既有 pending 不被过期作废；force_take(user) → 后续请求拒绝 + **既有 pending 仍可用户批准执行** |
