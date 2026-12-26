@@ -9,3 +9,6 @@
 //! 但因 terminal 缺失而未被使用，Linux prebuilt 链接属后续增量（设计 §12.3）。
 
 #![cfg_attr(not(windows), allow(dead_code))]
+
+pub mod error;
+pub mod ffi;
