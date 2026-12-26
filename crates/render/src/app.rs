@@ -13,6 +13,7 @@
 //! Terminal/Extractor 调用 extern FFI，仅在 Windows 编译（lib.rs 声明处
 //! `#[cfg(windows)]`；unix 不链接，§12.3）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast::error::RecvError;
@@ -23,6 +24,7 @@ use session::SessionEvent;
 
 use crate::error::RenderError;
 use crate::extract::Extractor;
+use crate::ffi::GhosttyTerminal;
 use crate::snapshot::FrameSnapshot;
 use crate::terminal::Terminal;
 
@@ -47,10 +49,17 @@ fn lock_queue(queue: &ByteQueue) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
 ///   Context 管线；渲染面只消费原始 Output——数据语义，非吞错）。
 /// - `ContextWarning` → 诚实 eprintln（token 预算降级信号，面向观测面；
 ///   session lib.rs：消费方不入存储管线，日志即其归宿）。
-/// - `PaneDestroyed` → 记日志（渲染面移除视图/生命周期属 T9/T10，失败模式 4）。
+/// - `PaneDestroyed` → 记日志 + 置 `destroyed` 生命周期信号（T9-f / Review
+///   Focus #4：[`spawn_bus_consumer`] 任务置位，`window::run` 的 ~60fps tick
+///   渲染最后一帧后退出事件循环——shell 退出时窗口诚实结束，不 panic、
+///   不在死 pane 上空转）。
 /// - `Lagged(n)` → **诚实** eprintln（不静默，§12.2/Review Focus #1）：渲染
 ///   状态可能落后于 shell；循环继续追新事件。可见指示器属 T8/T9。
-pub fn handle_event(result: Result<SessionEvent, RecvError>, queue: &ByteQueue) -> bool {
+pub fn handle_event(
+    result: Result<SessionEvent, RecvError>,
+    queue: &ByteQueue,
+    destroyed: &AtomicBool,
+) -> bool {
     match result {
         Ok(SessionEvent::Output { bytes, .. }) => {
             lock_queue(queue).push(bytes);
@@ -60,7 +69,10 @@ pub fn handle_event(result: Result<SessionEvent, RecvError>, queue: &ByteQueue) 
             eprintln!("render: context warning: {message}");
         }
         Ok(SessionEvent::PaneDestroyed { pane }) => {
-            eprintln!("render: pane {pane} destroyed (view removal is T9/T10's concern)");
+            eprintln!("render: pane {pane} destroyed (window will close)");
+            // T9-f / Review Focus #4：置生命周期信号——`window::run` 的 tick
+            // 渲染最后一帧后退出事件循环（诚实结束，非 panic）。
+            destroyed.store(true, Ordering::Relaxed);
         }
         Err(RecvError::Lagged(missed)) => {
             eprintln!(
@@ -74,15 +86,20 @@ pub fn handle_event(result: Result<SessionEvent, RecvError>, queue: &ByteQueue) 
 }
 
 /// 订阅 bus 并 spawn 消费任务：循环 `recv()` → Output bytes push 进 queue
-/// （见 [`handle_event`]）。返回 `JoinHandle`（调用方可 `abort`）。
+/// （见 [`handle_event`]）；`PaneDestroyed` 置 `destroyed` 信号（T9-f）。
+/// 返回 `JoinHandle`（调用方可 `abort`）。
 ///
 /// **先 subscribe 再返回**（T7-e/Review Focus #2）：`bus.subscribe()` 在
 /// spawn **之前**同步执行——函数返回时订阅已生效，minimize 早期输出丢失
 /// （bus 无历史回放，fire-and-forget）。`Receiver` 移入任务。
-pub fn spawn_bus_consumer(bus: EventBus, queue: ByteQueue) -> JoinHandle<()> {
+pub fn spawn_bus_consumer(
+    bus: EventBus,
+    queue: ByteQueue,
+    destroyed: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     let mut rx = bus.subscribe();
     tokio::spawn(async move {
-        while handle_event(rx.recv().await, &queue) {}
+        while handle_event(rx.recv().await, &queue, &destroyed) {}
     })
 }
 
@@ -110,6 +127,13 @@ impl RenderSurface {
             extractor,
             snapshot: FrameSnapshot::default(),
         })
+    }
+
+    /// 裸 terminal 句柄（T9-e：[`crate::input::KeyEncoder::sync_from_terminal`]
+    /// 的同步源）。调用方不得使其越过本对象的生存期（[`Terminal::terminal`]
+    /// 同款契约；T9 main 在 `window::run` 返回后、surface drop 前 `encoder.free()`）。
+    pub fn terminal(&self) -> GhosttyTerminal {
+        self.terminal.terminal()
     }
 
     /// 写入 VT 字节（= `Terminal::vt_write`）。

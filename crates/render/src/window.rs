@@ -26,10 +26,16 @@
 //! - **DPI**：窗口内尺寸 = fb 物理像素 1:1（spike 做法）；未应用 winit
 //!   scale factor——高 DPI 屏窗口视觉偏小但像素精确。真正的 DPI 支持需
 //!   按 scale 缩放光栅化 cell 几何（Renderer 级改动），属推迟增量。
-//! - **键盘**：T9 接 `crate::input`（KeyEncoder）+ 终端输入发送；此处
-//!   诚实 stub（不实现、注释钉到 T9）。
+//! - **键盘**（T9-d）：`KeyboardInput` / `ModifiersChanged` 路由到调用方
+//!   持有的回调（`on_key` / `on_modifiers`）——main.rs 完成
+//!   `input::from_winit` → `KeyEncoder::encode` → `send_input`；本层只做
+//!   事件路由，不解释按键。
+//! - **生命周期**（T9-f / Review Focus #4）：`destroyed` 信号（消费任务在
+//!   `PaneDestroyed` 时置位）——~60fps tick 渲染最后一帧后退出事件循环，
+//!   shell 退出时窗口诚实结束（不 panic、不在死 pane 上空转）。
 
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use winit::event::{Event, WindowEvent};
@@ -60,12 +66,19 @@ pub fn render_offscreen(
     Ok(())
 }
 
-/// winit 窗口 + softbuffer 呈现事件循环（阻塞至窗口关闭或帧错误）。
+/// winit 窗口 + softbuffer 呈现事件循环（阻塞至窗口关闭、shell 退出或帧错误）。
 ///
 /// 管线（T8-c）：帧定时器/RedrawRequested → `surface.drain(queue)` →
 /// `surface.frame()` → `renderer.draw_frame(&frame)` → softbuffer present。
 /// surface/renderer 为 winit 线程独占借用（T8-a：`&mut`，非 `Arc<Mutex<>>`）；
 /// 调用方保证本函数在持有两者的线程上运行。
+///
+/// 回调（T9-d）：`KeyboardInput` → `on_key(&KeyEvent)`；`ModifiersChanged` →
+/// `on_modifiers(Modifiers)`（winit 0.30.13 的 payload 类型，registry 源码
+/// 核验）。回调由调用方（main.rs）持有——本层不解释按键。
+///
+/// 生命周期（T9-f / Review Focus #4）：`destroyed`（消费任务在 `PaneDestroyed`
+/// 置位）——tick 先渲染（drain 掉 pane 死前最后排队的输出），再检查信号退出。
 ///
 /// 错误（silent-exec=0）：winit/softbuffer/FFI 任一失败 → [`RenderError`]
 /// 诚实返回 + 退出事件循环（不静默继续）。
@@ -74,6 +87,9 @@ pub fn run(
     surface: &mut RenderSurface,
     queue: &ByteQueue,
     renderer: &mut Renderer,
+    on_key: &mut dyn FnMut(&winit::event::KeyEvent),
+    on_modifiers: &mut dyn FnMut(winit::event::Modifiers),
+    destroyed: &AtomicBool,
 ) -> Result<(), RenderError> {
     let fb_w = renderer.fb.width;
     let fb_h = renderer.fb.height;
@@ -181,17 +197,29 @@ pub fn run(
                         // 尺寸变化仅触发重绘（内容仍为 fb 尺寸，softbuffer
                         // 绘制于左上角）。诚实简化——resize 响应属后续增量。
                     }
-                    WindowEvent::KeyboardInput { .. } => {
-                        // T9：此处接 crate::input（KeyEncoder 翻译 winit 键）
-                        // + 终端输入发送（send_input——T9 增补 Terminal 方法）。
-                        // T8 诚实 stub：键盘事件暂不处理（非静默吞——钉到 T9）。
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        // T9-d：路由到调用方回调（main.rs：from_winit →
+                        // KeyEncoder → send_input）。本层不解释按键。
+                        on_key(&event);
+                    }
+                    WindowEvent::ModifiersChanged(mods) => {
+                        // T9-d/T9-l：调用方更新 KeyboardState.mods（在下一次
+                        // from_winit 使用前生效）。
+                        on_modifiers(mods);
                     }
                     _ => {}
                 },
                 // ~60fps 帧定时器 tick（见 frame-timer 线程）。
                 Event::UserEvent(()) => {
+                    // 先渲染（drain 掉 pane 死前最后排队的输出），再检查
+                    // 生命周期信号——顺序保证最终输出可见。
                     if let Err(e) = render_frame() {
                         run_err = Some(e);
+                        elwt.exit();
+                    } else if destroyed.load(Ordering::Relaxed) {
+                        // T9-f / Review Focus #4：shell 已退出——窗口诚实
+                        // 结束（不 panic、不在死 pane 上空转）。
+                        closed = true;
                         elwt.exit();
                     }
                 }

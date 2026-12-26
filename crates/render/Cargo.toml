@@ -25,5 +25,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", 
 # T10 共存测试用真实 context 消费者（dev-dep，不入产品图；§12.4）
 context = { path = "../context" }
 
-# [[bin]] tess-ui (path = "src/main.rs") 由 T9 随 main.rs 一并加入：cargo 对已声明但
-# 文件不存在的 bin target 直接报错（2026-12-26 实测），T1 只交付 lib + 链接 provisioning。
+[[bin]]
+name = "tess-ui"
+path = "src/main.rs"

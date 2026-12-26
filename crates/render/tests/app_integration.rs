@@ -9,6 +9,7 @@
 
 #![cfg(windows)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,9 +43,11 @@ fn row_text(frame: &render::snapshot::FrameSnapshot, y: i32) -> String {
 async fn bus_output_feeds_terminal_via_queue() {
     let bus = EventBus::new(64);
     let queue: ByteQueue = Arc::new(Mutex::new(Vec::new()));
+    let destroyed = Arc::new(AtomicBool::new(false));
     // subscribe 在 spawn_bus_consumer 内同步完成（T7-e）——函数返回即已订阅，
     // 之后的 publish 不会丢（Review Focus #2 最小化）。
-    let handle = spawn_bus_consumer(bus.clone(), queue.clone());
+    let handle =
+        spawn_bus_consumer(bus.clone(), queue.clone(), Arc::clone(&destroyed));
     bus.publish(SessionEvent::Output {
         pane: "p".into(),
         bytes: b"hello".to_vec(),
@@ -72,6 +75,8 @@ async fn bus_output_feeds_terminal_via_queue() {
     );
     // 输出后光标应停在 (col=5, row=0)（"hello" 之后，T3 同款语义）。
     assert_eq!((frame.cursor_x, frame.cursor_y), (5, 0));
+    // Output 不应触发销毁信号（T9-f：仅 PaneDestroyed 置位）。
+    assert!(!destroyed.load(Ordering::Relaxed));
     handle.abort();
 }
 
@@ -111,31 +116,37 @@ fn frame_reuses_snapshot_storage_across_calls() {
     surface.clean().unwrap();
 }
 
-/// handle_event：Output → push bytes；PaneDestroyed → 记日志不入队；
-/// Lagged → 诚实记录（eprintln，内容靠 code review）+ 循环继续（返回 true）；
-/// Closed → 返回 false（循环 break）。RecvError::Lagged 可直接构造，
-/// 无 flaky 集成构造（R38：容量 1 + 快速发布的 lagged 集成测试不加）。
+/// handle_event：Output → push bytes；PaneDestroyed → 记日志不入队 + 置
+/// destroyed 信号（T9-f）；Lagged → 诚实记录（eprintln，内容靠 code review）
+/// + 循环继续（返回 true）；Closed → 返回 false（循环 break）。
+/// RecvError::Lagged 可直接构造，无 flaky 集成构造（R38：容量 1 + 快速发布
+/// 的 lagged 集成测试不加）。
 #[test]
 fn handle_event_branches_are_honest() {
     let queue = empty_queue();
+    let destroyed = AtomicBool::new(false);
     // Output → push，循环继续。
     assert!(handle_event(
         Ok(SessionEvent::Output {
             pane: "p".into(),
             bytes: b"x".to_vec(),
         }),
-        &queue
+        &queue,
+        &destroyed
     ));
     assert_eq!(queue_len(&queue), 1);
-    // PaneDestroyed → 不入队（渲染面生命周期是 T9/T10 的事），循环继续。
+    // PaneDestroyed → 不入队；置 destroyed 信号（T9-f：window::run 的 tick
+    // 渲染最后一帧后退出事件循环），循环继续。
     assert!(handle_event(
         Ok(SessionEvent::PaneDestroyed { pane: "p".into() }),
-        &queue
+        &queue,
+        &destroyed
     ));
+    assert!(destroyed.load(Ordering::Relaxed), "PaneDestroyed 应置销毁信号");
     assert_eq!(queue_len(&queue), 1);
     // Lagged → 不 panic、不入队、循环继续（诚实 eprintln 在函数内）。
-    assert!(handle_event(Err(RecvError::Lagged(3)), &queue));
+    assert!(handle_event(Err(RecvError::Lagged(3)), &queue, &destroyed));
     assert_eq!(queue_len(&queue), 1);
     // Closed → 循环终止。
-    assert!(!handle_event(Err(RecvError::Closed), &queue));
+    assert!(!handle_event(Err(RecvError::Closed), &queue, &destroyed));
 }
