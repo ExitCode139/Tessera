@@ -18,9 +18,18 @@
 //!
 //! `allow_injection` 配置门控（§9.5）**不在本层**：由 T7/T8 上层接线消费。
 //! bridge 自身永远要求审批——这是它的存在理由。
+//!
+//! pane 租约门（T9，D14/M3——未决问题 5 定案）：`Inject` 类请求在审计/入队
+//! **之前**经 [`LeaseGate::ensure`] 检查 pane 租约——他人持有 → 拒绝
+//! （fail-closed：无审批创建、拒绝事件写 ToolCall 审计；安全不变量
+//! §3.3 不受影响：拒绝路径零后端调用）。租约注册表本体
+//! （`tessd::lease::LeaseRegistry`）在 daemon 层——依赖方向决定契约在本层
+//! （protocol 不可依赖 tessd）。
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use session::{PaneId, SessionBackend};
@@ -164,6 +173,89 @@ pub struct PendingApprovalSummary {
 /// prompt 无硬超时同一记录口径，T8 watchdog 候选）。
 const DECISION_BROADCAST_CAPACITY: usize = 256;
 
+/// pane 租约错误（T9/D14/M3——未决问题 5 定案）。
+///
+/// 两种失败模式（诚实区分——调用方据此产出不同消息/修复提示）：
+/// - [`Held`](Self::Held)：pane 租约被其他持有者占用（携带持有者身份——
+///   agent 可告知用户"谁在占用"与强占修复路径）；
+/// - [`NotHeld`](Self::NotHeld)：pane 无活跃租约（renew/release 目标不存在
+///   或已过期——租约在调用时刻已被释放）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseError {
+    /// pane 租约被 `holder` 持有（D14 优先级：用户 > 租约持有者 > 其他 agent）。
+    Held { holder: String },
+    /// `pane` 无活跃租约（renew/release 目标不存在或已过期）。
+    NotHeld { pane: PaneId },
+}
+
+impl fmt::Display for LeaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held { holder } => write!(f, "pane lease held by {holder}"),
+            Self::NotHeld { pane } => write!(f, "no active pane lease on {pane}"),
+        }
+    }
+}
+
+impl std::error::Error for LeaseError {}
+
+/// pane 租约门（T9/D14/M3）：bridge 注入前租约检查的契约——实现在 daemon 层
+/// （`tessd::lease::LeaseGateAdapter` 包装 `LeaseRegistry`；依赖方向：
+/// protocol 不可依赖 tessd，契约在本层，tessd 反向实现）。
+///
+/// 两个操作：
+/// - [`ensure`](Self::ensure)：注入前检查或获取——空闲/过期 → acquire；当前
+///   持有者 → 续租；其他持有者 → `Err(Held)`（bridge 拒绝的 fail-closed 依据）；
+/// - [`force_take`](Self::force_take)：用户强占（D14：用户 > 租约持有者）——
+///   立即生效，原持有者后续请求被拒；**不作废**既有 pending 审批（用户的
+///   approve 决策即用户意志，注入文本已经用户决策通道）。
+///
+/// `Send + Sync`：bridge 经 `Arc<dyn LeaseGate>` 持有（实现在内部用 Mutex
+/// 提供可变性——bridge 的 `&mut self` 串行中介不覆盖 gate 内部状态）。
+pub trait LeaseGate: Send + Sync {
+    /// 检查或获取：`holder` 请求向 `pane` 注入时调用。
+    ///
+    /// 空闲/过期 → acquire（Ok）；当前持有者 → 续租（Ok）；其他持有者 →
+    /// `Err(LeaseError::Held)`。
+    fn ensure(&self, pane: &str, holder: &str) -> Result<(), LeaseError>;
+
+    /// 用户强占：`holder` 接管 `pane` 租约（立即生效；无 `Result`——强占是
+    /// 用户决策而非请求，D14 用户优先级无失败模式）。
+    fn force_take(&self, pane: &str, holder: &str);
+}
+
+/// [`ApprovalBridge::request_permission`] / [`ApprovalBridge::request_injection`]
+/// 的失败模式（T9）：审计 IO 失败与租约拒绝是**两类失败**——调用方
+/// （agent_host / ipc dispatch）必须区分并产出诚实消息（租约拒绝不得声称
+/// "audit write failed"；审计失败不得伪装成租约问题）。
+#[derive(Debug)]
+pub enum RequestError {
+    /// 审计写入失败（fail-closed R15：无审批创建；io::Error 保留 kind /
+    /// OS 错误码——调用方可区分磁盘满 / 权限等并重试或告警）。
+    Audit(std::io::Error),
+    /// 租约拒绝（T9：pane 租约被其他持有者占用——无审批创建，拒绝事件已写
+    /// ToolCall 审计）。
+    Lease(LeaseError),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Audit(e) => write!(f, "audit log write failed: {e}"),
+            Self::Lease(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Audit(e) => Some(e),
+            Self::Lease(e) => Some(e),
+        }
+    }
+}
+
 /// 审批 bridge：pending 队列 + 审计链日志（v2）+ 后端注入执行者。
 pub struct ApprovalBridge {
     backend: Box<dyn SessionBackend>,
@@ -181,12 +273,20 @@ pub struct ApprovalBridge {
     /// 据此应答 agent（respond_permission）/ 履约文件写。容量 = 积压上界；
     /// 无订阅者时 send 为空操作（`let _`）。
     decisions_tx: broadcast::Sender<(ApprovalId, ApprovalDecision)>,
+    /// pane 租约门（T9/D14/M3）：`None` = 无租约强制（[`Self::new`]——测试/
+    /// 特殊部署便利路径，强制与否是**接线决策**）；daemon 生产路径经
+    /// [`Self::with_lease_gate`] 恒接线。`Arc<dyn LeaseGate>`：gate 实现内部
+    /// 持可变性（Mutex），bridge 只持契约引用。
+    lease_gate: Option<Arc<dyn LeaseGate>>,
 }
 
 impl ApprovalBridge {
-    /// 构造 bridge。`backend` 为注入执行者（R9 消费模式，同 tessd::host），
-    /// `audit` 为已打开的审计链日志（v2：哈希链 + 脱敏；单写者所有权——
-    /// bridge 独占，工具调用记录经 [`Self::log_tool_call`] 同一日志串行写入）。
+    /// 构造 bridge（**无租约门**——[`Self::with_lease_gate`] 为 daemon 生产
+    /// 路径；本构造用于测试 / 特殊部署，pane 租约强制 = 接线决策，见
+    /// `lease_gate` 字段文档）。`backend` 为注入执行者（R9 消费模式，同
+    /// tessd::host），`audit` 为已打开的审计链日志（v2：哈希链 + 脱敏；单写者
+    /// 所有权——bridge 独占，工具调用记录经 [`Self::log_tool_call`] 同一日志
+    /// 串行写入）。
     pub fn new(backend: Box<dyn SessionBackend>, audit: AuditChainLog) -> Self {
         // 决策广播容量：pending 审批级频率（本地 IPC + agent 请求），积压
         // 上界充足；宿主消费循环常驻（有界背压继承项 #4 同款哲学）。
@@ -198,6 +298,23 @@ impl ApprovalBridge {
             pending: HashMap::new(),
             queues: HashMap::new(),
             decisions_tx,
+            lease_gate: None,
+        }
+    }
+
+    /// 带 pane 租约门构造（T9/D14/M3——daemon 生产路径）。
+    ///
+    /// 与 [`Self::new`] 的差异：`Inject` 类请求在审计/入队**之前**经
+    /// [`LeaseGate::ensure`] 检查（空闲 → acquire；当前持有者 → 续租；其他
+    /// → 拒绝，fail-closed）；[`Self::force_take_lease`] 可用。
+    pub fn with_lease_gate(
+        backend: Box<dyn SessionBackend>,
+        audit: AuditChainLog,
+        lease_gate: Arc<dyn LeaseGate>,
+    ) -> Self {
+        Self {
+            lease_gate: Some(lease_gate),
+            ..Self::new(backend, audit)
         }
     }
 
@@ -293,14 +410,15 @@ impl ApprovalBridge {
 
     /// agent 请求向 `pane` 注入 `text`。**不注入**（安全不变量 §3.3）：
     /// 委托 [`Self::request_permission`]（[`PermissionAction::Inject`]）——
-    /// 创建 pending 审批、写入 pending 审计记录（`Injection` 载荷，
-    /// decision = null）、返回审批 id。既有调用方（MCP 注入流）零回归。
+    /// 租约检查（T9）→ 创建 pending 审批、写入 pending 审计记录（`Injection`
+    /// 载荷，decision = null）、返回审批 id。既有调用方（MCP 注入流）零回归
+    /// （错误类型 [`RequestError`] 的 `Audit` 臂 = 原 io::Error 语义）。
     pub fn request_injection(
         &mut self,
         pane: PaneId,
         text: &str,
         source: AgentSource,
-    ) -> Result<ApprovalId, std::io::Error> {
+    ) -> Result<ApprovalId, RequestError> {
         self.request_permission(
             PermissionAction::Inject {
                 pane,
@@ -321,50 +439,70 @@ impl ApprovalBridge {
     ///   同一 fail-closed 次序）。
     ///
     /// 执行语义见 [`PermissionAction`] 文档（Inject = pane FIFO；其余 = 决策
-    /// 即消费 + 广播）。错误类型选 [`std::io::Error`]：唯一失败源是审计 IO，
-    /// io::Error 保留 kind / OS 错误码（调用方可区分磁盘满 / 权限等并重试或
-    /// 告警）；[`Self::resolve`] 的失败类混合（未知 id / 重复决策 / 注入
-    /// 失败），String 是其实用选择（不对称有意为之，继承 Phase 0 文档）。
+    /// 即消费 + 广播）。错误类型 [`RequestError`]（T9）：审计 IO 失败与租约
+    /// 拒绝是两类失败——调用方据此产出诚实消息（租约拒绝 ≠ "audit write
+    /// failed"）；io::Error 保留 kind / OS 错误码（调用方可区分磁盘满 / 权限
+    /// 等并重试或告警）；[`Self::resolve`] 的失败类混合（未知 id / 重复决策 /
+    /// 注入失败），String 是其实用选择（不对称有意为之，继承 Phase 0 文档）。
+    ///
+    /// **pane 租约检查（T9/D14/M3，承重路径）**：[`PermissionAction::Inject`]
+    /// 且接线了 [`LeaseGate`] 时，在审计/入队**之前** `gate.ensure(pane,
+    /// source.agent)`——他人持有 → 拒绝（fail-closed：无审批创建、无注入、
+    /// 拒绝事件写 ToolCall 审计 [`Self::log_lease_denial`]；`next_id` 不推进，
+    /// 无序号空洞）。`FsWrite`/`Other` 无 pane → 租约不适用。
     pub fn request_permission(
         &mut self,
         action: PermissionAction,
         source: AgentSource,
-    ) -> Result<ApprovalId, std::io::Error> {
+    ) -> Result<ApprovalId, RequestError> {
         // 候选 id：审计先于插入（fail-closed R15）——审计失败时 next_id 不
         // 推进，无序号空洞（与既有 request_injection 次序同一保证）。
         let candidate = self.next_id + 1;
         match &action {
             PermissionAction::Inject { pane, text } => {
+                // T9（D14/M3）：注入前租约检查——审计/入队之前，fail-closed：
+                // 他人持有 → 拒绝（无审批、无注入；拒绝事件审计 best-effort，
+                // 写入失败不改变拒绝决定——"不能 perform 就 deny"）。
+                if let Some(gate) = &self.lease_gate
+                    && let Err(e) = gate.ensure(pane, &source.agent)
+                {
+                    self.log_lease_denial(pane, &source, &e);
+                    return Err(RequestError::Lease(e));
+                }
                 // 脱敏在 AuditChainLog::log 内部执行（写入前；明文 secret 不落盘）。
-                self.audit.log(
-                    AuditKind::Injection,
-                    &source.agent,
-                    source.session.as_deref(),
-                    Some(pane.as_str()),
-                    AuditPayload::Injection(InjectionPayload {
-                        command: text.clone(),
-                        // 前向兼容字段：请求时恒 None（exit_code 回填属 Phase 2+）。
-                        exit_code: None,
-                        cwd: None,
-                        // pending 语义：决策经 PermissionDecision 记录承载。
-                        decision: None,
-                    }),
-                )?;
+                self.audit
+                    .log(
+                        AuditKind::Injection,
+                        &source.agent,
+                        source.session.as_deref(),
+                        Some(pane.as_str()),
+                        AuditPayload::Injection(InjectionPayload {
+                            command: text.clone(),
+                            // 前向兼容字段：请求时恒 None（exit_code 回填属 Phase 2+）。
+                            exit_code: None,
+                            cwd: None,
+                            // pending 语义：决策经 PermissionDecision 记录承载。
+                            decision: None,
+                        }),
+                    )
+                    .map_err(RequestError::Audit)?;
             }
             other => {
-                self.audit.log(
-                    AuditKind::PermissionDecision,
-                    &source.agent,
-                    source.session.as_deref(),
-                    None,
-                    AuditPayload::PermissionDecision(PermissionDecisionPayload {
-                        approval_id: candidate,
-                        // pending 语义：决策未达（T4B 泛化：非 Inject 请求的
-                        // pending 记录 = PermissionDecision{decision:None}）。
-                        decision: None,
-                        action: other.summary_text(),
-                    }),
-                )?;
+                self.audit
+                    .log(
+                        AuditKind::PermissionDecision,
+                        &source.agent,
+                        source.session.as_deref(),
+                        None,
+                        AuditPayload::PermissionDecision(PermissionDecisionPayload {
+                            approval_id: candidate,
+                            // pending 语义：决策未达（T4B 泛化：非 Inject 请求的
+                            // pending 记录 = PermissionDecision{decision:None}）。
+                            decision: None,
+                            action: other.summary_text(),
+                        }),
+                    )
+                    .map_err(RequestError::Audit)?;
             }
         }
         self.next_id = candidate;
@@ -383,6 +521,58 @@ impl ApprovalBridge {
             },
         );
         Ok(id)
+    }
+
+    /// 租约拒绝事件审计（T9/D14/M3）：ToolCall 记录（P4——全部工具调用含
+    /// 拒绝均审计；与 ipc `allow_injection` 拒绝臂同一 deny-arm 次序）。
+    /// **best-effort**：审计写入失败不改变拒绝决定（fail-closed："不能
+    /// perform 就 deny"）——诚实日志，拒绝仍成立。
+    fn log_lease_denial(&mut self, pane: &PaneId, source: &AgentSource, err: &LeaseError) {
+        let args = format!("denied: {err} (pane lease gate)");
+        if let Err(e) = self.audit.log(
+            AuditKind::ToolCall,
+            &source.agent,
+            source.session.as_deref(),
+            Some(pane.as_str()),
+            AuditPayload::ToolCall(ToolCallPayload {
+                tool: "terminal.send_input".to_owned(),
+                args: truncate_args_summary(&args),
+                budget_exceeded: None,
+            }),
+        ) {
+            tracing::warn!(
+                error = %e,
+                pane = %pane,
+                "lease-denial audit write failed (denial still stands — fail-closed)"
+            );
+        }
+    }
+
+    /// 用户强占 `pane` 租约（T9/D14：用户 > 租约持有者——立即生效；
+    /// `tess pane force-take` CLI 路径，holder 固定 `"user"`——CLI 无身份，
+    /// 决策在 ipc dispatch 臂记录）。
+    ///
+    /// **不作废**既有 pending 审批：用户的 approve 决策即用户意志（优先级
+    /// 用户 > 持有者），且注入文本已经用户决策通道——强占门控的是**后续
+    /// 请求**（原持有者此后再请求 → `Held{user}` 拒绝）。
+    ///
+    /// # Errors
+    ///
+    /// 无租约门接线（[`Self::new`] 路径）→ `Err`（诚实：不伪造强占成功——
+    /// 本实例不强制 pane 租约；daemon 生产路径经 [`Self::with_lease_gate`]
+    /// 恒接线）。
+    pub fn force_take_lease(&mut self, pane: PaneId, holder: &str) -> Result<(), String> {
+        match &self.lease_gate {
+            Some(gate) => {
+                gate.force_take(&pane, holder);
+                tracing::info!(pane = %pane, holder = %holder, "pane lease force-taken by user");
+                Ok(())
+            }
+            None => Err(
+                "no pane lease gate wired on this bridge (daemon production path wires one via ApprovalBridge::with_lease_gate)"
+                    .to_owned(),
+            ),
+        }
     }
 
     /// 决策广播订阅（T4B）：订阅者收到 [`ApprovalBridge::resolve`] 发出的

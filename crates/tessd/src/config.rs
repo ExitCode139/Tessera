@@ -19,8 +19,13 @@
 //! 代码库索引工作区（T3）：`tessd daemon --workspace <PATH>`（daemon
 //! 子命令专属）——给出 → 索引 + 联合事件接线（`Config.workspace_root`）；
 //! 缺席 → 索引/联合事件请求结构化错误（诚实报告）。
+//!
+//! pane 租约 TTL（T9/D14/M3）：`tessd daemon --pane-lease-ttl <SECONDS>`
+//! （默认 60s，范围 1..=86400——`Config.pane_lease_ttl`）——daemon 以该值
+//! 接线 `lease::LeaseGateAdapter`（bridge 注入前租约检查）。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
@@ -34,6 +39,15 @@ pub const DEFAULT_RING_PER_PANE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_RING_GLOBAL_BYTES: u64 = 64 * 1024 * 1024;
 /// 上下文 token 预算默认值（T5/D15；`--context-budget` 覆盖）。
 pub const DEFAULT_CONTEXT_BUDGET: u64 = 4096;
+/// pane 租约默认 TTL（T9/D14/M3；`--pane-lease-ttl` 覆盖）：60s——D14
+/// 「超时自动释放」的缺省窗口（agent 崩溃/遗忘后 pane 在 1 分钟内回到
+/// 竞争态；用户强占 `tess pane force-take` 为即时路径）。
+pub const DEFAULT_PANE_LEASE_TTL: Duration = Duration::from_secs(60);
+/// `--pane-lease-ttl` 上界（T9）：24h。`Instant` 算术溢出守护（极端 TTL +
+/// 时钟回绕防御）+ 误配置检测（租约 TTL 超过一天 = 几乎必然是配置错误——
+/// 诚实拒绝优于静默接受）。下界 1s 由 clap `range` 强制：`0` = 互斥保证
+/// 静默失效（租约即刻过期 → 双 agent 同时"持有"）——安全语义拒绝退化。
+pub const MAX_PANE_LEASE_TTL: Duration = Duration::from_secs(86_400);
 /// `--context-budget` 上界（T5 fix round Minor 2）：保证 `ContextAssembled`
 /// 序列化响应行 ≤ IPC 单行上限 `MAX_LINE_BYTES`（1 MiB——客户端 `take`
 /// 限界；超限 → 读层截断 → 残缺 JSON → 协议错误）。
@@ -123,6 +137,18 @@ pub enum Command {
         /// R13——误差方向见 `context::assemble` 模块文档）。
         #[arg(long, value_name = "TOKENS", value_parser = parse_context_budget)]
         context_budget: Option<u64>,
+        /// pane 租约 TTL（秒；T9/D14/M3，默认 60s）。范围
+        /// `1..=86400`（[`MAX_PANE_LEASE_TTL`]）——`0` = 互斥保证静默失效
+        /// （安全语义拒绝退化）与超限（`Instant` 溢出守护 + 误配置检测）均
+        /// → usage 错误 exit 2（clap `range` value_parser）。daemon 以该值
+        /// 接线 `LeaseGateAdapter`（bridge 注入前租约检查，D14 优先级：
+        /// 用户 > 租约持有者 > 其他 agent）。
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u64).range(1..=MAX_PANE_LEASE_TTL.as_secs())
+        )]
+        pane_lease_ttl: Option<u64>,
     },
     /// 拉起 stdio MCP 代理：连接守护进程 IPC 端点后在标准流上服务 MCP。
     ///
@@ -211,6 +237,11 @@ pub struct Config {
     /// 上下文 token 预算（T5/D15；`--context-budget`，默认
     /// [`DEFAULT_CONTEXT_BUDGET`] = 4096）。
     pub context_budget: u64,
+    /// pane 租约 TTL（T9/D14/M3；`--pane-lease-ttl`，默认
+    /// [`DEFAULT_PANE_LEASE_TTL`] = 60s）。daemon 以该值接线
+    /// `lease::LeaseGateAdapter`（bridge 注入前租约检查——D14 互斥 +
+    /// 超时自动释放窗口）。
+    pub pane_lease_ttl: Duration,
     /// 归档目录（T5；`context.archive` 写盘点——每归档唯一子目录
     /// `archive-<millis>-<pid>-<counter>`）。无 CLI flag（brief 最小面；
     /// hermetic 测试经直接 Config 构造覆盖）。平台默认见
@@ -224,6 +255,7 @@ impl Config {
     /// `workspace_root` 恒为 `None`（T3：仅 `--workspace` 显式给出）；
     /// `tool_groups` 恒空（T5：仅 `--tool-group` 显式给出）；
     /// `context_budget` 恒 [`DEFAULT_CONTEXT_BUDGET`]（T5/D15）；
+    /// `pane_lease_ttl` 恒 [`DEFAULT_PANE_LEASE_TTL`]（T9/D14/M3）；
     /// `archive_dir` = [`default_archive_dir`]（T5）。
     pub fn default_paths() -> Self {
         Self {
@@ -236,6 +268,7 @@ impl Config {
             agents: Vec::new(),
             tool_groups: Vec::new(),
             context_budget: DEFAULT_CONTEXT_BUDGET,
+            pane_lease_ttl: DEFAULT_PANE_LEASE_TTL,
             archive_dir: default_archive_dir(),
         }
     }
@@ -274,6 +307,7 @@ impl Config {
                 agent,
                 tool_group,
                 context_budget,
+                pane_lease_ttl,
             } => {
                 config.allow_injection = *allow_injection;
                 config.workspace_root = workspace.clone();
@@ -281,6 +315,9 @@ impl Config {
                 config.tool_groups = tool_group.clone();
                 if let Some(budget) = context_budget {
                     config.context_budget = *budget;
+                }
+                if let Some(ttl) = pane_lease_ttl {
+                    config.pane_lease_ttl = Duration::from_secs(*ttl);
                 }
             }
             // MCP 代理：无 flag——allow_injection / tool_groups 以守护进程

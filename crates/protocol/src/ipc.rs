@@ -60,7 +60,9 @@ use tokio::task::JoinHandle;
 
 use crate::ApprovalDecision;
 use crate::audit_v2::AuditChainLog;
-use crate::bridge::{AgentSource, ApprovalBridge, ApprovalId, PendingApprovalSummary};
+use crate::bridge::{
+    AgentSource, ApprovalBridge, ApprovalId, PendingApprovalSummary, RequestError,
+};
 use session::SessionBackend;
 
 /// IPC 线协议版本（Hello 握手交换；不匹配 → MCP server 拒绝启动）。
@@ -69,6 +71,9 @@ use session::SessionBackend;
 /// `Scrollback` 响应追加 `truncated`（淘汰诚实标记）+ `ReadScrollback`
 /// 从结构化错误 stub 转为真实读取（R17 关闭）。树内客户端（tessd mcp /
 /// tess CLI / 测试 harness）随本任务同批更新。
+///
+/// T9（pane 租约）：`PaneForceTake` / `PaneForceTaken` 变体为 **additive**
+/// （新判别值，既有变体线字节不变）——版本保持 2（R22 先例同一约定）。
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// 请求通道容量：有界（背压）；owning task 串行消费，容量只影响排队深度。
@@ -164,6 +169,13 @@ pub enum IpcRequest {
     /// （或其父目录——源侧归一）。完整性校验经源侧 sha256 锚（库 API 语义；
     /// path-only 调用方的锚 = 文件自洽——见 task-5-report 诚实边界）。
     ContextRestore { path: String },
+    /// 用户强占 pane 租约（T9/D14；tess CLI `tess pane force-take <pane>`）。
+    /// holder 固定 `"user"`（CLI 无身份——用户优先级是设计决策，非请求
+    /// 参数；dispatch 臂记录 ToolCall 审计）。**立即生效**：原持有者后续
+    /// 注入请求被拒（[`crate::bridge::LeaseError::Held`]）；既有 pending
+    /// 审批**不作废**（用户 approve 决策即用户意志）。daemon 未接租约门 →
+    /// [`IpcResponse::Error`]（诚实：不伪造强占成功）。
+    PaneForceTake { pane: String },
 }
 
 /// 索引查询类型（[`IpcRequest::IndexQuery`] 判别；T3）。
@@ -261,6 +273,9 @@ pub enum IpcResponse {
         joints: Vec<JointEventDto>,
         truncated: bool,
     },
+    /// [`IpcRequest::PaneForceTake`] 成功（T9/D14）：用户已接管 `pane` 租约
+    /// （holder = `"user"`；立即生效——原持有者后续请求被拒）。
+    PaneForceTaken { pane: String },
     /// 操作被拒绝 / 失败（消息说明原因）。畸形请求行亦回此变体
     /// （服务器继续服务，R7）。
     Error { message: String },
@@ -1151,7 +1166,7 @@ async fn dispatch(
             }
             // 注入必经 bridge（审批 + 审计）——绝不直接写后端（安全不变量）。
             match bridge.request_injection(
-                pane,
+                pane.clone(),
                 &text,
                 AgentSource {
                     agent: opts.agent.clone(),
@@ -1160,8 +1175,17 @@ async fn dispatch(
             ) {
                 Ok(id) => IpcResponse::ApprovalCreated { id: id.as_u64() },
                 // R15 fail-closed：审计失败 → 无 pending、绝不注入。
-                Err(e) => IpcResponse::Error {
+                Err(RequestError::Audit(e)) => IpcResponse::Error {
                     message: format!("audit write failed (fail-closed, request refused): {e}"),
+                },
+                // T9 租约拒绝（D14/M3）：诚实错误——不是审计失败；携带持有者
+                // + 强占提示（用户修复路径）。MCP 路径 holder = 实例标签
+                // （opts.agent）——逐调用身份属 Phase 2+（peer credential）。
+                Err(RequestError::Lease(e)) => IpcResponse::Error {
+                    message: format!(
+                        "request refused (pane lease gate): {e}; \
+                         user can run 'tess pane force-take {pane}' to take over"
+                    ),
                 },
             }
         }
@@ -1476,6 +1500,24 @@ async fn dispatch(
                         truncated,
                     }
                 }
+            }
+        }
+        IpcRequest::PaneForceTake { pane } => {
+            // T9/D14：用户强占（tess CLI `tess pane force-take`）——holder 固定
+            // "user"（CLI 无身份；用户优先级是设计决策）。fail-closed：审计先
+            // （P4——强占是租约写操作，ToolCall 记录；与只读臂同一次序）。
+            let summary = format!("pane={pane}");
+            if let Err(e) =
+                bridge.log_tool_call(&opts.agent, "pane.force_take", &summary, Some(&pane))
+            {
+                return IpcResponse::Error {
+                    message: format!("audit write failed (fail-closed): {e}"),
+                };
+            }
+            match bridge.force_take_lease(pane.clone(), "user") {
+                Ok(()) => IpcResponse::PaneForceTaken { pane },
+                // 无租约门接线（serve() 路径）→ 诚实错误（不伪造强占成功）。
+                Err(msg) => IpcResponse::Error { message: msg },
             }
         }
     }

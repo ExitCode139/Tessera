@@ -12,6 +12,9 @@
 //! - `tess agent list|stop|prompt`：ACP agent 管理（T4B——经 IPC
 //!   `AgentList`/`AgentStop`/`AgentPrompt`；stop 为投递语义，CLI 客户端侧
 //!   轮询 list ~5s 帽求确定性输出；prompt 接受即返回——执行归宿主）。
+//! - `tess pane force-take <pane>`：用户强占 pane 租约（T9/D14/M3——经 IPC
+//!   `PaneForceTake`；holder 固定 `"user"`，立即生效；daemon 未接租约门 →
+//!   诚实错误）。
 //!
 //! 全部 IPC 命令经 [`protocol::ipc::IpcClient`] 与 tessd 守护进程通信——
 //! CLI 是**用户工具**，不是 agent。
@@ -102,6 +105,26 @@ pub enum Command {
         /// list / stop / prompt 子命令。
         #[command(subcommand)]
         action: AgentAction,
+    },
+    /// pane 操作（T9/D14/M3）：`tess pane force-take <pane>`——用户强占
+    /// pane 租约（经 IPC `PaneForceTake`；daemon 未接租约门 → 诚实错误）。
+    Pane {
+        /// force-take 子命令。
+        #[command(subcommand)]
+        action: PaneAction,
+    },
+}
+
+/// `tess pane` 子命令（T9/D14/M3）。
+#[derive(Debug, Subcommand)]
+pub enum PaneAction {
+    /// 用户强占 pane `<pane>` 的租约（D14：用户 > 租约持有者 > 其他 agent
+    /// ——立即生效；holder 固定 `"user"`——CLI 无身份，daemon dispatch 臂
+    /// 记录 ToolCall 审计）。原持有者后续注入请求被拒；**既有 pending
+    /// 审批不作废**（用户的 approve 决策即用户意志）。TTL 到期后回到竞争态。
+    ForceTake {
+        /// 目标 pane（`tess sessions` 的 PANE 列）。
+        pane: String,
     },
 }
 
@@ -344,6 +367,9 @@ pub async fn run(socket: &Path, command: Command) -> Result<(), CliError> {
             AgentAction::Stop { id } => stop_agent(socket, &id).await,
             AgentAction::Prompt { id, text } => prompt_agent(socket, &id, &text).await,
         },
+        Command::Pane { action } => match action {
+            PaneAction::ForceTake { pane } => force_take_pane(socket, &pane).await,
+        },
     }
 }
 
@@ -570,6 +596,25 @@ async fn prompt_agent(socket: &Path, id: &str, text: &str) -> Result<(), CliErro
             Ok(())
         }
         other => Err(unexpected_response("agent_prompt_accepted", other)),
+    }
+}
+
+/// `PaneForceTake` → daemon 代用户强占 pane 租约（T9/D14：用户 > 租约持有者
+/// ——立即生效；holder 固定 `"user"`，daemon dispatch 臂记录审计）。daemon
+/// 未接租约门（`serve` 便利路径）→ 诚实错误（不伪造强占成功）。
+async fn force_take_pane(socket: &Path, pane: &str) -> Result<(), CliError> {
+    let client = connect(socket).await?;
+    match client
+        .request(IpcRequest::PaneForceTake {
+            pane: pane.to_owned(),
+        })
+        .await?
+    {
+        IpcResponse::PaneForceTaken { pane } => {
+            println!("pane {pane}: lease force-taken by user");
+            Ok(())
+        }
+        other => Err(unexpected_response("pane_force_taken", other)),
     }
 }
 

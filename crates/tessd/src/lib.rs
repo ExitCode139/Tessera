@@ -20,5 +20,6 @@ pub mod config;
 pub mod context_source;
 pub mod daemon;
 pub mod host;
+pub mod lease;
 pub mod mcp_proxy;
 pub mod scrollback;

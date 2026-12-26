@@ -66,7 +66,7 @@ use acp::{
     SessionId, SessionUpdate, ToolKind,
 };
 use protocol::ApprovalDecision;
-use protocol::bridge::{AgentSource, ApprovalBridge, ApprovalId, PermissionAction};
+use protocol::bridge::{AgentSource, ApprovalBridge, ApprovalId, PermissionAction, RequestError};
 use protocol::ipc::{AgentControlSource, AgentInfoDto, AgentStateDto};
 use tokio::sync::{broadcast, mpsc};
 
@@ -724,7 +724,7 @@ async fn run_agent(args: RunArgs) {
                                     "fs write approval created (held)"
                                 );
                             }
-                            Err(e) => {
+                            Err(RequestError::Audit(e)) => {
                                 tracing::error!(
                                     agent = %id,
                                     error = %e,
@@ -734,6 +734,21 @@ async fn run_agent(args: RunArgs) {
                                     .respond_fs_write(
                                         request_id,
                                         Err(format!("audit write failed (fail-closed): {e}")),
+                                    )
+                                    .await;
+                            }
+                            // T9：FsWrite 无 pane → 租约门结构上不可达拒绝；
+                            // 防御性诚实分支（不声称审计失败——错误类别 honesty）。
+                            Err(RequestError::Lease(e)) => {
+                                tracing::error!(
+                                    agent = %id,
+                                    error = %e,
+                                    "pane lease denial on fs write (structurally unreachable); refusing"
+                                );
+                                let _ = client
+                                    .respond_fs_write(
+                                        request_id,
+                                        Err(format!("request refused (pane lease gate): {e}")),
                                     )
                                     .await;
                             }
@@ -990,6 +1005,8 @@ impl PermissionRouter<'_> {
 
     /// 创建审批（bridge `request_permission`）+ pending 路由表登记。
     /// fail-closed（R15）：审计失败 → 错误应答 agent（无 pending）。
+    /// T9（D14/M3）：租约拒绝 → **诚实错误应答**（不声称审计失败——携带
+    /// 持有者 + force-take 修复提示；无 pending）。
     async fn create(
         &mut self,
         action: PermissionAction,
@@ -999,6 +1016,11 @@ impl PermissionRouter<'_> {
         let source = AgentSource {
             agent: self.agent.to_owned(),
             session: Some(self.session.0.to_string()),
+        };
+        // T9：租约拒绝提示需要 pane（仅 Inject）——action 移入前取出。
+        let pane_hint = match &action {
+            PermissionAction::Inject { pane, .. } => Some(pane.clone()),
+            PermissionAction::FsWrite { .. } | PermissionAction::Other { .. } => None,
         };
         match self.bridge.lock().await.request_permission(action, source) {
             Ok(approval_id) => {
@@ -1015,7 +1037,7 @@ impl PermissionRouter<'_> {
                     "permission approval created"
                 );
             }
-            Err(e) => {
+            Err(RequestError::Audit(e)) => {
                 tracing::error!(
                     agent = %self.agent,
                     error = %e,
@@ -1030,6 +1052,35 @@ impl PermissionRouter<'_> {
                             agent = %self.agent,
                             error = %e2,
                             "reject_permission failed after audit failure"
+                    );
+                }
+            }
+            Err(RequestError::Lease(e)) => {
+                // T9（D14）：pane 租约被其他持有者占用 → 拒绝（无 pending）。
+                // 诚实错误：错误类别 = 租约（非审计）；携带持有者（e 的
+                // Display）+ 用户修复路径（force-take 提示——D14 用户优先级）。
+                tracing::warn!(
+                    agent = %self.agent,
+                    error = %e,
+                    "permission request refused by pane lease gate (fail-closed)"
+                );
+                let hint = pane_hint
+                    .map(|pane| {
+                        format!("; user can run 'tess pane force-take {pane}' to take over")
+                    })
+                    .unwrap_or_default();
+                if let Err(e2) = self
+                    .client
+                    .reject_permission(
+                        request_id,
+                        &format!("request refused (pane lease gate): {e}{hint}"),
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        agent = %self.agent,
+                        error = %e2,
+                        "reject_permission failed after lease denial"
                     );
                 }
             }

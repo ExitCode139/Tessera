@@ -62,6 +62,11 @@
 //!    完成块经 [`JointFeed`]（cwd workspace 前缀过滤 → 锁无关 repo_state →
 //!    compose → push；不持索引锁）。
 //!    无 `--workspace` → index/joint 源 None → 请求结构化错误（诚实报告）。
+//! 9. T9 pane 租约门（D14/M3）：`LeaseGateAdapter`（`config.pane_lease_ttl`，
+//!    默认 60s）经 `ApprovalBridge::with_lease_gate` 接线——bridge 注入前
+//!    `ensure` 检查（他人持有 → fail-closed 拒绝）；常驻 sweeper 任务周期
+//!    清除过期租约（interval = max(ttl/4, 1s)；acquire 侧惰性过期保证正确性
+//!    不依赖 sweeper）；`run` 关停 abort + await（确定性拆除）。
 //!
 //! **安全不变量**：stdout 保留给 MCP stdio 通道（本模块运营日志一律经
 //! tracing → stderr，见 main.rs `init_tracing`）；无网络监听（仅 unix
@@ -77,12 +82,13 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use context::blocks::rfc3339;
 use context::index::{RepoIndex, RepoState, Symbol, SymbolKind};
 use context::joint::JointStore;
 use protocol::audit_v2::AuditChainLog;
-use protocol::bridge::ApprovalBridge;
+use protocol::bridge::{ApprovalBridge, LeaseGate};
 use protocol::ipc::{
     AgentControlSource, CommandBlockDto, ContextSource, IndexSource, IndexStatusDto, IpcServer,
     JointEventDto, JointSource, RepoStateDto, ScanStatsDto, ScrollbackSource, ServeOptions,
@@ -95,6 +101,7 @@ use session::pty::PtyBackend;
 use crate::agent_host::AgentHost;
 use crate::config::{AuditSink, Config};
 use crate::host::DEFAULT_CHANNEL_CAPACITY;
+use crate::lease::LeaseGateAdapter;
 use crate::scrollback::{JointFeed, ScrollbackStore, SharedScrollbackStore, spawn_collector};
 
 /// 守护进程实例级审计标签（[`ServeOptions::agent`]）。
@@ -253,6 +260,7 @@ impl fmt::Debug for RunningDaemon {
             .field("handle", &self.handle)
             .field("collector", &self.collector)
             .field("agents", &self.agents.list())
+            .field("lease_sweeper", &self.lease_sweeper)
             .finish()
     }
 }
@@ -264,6 +272,9 @@ pub struct RunningDaemon {
     pub collector: tokio::task::JoinHandle<()>,
     /// agent 宿主（T4B；`--agent` 注册表——daemon 关停 [`AgentHost::stop_all`]）。
     pub agents: Arc<AgentHost>,
+    /// pane 租约 sweeper 句柄（T9/D14/M3；周期清除过期租约——[`run`] 关停
+    /// abort + await；acquire 侧惰性过期保证正确性不依赖此任务）。
+    pub lease_sweeper: tokio::task::JoinHandle<()>,
 }
 
 /// workspace 源装配（T3）：索引 + 联合事件存储 + 根。
@@ -436,8 +447,31 @@ async fn hosting_after_collector(
     // T4B：bridge 由 daemon 构造（不再由 serve 内部自建）——与 AgentHost
     // 共享同一实例（ACP 原生权限请求与 MCP 注入审批收敛同一 bridge +
     // 同一审计链，§4.6:262）；`serve_with_bridge` 注入 IPC server。
-    let bridge = Arc::new(tokio::sync::Mutex::new(ApprovalBridge::new(backend, audit)));
+    // T9（D14/M3）：pane 租约门恒接线（daemon 生产路径——`with_lease_gate`；
+    // bridge 注入前 `ensure` 检查，他人持有 → fail-closed 拒绝）。
+    let leases = Arc::new(LeaseGateAdapter::new(config.pane_lease_ttl));
+    let bridge = Arc::new(tokio::sync::Mutex::new(ApprovalBridge::with_lease_gate(
+        backend,
+        audit,
+        Arc::clone(&leases) as Arc<dyn LeaseGate>,
+    )));
     let host = Arc::new(AgentHost::new(Arc::clone(&bridge), config.allow_injection));
+
+    // T9：租约 sweeper 常驻任务——周期清除过期租约（事件经
+    // `LeaseRegistry::sweep_expired` tracing + map 卫生；acquire 侧惰性过期
+    // 保证正确性不依赖此任务时序）。interval = max(ttl/4, 1s)——过期检测
+    // 延迟 ≤ 1/4 TTL（默认 60s → 15s 粒度）。
+    let lease_sweeper = {
+        let leases = Arc::clone(&leases);
+        let interval = (config.pane_lease_ttl / 4).max(Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                leases.sweep_expired();
+            }
+        })
+    };
 
     // T4B：--agent spawn——**先于 bind**（fail-fast：任一失败 → stop_all
     // 清理已启动 agent + 不占端点；`DaemonError::Agent`）。
@@ -445,6 +479,8 @@ async fn hosting_after_collector(
         if let Err(e) = host.spawn_agent(cli.clone()).await {
             collector.abort();
             let _ = collector.await;
+            lease_sweeper.abort();
+            let _ = lease_sweeper.await;
             return Err((DaemonError::Agent(e.to_string()), Some(host)));
         }
     }
@@ -463,10 +499,13 @@ async fn hosting_after_collector(
             handle,
             collector,
             agents: host,
+            lease_sweeper,
         }),
         Err(e) => {
             collector.abort();
             let _ = collector.await;
+            lease_sweeper.abort();
+            let _ = lease_sweeper.await;
             Err((e, Some(host)))
         }
     }
@@ -776,6 +815,10 @@ pub async fn run(config: &Config) -> Result<(), DaemonError> {
     // 自行退出；显式 abort + await 求确定性（竞态窗口内未自退时取消之）。
     daemon.collector.abort();
     let _ = daemon.collector.await;
+    // T9：租约 sweeper 常驻循环（无自退路径）——显式 abort + await（与
+    // collector 同一确定性拆除约定）。
+    daemon.lease_sweeper.abort();
+    let _ = daemon.lease_sweeper.await;
     tracing::info!("tessd daemon stopped");
     Ok(())
 }
