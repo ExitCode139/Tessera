@@ -18,8 +18,8 @@ winit 线程**独占** `Terminal`/`RenderSurface`（含非 Send 的 `*mut c_void
 线程，故**不用** `Arc<Mutex<RenderSurface>>`），每帧 drain queue → feed → 渲染。winit 事件
 循环必须在主线程（Windows 约束）。
 
-**Tech Stack:** Rust edition 2024 / MSRV 1.88（本地 1.100.1）；winit `=0.30.13`（MIT）+
-softbuffer `=0.4.8`（MIT OR Apache-2.0）+ ab_glyph `=0.2.33`（MIT OR Apache-2.0），全部
+**Tech Stack:** Rust edition 2024 / MSRV 1.88（本地 1.100.1）；winit `=0.30.13`（Apache-2.0）+
+softbuffer `=0.4.8`（MIT OR Apache-2.0）+ ab_glyph `=0.2.33`（Apache-2.0），全部
 R13 exact-pin；libghostty-vt **1.1.0** prebuilt（MIT，external artifact）；session crate
 （EventBus/PtyBackend/SessionBackend）。
 
@@ -106,9 +106,9 @@ publish = false
 
 [dependencies]
 session = { path = "../session" }
-winit = "=0.30.13"        # MIT
+winit = "=0.30.13"        # Apache-2.0
 softbuffer = "=0.4.8"     # MIT OR Apache-2.0
-ab_glyph = "=0.2.33"      # MIT OR Apache-2.0
+ab_glyph = "=0.2.33"      # Apache-2.0
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 
 [dev-dependencies]

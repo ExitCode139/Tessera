@@ -208,9 +208,11 @@ fresh subagent 评估本设计的可规划性，提出 4 个 load-bearing 问题
   呈现（守 silent-exec=0）。非 UTF-8 raw 字节不在首增量范围。
 - **键集**（§8 边界内的「可演示活 shell」最小集）：可打印 + Enter/Backspace/Tab +
   **Ctrl-C/Ctrl-D/Ctrl-Z** + **方向键** + Home/End/PgUp/PgDn + Delete + 基础修饰。
-- **builder 任务**：读 `key.h`/`terminal.h` 取 `ghostty_key_binding_encode_key`/
-  `ghostty_key_mods` 的 frozen layout + winit→ghostty keybinding 映射表（潜在 gap：
-  个别键映射不到 → 诚实降级，不静默）。
+- **builder 任务**：按 §12.1 修正后的 API——`GhosttyKey` enum（`GHOSTTY_KEY_*`，W3C
+  code-based）+ `GhosttyMods` bitmask（`GHOSTTY_MODS_*`）经 `ghostty_key_event_set_key/
+  set_mods` 传入（无不透明 struct layout 问题——event 是 opaque handle，key/mods 是
+  enum/bitmask）；建 winit→`(GhosttyKey, GhosttyMods, text)` 映射表（潜在 gap：个别键
+  映射不到 → 诚实降级，不静默）。
 
 ### 12.2 lag/无重同步策略（解 builder Q3；守 silent-exec=0）
 - **大 bus 容量 + 快 drain**（渲染面订阅后快速消费，减少 Lagged 概率）。
