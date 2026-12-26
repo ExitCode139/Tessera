@@ -18,4 +18,6 @@ pub mod render;
 #[cfg(windows)]
 pub mod extract;
 #[cfg(windows)]
+pub mod input;
+#[cfg(windows)]
 pub mod terminal;
