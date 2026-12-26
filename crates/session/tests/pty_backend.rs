@@ -178,3 +178,107 @@ fn rand_nonce() -> u128 {
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
+
+/// pane-exit 增量（brief 测试 1）：自退 shell → waiter 观察退出 → **恰一个**
+/// [`SessionEvent::PaneDestroyed`] + pane 移除。跨平台运行——Windows 原生跑
+/// 即本 fix 的证明：ConPTY 下 child 退出不产生 EOF，旧实现（读线程发布）该
+/// 事件永不发布 → 本测试 5s deadline 超时失败。
+///
+/// 时序（brief M1）：windows 上 reader 永不置位 reader_done → waiter 消费满
+/// 500ms drain-wait 后发布；unix 上 EOF（≈child 退出）即时置位 → 提前发布。
+/// 断言全为 deadline + recv/轮询（R38，无固定 sleep）。
+#[tokio::test]
+async fn pane_destroyed_published_on_shell_exit() {
+    use std::time::{Duration, Instant};
+
+    use session::SessionEvent;
+
+    let bus = EventBus::new(16);
+    // 先 subscribe 再 spawn：总线无历史回放，避免错过销毁事件。
+    let mut rx = bus.subscribe();
+    #[cfg(windows)]
+    let backend = PtyBackend::spawn("cmd.exe", &["/c", "exit 0"], bus.clone())
+        .expect("spawn cmd.exe /c exit 0");
+    #[cfg(unix)]
+    let backend =
+        PtyBackend::spawn("/bin/sh", &["-c", "exit 0"], bus.clone()).expect("spawn /bin/sh");
+
+    // 5s deadline 内收 PaneDestroyed。
+    let destroyed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(SessionEvent::PaneDestroyed { pane }) => break pane,
+                // 其他事件（Output 等）与本测试无关，跳过。
+                Ok(_) => {}
+                Err(e) => panic!("bus recv failed unexpectedly: {e:?}"),
+            }
+        }
+    })
+    .await
+    .expect("PaneDestroyed within 5s of shell exit");
+    assert_eq!(destroyed, "pane-1");
+
+    // 收到后 500ms 观察窗：无第二个 PaneDestroyed（exactly-once，CAS 去重）。
+    let mut extra = 0usize;
+    let window_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < window_deadline {
+        match rx.try_recv() {
+            Ok(SessionEvent::PaneDestroyed { .. }) => extra += 1,
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("bus try_recv failed: {e:?}"),
+        }
+    }
+    assert_eq!(extra, 0, "PaneDestroyed must be published exactly once");
+
+    // pane 已移除（waiter 序：publish → retain → 信号；测试可能在 retain 前
+    // 观察到事件 → 轮询至 deadline，非固定 sleep）。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !backend.list_panes().await.is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        backend.list_panes().await.is_empty(),
+        "pane must be removed from the registry after PaneDestroyed"
+    );
+}
+
+/// pane-exit 增量（brief 测试 2）：kill-on-drop——`drop(backend)` 终结长活
+/// shell（cloned killer；waiter 自 spawn 起独占 child，take-from-slot 不可达）
+/// → waiter 观察退出 → 发布 [`SessionEvent::PaneDestroyed`]；drop 本身有界
+/// 返回（kill → waiter ≤500ms drain-wait → 信号 → join；测试完成即证）。
+/// 跨平台运行。
+#[tokio::test]
+async fn kill_on_drop_terminates_child_and_publishes() {
+    use std::time::Duration;
+
+    use session::SessionEvent;
+
+    let bus = EventBus::new(16);
+    // 先 subscribe 再 spawn。
+    let mut rx = bus.subscribe();
+    #[cfg(windows)]
+    let backend = PtyBackend::spawn("cmd.exe", &[], bus.clone()).expect("spawn cmd.exe");
+    #[cfg(unix)]
+    let backend = PtyBackend::spawn("/bin/sh", &[], bus.clone()).expect("spawn /bin/sh");
+
+    // drop 有界：若 kill 机制回归（子进程未被终结），长活 shell 永不退出 →
+    // 事件永不发布 → 下方 recv 超时失败；drop 自身亦不会 hang（信号等待
+    // 5s 上限 + 仅信号成功后 join）。
+    drop(backend);
+
+    let destroyed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(SessionEvent::PaneDestroyed { pane }) => break pane,
+                Ok(_) => {}
+                Err(e) => panic!("bus recv failed unexpectedly: {e:?}"),
+            }
+        }
+    })
+    .await
+    .expect("PaneDestroyed within 5s of backend drop (kill-on-drop)");
+    assert_eq!(destroyed, "pane-1");
+}
