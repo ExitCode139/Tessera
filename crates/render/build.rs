@@ -126,6 +126,13 @@ fn require_layout(root: &Path, source: &str) {
     }
 }
 
+/// PowerShell 单引号字符串转义（T1 M3，fix-wave）：路径内 `'` → `''`
+/// （PowerShell 单引号串的唯一转义规则）——缓存路径含撇号时脚本不被截断。
+/// **仅用于 PowerShell 插值**；curl/tar/unzip 参数与 panic 消息用原始路径。
+fn ps_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
 /// 下载官方 zip → 校验 SHA256（解包前——绝不解包未校验的压缩包）→ 解包入 cache_root。
 /// 工具按 **host** OS 选择（build.rs 在 host 上运行）：Windows 用 powershell/certutil，
 /// unix 用 curl/tar(或 unzip)/sha256sum；全部系统工具，无新 crate 依赖（计划 T1）。
@@ -136,14 +143,17 @@ fn fetch_into_cache(cache_root: &Path, cache_dir: &Path) {
     let zip_s = zip.to_string_lossy();
     let cache_s = cache_root.to_string_lossy();
     let cache_dir_s = cache_dir.to_string_lossy();
+    // M3：PowerShell 单引号串插值专用转义副本（原始 zip_s/cache_s 供非 PS 路径）。
+    let zip_ps = ps_escape(&zip_s);
+    let cache_ps = ps_escape(&cache_s);
 
-    // 1. 下载（覆盖上次失败运行的残留 zip）。
+    // 1. 下载（覆盖上次失败运行的残留 zip）。ZIP_URL 为钉扎常量（无引号）。
     let download = if cfg!(windows) {
         // $ProgressPreference 只关进度 UI；错误仍使命令非零退出。
         run_powershell(&format!(
             "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{url}' -OutFile '{zip}'",
             url = ZIP_URL,
-            zip = zip_s,
+            zip = zip_ps,
         ))
     } else {
         run_tool("curl", &["-L", "-o", &zip_s, ZIP_URL])
@@ -171,8 +181,8 @@ fn fetch_into_cache(cache_root: &Path, cache_dir: &Path) {
     if cfg!(windows) {
         let out = run_powershell(&format!(
             "Expand-Archive -LiteralPath '{zip}' -DestinationPath '{root}' -Force",
-            zip = zip_s,
-            root = cache_s,
+            zip = zip_ps,
+            root = cache_ps,
         ));
         ensure_success("powershell Expand-Archive", &out);
     } else {

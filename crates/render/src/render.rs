@@ -130,7 +130,22 @@ impl Framebuffer {
     }
 
     #[inline]
+    /// Pixel index of (x, y) — row-major.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if (x, y) is outside the framebuffer; release builds
+    /// return the (out-of-range) index — callers indexing `pixels` with it must
+    /// bounds-check first (see [`in_bounds`](Self::in_bounds)). Note: internal
+    /// slice-end computation may legitimately pass `x == width` as an EXCLUSIVE
+    /// end (never for indexing) — see [`fill_rect`](Self::fill_rect).
     pub fn idx(&self, x: u32, y: u32) -> usize {
+        debug_assert!(
+            (x as usize) < self.width as usize && (y as usize) < self.height as usize,
+            "idx({x}, {y}) out of bounds for {}x{} framebuffer",
+            self.width,
+            self.height
+        );
         (y as usize) * (self.width as usize) + x as usize
     }
 
@@ -155,14 +170,29 @@ impl Framebuffer {
         let y_end = (y + h).min(self.height);
         for yy in y..y_end {
             let start = self.idx(x, yy);
-            let end = self.idx(x_end, yy);
+            // 排他端点经 start 派生（x_end 可 == width——idx 的越界 debug_assert
+            // 只约束索引语义；算式与 idx(x_end, yy) 恒等，release 行为不变）。
+            let end = start + (x_end - x) as usize;
             if start < end {
                 self.pixels[start..end].fill(v);
             }
         }
     }
 
+    /// Pixel color at (x, y) as `(r, g, b)`.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if (x, y) is outside the framebuffer (release builds
+    /// have undefined behavior on the `pixels` index) — callers must bounds-check
+    /// first (see [`in_bounds`](Self::in_bounds)).
     pub fn get_rgb(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        debug_assert!(
+            (x as usize) < self.width as usize && (y as usize) < self.height as usize,
+            "get_rgb({x}, {y}) out of bounds for {}x{} framebuffer",
+            self.width,
+            self.height
+        );
         let px = self.pixels[self.idx(x, y)];
         (
             ((px >> 16) & 0xff) as u8,
@@ -373,13 +403,17 @@ pub(crate) mod tests {
         let _guard = lock_font_env();
         let data = load_system_font().unwrap();
         let mut r = Renderer::new(80, 24, 10, 20, data, 18.0).unwrap();
-        let mut frame = FrameSnapshot::default();
-        frame.bg = GhosttyColorRgb { r: 0, g: 0, b: 255 }; // 蓝底
-        frame.cursor_visible = true;
-        frame.cursor_has_position = true;
-        frame.cursor_x = 0;
-        frame.cursor_y = 0;
-        frame.cursor_style = CURSOR_STYLE_BLOCK;
+        // struct-init（fix-wave field_reassign_with_default）：一次构造，无
+        // initializer 外字段赋值。
+        let frame = FrameSnapshot {
+            bg: GhosttyColorRgb { r: 0, g: 0, b: 255 }, // 蓝底
+            cursor_visible: true,
+            cursor_has_position: true,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_style: CURSOR_STYLE_BLOCK,
+            ..Default::default()
+        };
         r.draw_frame(&frame);
         assert_eq!(r.fb.get_rgb(50, 50), (0, 0, 255)); // bg 填充
         // cursor block 在 (0,0)：该 cell 区域（0..10, 0..20）被 cursor_color
@@ -393,14 +427,21 @@ pub(crate) mod tests {
     fn font_missing_is_honest_error() {
         // env 指向不存在路径 => FontNotFound，非 panic（Review Focus #5）。
         let _guard = lock_font_env();
-        /// 测试结束（含 panic 展开）恢复 env，不污染后续持锁测试。
-        struct Restore;
+        // T5 R2（fix-wave）：恢复**先前值**而非删除——有原值则还原、无原值才
+        // remove（不污染后续持锁测试；panic 展开同样经 Drop 恢复）。
+        let prior = std::env::var("TESSERA_FONT").ok();
+        struct Restore(Option<String>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                unsafe { std::env::remove_var("TESSERA_FONT") };
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("TESSERA_FONT", v),
+                        None => std::env::remove_var("TESSERA_FONT"),
+                    }
+                }
             }
         }
-        let _restore = Restore;
+        let _restore = Restore(prior);
         unsafe { std::env::set_var("TESSERA_FONT", r"C:\nonexistent\x.ttf") };
         assert!(matches!(
             load_system_font(),

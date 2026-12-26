@@ -53,6 +53,10 @@ fn lock_queue(queue: &ByteQueue) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
 ///   Focus #4：[`spawn_bus_consumer`] 任务置位，`window::run` 的 ~60fps tick
 ///   渲染最后一帧后退出事件循环——shell 退出时窗口诚实结束，不 panic、
 ///   不在死 pane 上空转）。
+///   **ConPTY caveat（U9-1）**：Windows ConPTY 下 session reader 永不见 EOF
+///   → shell 退出时本臂**不触发**（frozen session-layer gap，follow-up 待
+///   用户裁决；退出报告诚实缺口 #3）——接线正确且有单元测试（直接构造
+///   `PaneDestroyed` 事件），但触发源在 ConPTY 下不存在。
 /// - `Lagged(n)` → **诚实** eprintln（不静默，§12.2/Review Focus #1）：渲染
 ///   状态可能落后于 shell；循环继续追新事件。可见指示器属 T8/T9。
 pub fn handle_event(

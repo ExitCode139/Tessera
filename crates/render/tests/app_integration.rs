@@ -97,9 +97,11 @@ fn drain_takes_all_chunks_and_feeds_them() {
     assert!(row_text(&frame, 1).starts_with("world"), "row1");
 }
 
-/// frame() 复用 snapshot：第二帧 extract 进同一存储（容量复用），内容正确刷新。
+/// frame() 反映最新写入：第二帧 extract 进同一 snapshot 存储、内容正确刷新
+/// （存储复用细节在 extract.rs 内部，本测试不可观察——T7 U3 rename：原名
+/// over-claim）。
 #[test]
-fn frame_reuses_snapshot_storage_across_calls() {
+fn frame_reflects_latest_writes() {
     let mut surface = RenderSurface::new(80, 24).unwrap();
     surface.feed(b"first").unwrap();
     let f1 = surface.frame().unwrap();
@@ -118,7 +120,7 @@ fn frame_reuses_snapshot_storage_across_calls() {
 
 /// handle_event：Output → push bytes；PaneDestroyed → 记日志不入队 + 置
 /// destroyed 信号（T9-f）；Lagged → 诚实记录（eprintln，内容靠 code review）
-/// + 循环继续（返回 true）；Closed → 返回 false（循环 break）。
+/// 且循环继续（返回 true）；Closed → 返回 false（循环 break）。
 /// RecvError::Lagged 可直接构造，无 flaky 集成构造（R38：容量 1 + 快速发布
 /// 的 lagged 集成测试不加）。
 #[test]

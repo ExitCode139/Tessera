@@ -15,6 +15,11 @@ pub enum RenderError {
     /// `from_utf8` 失败：`send_input(&str)` 拒收非 UTF-8（失败模式 3，§2.1）。
     EncodeUtf8,
     /// EventBus lagged：渲染状态可能落后于 shell（失败模式 1，§2.2）。
+    ///
+    /// **Reserved**（U11-1 注记，fix-wave）：当前 `app::handle_event` 对
+    /// `RecvError::Lagged` 直接诚实 eprintln（含丢失条数），不经 Result
+    /// 通道传播——本变体无产品构造点，为 plan-enum 完整性保留；未来若需
+    /// 把 lagged 作为错误传播（如可见指示器管线），在此构造。
     Lagged { missed: u64 },
     /// 其他错误。
     Other(String),

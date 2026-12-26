@@ -100,19 +100,21 @@ async fn render_and_context_consume_bus_without_conflict() {
         .unwrap();
 
     // poll-with-timeout（R38：deadline + yield_now，非固定 sleep）：渲染面
-    // queue 收到两个 chunk。
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // queue 收到两个 chunk。T10 U10-3（fix-wave）：两循环**各自**新鲜
+    // deadline——前循环耗时不挤占后循环的 5s 预算。
+    let queue_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while queue.lock().unwrap_or_else(|e| e.into_inner()).len() < 2 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            tokio::time::Instant::now() < queue_deadline,
             "渲染消费者 5s 内未收到两个事件 chunk"
         );
         tokio::task::yield_now().await;
     }
     // context 面：6 个标记全部产出（4 标记 + 2 文本段）。
+    let marks_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while marks.lock().unwrap_or_else(|e| e.into_inner()).len() < 6 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            tokio::time::Instant::now() < marks_deadline,
             "context 解析器 5s 内未产出全部标记"
         );
         tokio::task::yield_now().await;

@@ -12,7 +12,7 @@ use crate::ffi::{
     GHOSTTY_SUCCESS, GhosttyColorRgb, GhosttyRenderState, GhosttyTerminal,
     RS_DATA_COLOR_PALETTE, ghostty_render_state_clean, ghostty_render_state_free,
     ghostty_render_state_get, ghostty_render_state_new, ghostty_render_state_update,
-    ghostty_terminal_free, ghostty_terminal_new, ghostty_terminal_vt_write,
+    ghostty_terminal_free, ghostty_terminal_new, ghostty_terminal_vt_write, ghostty_version,
 };
 
 /// libghostty-vt terminal + RenderState 的 RAII 包装：独占两个句柄，Drop 释放。
@@ -27,8 +27,32 @@ pub struct Terminal {
 impl Terminal {
     /// 构建 terminal（cols×rows）+ render state。任一失败诚实报错；第二句柄
     /// 失败时释放已建成的第一句柄，避免泄漏（spike main.rs 同款模式）。
+    ///
+    /// 运行时版本门（U11-1，fix-wave）：`ghostty_version()` != 钉扎 1.1.0 →
+    /// [`RenderError::VersionMismatch`]（不静默跑在未知 ABI 上）。所有 FFI
+    /// 用户经 [`RenderSurface::new`](crate::app::RenderSurface::new) →
+    /// `Terminal::new` 汇聚于此；检查先于句柄构建（fail before allocate）。
     pub fn new(cols: u16, rows: u16) -> Result<Self, RenderError> {
         unsafe {
+            // 版本门：ghostty_version() 返回静态字符串（build_info.h）。
+            // NULL / 非 UTF-8 → 诚实 Other（无法判定版本）；不符 →
+            // VersionMismatch { found }（构造当前 reserved 变体）。
+            let v = ghostty_version();
+            if v.is_null() {
+                return Err(RenderError::Other(
+                    "ghostty_version() returned NULL".into(),
+                ));
+            }
+            let found = std::ffi::CStr::from_ptr(v)
+                .to_str()
+                .map_err(|e| {
+                    RenderError::Other(format!("ghostty_version() is not valid UTF-8: {e}"))
+                })?;
+            if found != "1.1.0" {
+                return Err(RenderError::VersionMismatch {
+                    found: found.to_owned(),
+                });
+            }
             let mut terminal: GhosttyTerminal = std::ptr::null_mut();
             let r = ghostty_terminal_new(std::ptr::null(), &mut terminal, cols, rows);
             RenderError::ffi_result("ghostty_terminal_new", r)?;
@@ -211,5 +235,18 @@ mod tests {
     fn render_error_displays_ffi_name() {
         let e = RenderError::ffi("test", -2);
         assert!(e.to_string().contains("INVALID_VALUE"));
+    }
+
+    /// U11-1（fix-wave）：版本门错误变体的诚实呈现。门本身无法单测（不能
+    /// 换 DLL）——代码路径 `found != "1.1.0" => VersionMismatch { found }`
+    /// 经推演核验（terminal.rs `Terminal::new` 版本门段）。
+    #[test]
+    fn version_mismatch_error_displays_honestly() {
+        let e = RenderError::VersionMismatch {
+            found: "1.2.0".to_string(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("1.2.0"), "应携带实际版本: {s}");
+        assert!(s.contains("1.1.0"), "应携带钉扎版本: {s}");
     }
 }

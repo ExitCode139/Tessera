@@ -5,16 +5,22 @@
 //! Port 自 experiments/narrow-spike-render/src/extract.rs（58/58 PASS）：
 //! `Result<_, i32>` -> `Result<_, RenderError>`（silent-exec=0，诚实传播）；
 //! 逻辑保持——row iterator + cells 句柄跨帧复用、GRAPHEMES_UTF8 buffer
-//! OUT_OF_SPACE 增长重试、fg/bg NO_VALUE => None、overscan 行跳过、cursor
-//! sized-struct 读取。
+//! OUT_OF_SPACE 增长重试、overscan 行跳过、cursor sized-struct 读取。fg/bg
+//! 映射经 fix-wave T4 Q2 收紧：SUCCESS → Some、NO_VALUE → None、**其余非
+//! SUCCESS → 诚实报错**（严格 silent-exec=0；N2 结果码同波落地）。
 //!
 //! Render-state row/cell data is only valid until the next update, so
 //! extraction copies everything it keeps (text + resolved colors).
 //!
-//! Allocation policy: the caller owns a `FrameSnapshot` and passes it back
-//! in every frame; row/cell/string storage is reused across frames (cleared,
-//! not re-allocated) so the per-frame cost is the FFI reads + copies, not
-//! heap churn. First frame allocates; later frames reuse.
+//! Allocation policy（fix-wave T4 Q1 修正——精确描述代码行为）：the caller owns
+//! a `FrameSnapshot` and passes it back in every frame。跨帧**复用**的是：
+//! row-iterator/cells 两个 FFI 句柄 + `text_buf`（GRAPHEMES_UTF8 缓冲，
+//! OUT_OF_SPACE 时增长）+ `rows` Vec 的**缓冲区分配**（`clear()` 保容量、
+//! `resize()` 复用）。每帧**丢弃重建**的是：`rows` 的 `RowInfo` 元素本身
+//! （`frame.rows.clear()` drop 之，连同各行的 `cells: Vec` 分配）——即
+//! row/cell 的**值存储**不跨帧复用，per-frame 成本 = FFI reads + 拷贝 +
+//! RowInfo/CellInfo/String 的重建。First frame allocates; later frames reuse
+//! the Vec buffers + handles（非全部存储）。
 //!
 //! 平台 cfg-gate（brief Global Constraints，load-bearing）：本模块调用 extern
 //! FFI，仅在 Windows 编译（lib.rs 声明处 `#[cfg(windows)]`；unix 不链接，§12.3）。
@@ -31,7 +37,7 @@ use crate::ffi::{
     ghostty_terminal_get, GhosttyBuffer, GhosttyColorRgb, GhosttyRenderState,
     GhosttyRenderStateCursor, GhosttyRenderStateRowCells, GhosttyRenderStateRowIterator,
     GhosttyTerminal, CELLS_DATA_BG_COLOR, CELLS_DATA_FG_COLOR, CELLS_DATA_GRAPHEMES_UTF8,
-    GHOSTTY_OUT_OF_SPACE, GHOSTTY_SUCCESS, ROW_DATA_CELLS, ROW_DATA_VIEWPORT_Y,
+    GHOSTTY_NO_VALUE, GHOSTTY_OUT_OF_SPACE, GHOSTTY_SUCCESS, ROW_DATA_CELLS, ROW_DATA_VIEWPORT_Y,
     RS_DATA_COLOR_BACKGROUND, RS_DATA_COLOR_CURSOR, RS_DATA_COLOR_FOREGROUND, RS_DATA_COLS,
     RS_DATA_CURSOR, RS_DATA_DIRTY, RS_DATA_ROWS, RS_DATA_ROW_ITERATOR, T_DATA_COLS, T_DATA_ROWS,
 };
@@ -233,7 +239,9 @@ impl Extractor {
                             );
                         }
 
-                        // Resolved fg / bg (NO_VALUE => use default => None).
+                        // Resolved fg / bg（T4 Q2 严格传播）：SUCCESS → Some；
+                        // NO_VALUE → None（数据语义：无显式色，渲染面用默认）；
+                        // 其余非 SUCCESS → 诚实报错（silent-exec=0）。
                         let mut fg_c = GhosttyColorRgb::default();
                         let rf = ghostty_render_state_row_cells_get(
                             self.cells,
@@ -247,8 +255,8 @@ impl Extractor {
                             &mut bg_c as *mut GhosttyColorRgb as *mut c_void,
                         );
 
-                        // Reuse cell storage across frames (resize only
-                        // grows; existing CellInfo + String buffers kept).
+                        // 行内 cells 经 resize 增长（每帧随行存储重建——见模块
+                        // allocation policy；本 resize 仅在帧内 grow）。
                         row.cells.resize(
                             col + 1,
                             CellInfo {
@@ -267,15 +275,25 @@ impl Extractor {
                             let s = std::str::from_utf8(&self.text_buf[..n]).unwrap_or("\u{FFFD}");
                             cell.text.push_str(s);
                         }
-                        cell.fg = if rf == GHOSTTY_SUCCESS {
-                            Some(fg_c)
-                        } else {
-                            None
+                        cell.fg = match rf {
+                            GHOSTTY_SUCCESS => Some(fg_c),
+                            GHOSTTY_NO_VALUE => None,
+                            r => {
+                                return Err(RenderError::ffi(
+                                    "ghostty_render_state_row_cells_get(CELLS_DATA_FG_COLOR)",
+                                    r,
+                                ))
+                            }
                         };
-                        cell.bg = if rb == GHOSTTY_SUCCESS {
-                            Some(bg_c)
-                        } else {
-                            None
+                        cell.bg = match rb {
+                            GHOSTTY_SUCCESS => Some(bg_c),
+                            GHOSTTY_NO_VALUE => None,
+                            r => {
+                                return Err(RenderError::ffi(
+                                    "ghostty_render_state_row_cells_get(CELLS_DATA_BG_COLOR)",
+                                    r,
+                                ))
+                            }
                         };
                     }
                 }
@@ -399,13 +417,31 @@ mod tests {
         t.vt_write(b"x").unwrap();
         t.update().unwrap();
         let mut ex = Extractor::new().unwrap();
-        let mut frame = FrameSnapshot::default();
-        // row iterator 字段须先经 extract()（RS_DATA_ROW_ITERATOR set-up）才有效
-        // （header：非 allocator 字段在 set-up 前 undefined）——spike A.4 同款顺序。
-        ex.extract(t.state(), &mut frame).unwrap();
+        // T4 Q3（fix-wave）：clean **前**断言 dirty 态非耗尽（避免 vacuous
+        // pass）。实测注记（1.1.0）：next_dirty 与 next **共享 iterator 位置**
+        // ——extract 全 walk 后位置在末尾，next_dirty 无论 dirty 态都返回
+        // false（实测）；故非耗尽前置须在「已 set-up 未 walk」态断言：手动
+        // RS_DATA_ROW_ITERATOR set-up（extract 首步同款，in-place 填充）。
+        let r = unsafe {
+            ghostty_render_state_get(
+                t.state(),
+                RS_DATA_ROW_ITERATOR,
+                &mut ex.row_iter as *mut GhosttyRenderStateRowIterator as *mut c_void,
+            )
+        };
+        RenderError::ffi_result("ghostty_render_state_get(RS_DATA_ROW_ITERATOR)", r).unwrap();
+        assert!(
+            !ex.dirty_rows_exhausted(),
+            "clean 前应有 dirty 行（next_dirty 非耗尽）"
+        );
         t.clean().unwrap();
         // clean 后全局 dirty = DIRTY_FALSE => next_dirty 直接 false（header）。
         assert!(ex.dirty_rows_exhausted());
+        // clean 确实复位了全局 dirty 态（非 vacuous 证）：重新 extract 读回
+        // DIRTY_FALSE（行数据仍在，clean 只复位 dirty 状态机）。
+        let mut frame2 = FrameSnapshot::default();
+        ex.extract(t.state(), &mut frame2).unwrap();
+        assert_eq!(frame2.dirty, crate::ffi::DIRTY_FALSE, "clean 后 dirty 应复位");
         ex.free();
     }
 }

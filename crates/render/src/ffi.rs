@@ -33,21 +33,19 @@ pub const GHOSTTY_OUT_OF_MEMORY: i32 = -1;
 pub const GHOSTTY_INVALID_VALUE: i32 = -2;
 pub const GHOSTTY_OUT_OF_SPACE: i32 = -3;
 pub const GHOSTTY_NO_VALUE: i32 = -4;
+pub const GHOSTTY_IO_ERROR: i32 = -5;
+pub const GHOSTTY_LIMIT_EXCEEDED: i32 = -6;
+pub const GHOSTTY_REJECTED: i32 = -7;
 pub const GHOSTTY_UNSUPPORTED: i32 = -8;
 
 // ---- GhosttyColorRgb (color.h): { uint8_t r, g, b; } ----
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Default derive（fix-wave derivable_impls）：u8 字段全零，与手写 impl 等价。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct GhosttyColorRgb {
     pub r: u8,
     pub g: u8,
     pub b: u8,
-}
-
-impl Default for GhosttyColorRgb {
-    fn default() -> Self {
-        Self { r: 0, g: 0, b: 0 }
-    }
 }
 
 // ---- GhosttyString (types.h): borrowed byte string（key event 文本用）----
@@ -297,7 +295,8 @@ pub const GHOSTTY_KITTY_KEY_REPORT_ALTERNATES: u8 = 1 << 2;
 pub const GHOSTTY_KITTY_KEY_REPORT_ALL: u8 = 1 << 3;
 pub const GHOSTTY_KITTY_KEY_REPORT_ASSOCIATED: u8 = 1 << 4;
 
-/// Result-code name for honest reporting.
+/// Result-code name for honest reporting. Module-doc 九码全命名（T2 N1：
+/// IO_ERROR/LIMIT_EXCEEDED/REJECTED 于 fix-wave 补齐）。
 pub fn result_name(r: i32) -> &'static str {
     match r {
         GHOSTTY_SUCCESS => "SUCCESS",
@@ -305,6 +304,9 @@ pub fn result_name(r: i32) -> &'static str {
         GHOSTTY_INVALID_VALUE => "INVALID_VALUE",
         GHOSTTY_OUT_OF_SPACE => "OUT_OF_SPACE",
         GHOSTTY_NO_VALUE => "NO_VALUE",
+        GHOSTTY_IO_ERROR => "IO_ERROR",
+        GHOSTTY_LIMIT_EXCEEDED => "LIMIT_EXCEEDED",
+        GHOSTTY_REJECTED => "REJECTED",
         GHOSTTY_UNSUPPORTED => "UNSUPPORTED",
         _ => "UNKNOWN",
     }
@@ -426,6 +428,23 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use std::ffi::c_void;
+
+    /// T2 N1（fix-wave）：module-doc 九码全命名——含补齐的
+    /// IO_ERROR/LIMIT_EXCEEDED/REJECTED；未知码诚实 UNKNOWN。
+    /// result_name 跨平台（无 extern），测试不需 cfg(windows)。
+    #[test]
+    fn result_name_covers_all_nine_codes() {
+        assert_eq!(result_name(GHOSTTY_SUCCESS), "SUCCESS");
+        assert_eq!(result_name(GHOSTTY_OUT_OF_MEMORY), "OUT_OF_MEMORY");
+        assert_eq!(result_name(GHOSTTY_INVALID_VALUE), "INVALID_VALUE");
+        assert_eq!(result_name(GHOSTTY_OUT_OF_SPACE), "OUT_OF_SPACE");
+        assert_eq!(result_name(GHOSTTY_NO_VALUE), "NO_VALUE");
+        assert_eq!(result_name(GHOSTTY_IO_ERROR), "IO_ERROR");
+        assert_eq!(result_name(GHOSTTY_LIMIT_EXCEEDED), "LIMIT_EXCEEDED");
+        assert_eq!(result_name(GHOSTTY_REJECTED), "REJECTED");
+        assert_eq!(result_name(GHOSTTY_UNSUPPORTED), "UNSUPPORTED");
+        assert_eq!(result_name(999), "UNKNOWN");
+    }
 
     #[test]
     #[cfg(windows)]

@@ -33,6 +33,10 @@
 //! - **生命周期**（T9-f / Review Focus #4）：`destroyed` 信号（消费任务在
 //!   `PaneDestroyed` 时置位）——~60fps tick 渲染最后一帧后退出事件循环，
 //!   shell 退出时窗口诚实结束（不 panic、不在死 pane 上空转）。
+//!   **ConPTY caveat（U9-1）**：Windows 下 session reader 永不见 EOF →
+//!   shell 退出时 `PaneDestroyed` 不发布、信号不置位（frozen session-layer
+//!   gap，follow-up 待用户裁决）——接线正确且有单元测试，但触发源在 ConPTY
+//!   下不存在。
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,6 +188,10 @@ pub fn run(
                 } if wid == window_id => match event {
                     WindowEvent::RedrawRequested => {
                         if let Err(e) = render_frame() {
+                            // U8-1（fix-wave）：与 CloseRequested 对称置
+                            // `closed`——帧已错（surface 破损），straggler
+                            // timer tick 不得再 render_frame。
+                            closed = true;
                             run_err = Some(e);
                             elwt.exit();
                         }
@@ -214,15 +222,28 @@ pub fn run(
                     // 先渲染（drain 掉 pane 死前最后排队的输出），再检查
                     // 生命周期信号——顺序保证最终输出可见。
                     if let Err(e) = render_frame() {
+                        // U8-1（fix-wave）：同 RedrawRequested——置 closed，
+                        // straggler tick 不再重渲染。
+                        closed = true;
                         run_err = Some(e);
                         elwt.exit();
                     } else if destroyed.load(Ordering::Relaxed) {
                         // T9-f / Review Focus #4：shell 已退出——窗口诚实
                         // 结束（不 panic、不在死 pane 上空转）。
+                        //
+                        // ConPTY caveat（T9 U9-1，fix-wave）：Windows 下
+                        // session reader 永不见 EOF → shell 退出时
+                        // PaneDestroyed **不发布**，此信号不置位（frozen
+                        // session-layer gap，follow-up 待用户裁决；退出报告
+                        // 诚实缺口 #3）。接线正确且有单元测试，但触发源在
+                        // ConPTY 下不存在——窗口随用户关闭而结束。
                         closed = true;
                         elwt.exit();
                     }
                 }
+                // U8-2（fix-wave）：intentional parity with the spike——
+                // LoopExiting 在循环已退出后触发，elwt.exit() 为冗余 no-op；
+                // 保留忠实性（spike port），非待清理死代码。
                 Event::LoopExiting => elwt.exit(),
                 _ => {}
             }

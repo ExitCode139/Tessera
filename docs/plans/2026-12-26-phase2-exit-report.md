@@ -14,7 +14,7 @@
 | 2 | R7 三层测试绿 | 单元 / 集成 / e2e 全绿 | **31 测试全绿**：单元 22（lib）+ 集成 5（app_integration 4 + coexistence 1）+ e2e 4；debug + release 双配置绿 | **PASS** |
 | 3 | e2e 程序化自验证 | 活 shell → EventBus → 渲染面 → framebuffer 断言（cell 文本/颜色/光标）+ 真实窗口呈现 N 帧 0 错误 | 确定性已知布局流：逐行 cell 文本 + 光标 (2,5) + 颜色通道主导 ✓；真实 shell 回显经真实 bus 现于 framebuffer ✓（6/6 run 稳定）；tess-ui 子进程 5s 存活 + stderr 空 ✓。**像素级目视 = 控制器职责 #2（pending）** | **PASS**（像素级待控制器目视） |
 | 4 | 真实协议层接入证 | 真实 PtyBackend（非 mock）+ send_input 回显断言 | 真实 `PtyBackend::spawn`（ConPTY，DSR 应答解锁输入）；`send_input` 注入 → cmd 执行 → 输出 marker 现于 FrameSnapshot，**6/6 run 全过——无需 brief 授权的诚实降级** | **PASS** |
-| 5 | 性能 ≥30fps | release 实测 | release mean **1.233 / 0.850 ms**（2 run；~811 / ~1176 fps）；p95 **2.255 / 1.312 ms**；max 3.378 ms——预算 33.3ms，余量 **~27–39×**（mean）；p95 亦在预算内（spike 更严的 p95≤33.3ms 口径同过） | **PASS** |
+| 5 | 性能 ≥30fps | release 实测 | release mean **1.233 / 0.850 ms**（2 run；~811 / ~1176 fps）；p95 **2.255 / 1.312 ms**；max 3.378 ms——预算 33.3ms，余量 **~27–39×**（mean）；p95 亦在预算内（spike 更严的 p95≤33.3ms 口径同过）。**合成最坏情形流，T10-b 口径**（非 live-shell fps——perf_stream 每帧满输入全量重绘） | **PASS** |
 | 6 | 共存证 | 渲染面 + Context Engine 同时消费 EventBus，真实形态非 mock | 真实 bus + 渲染消费者（`spawn_bus_consumer`，T7 产品路径）+ context **真实解析器**（`Osc133Parser`）并发：两侧全事件处理 + framebuffer/RawMark 断言 + bus 关闭后干净退出（无 panic/挂起）。**局限：context 无 bus-sink API → 忠实形态 = 真解析器消费真 bus 流**（§6 诚实限定） | **PASS**（带文档化局限） |
 | 7 | 产品树纪律 | render crate 唯一产品改动 + silent-exec=0 + 双平台门绿 | `git diff a8d027b..HEAD`：**22 文件** = `crates/render/**`（Cargo.toml/build.rs/src×12/tests×3）+ root `Cargo.toml`（**仅 members 一行 + 注释**）+ `Cargo.lock`（render 依赖闭包）+ docs/plans×3；session/context/protocol/tessd **零改动**；silent-exec=0 保持（产品源零改动）；双平台门绿 | **PASS** |
 

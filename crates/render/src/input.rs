@@ -385,7 +385,7 @@ mod tests {
     #[cfg(windows)]
     fn encode_printable_a() {
         let mut enc = KeyEncoder::new().unwrap();
-        let wk = WinitKey { key: GHOSTTY_KEY_A, mods: 0, text: Some("a".into()), action: 1 };
+        let wk = WinitKey { key: GHOSTTY_KEY_A, mods: 0, text: Some("a".into()), action: GHOSTTY_KEY_ACTION_PRESS };
         assert_eq!(enc.encode(&wk).unwrap().as_deref(), Some(&b"a"[..]));
         enc.free();
     }
@@ -394,7 +394,7 @@ mod tests {
     #[cfg(windows)]
     fn encode_ctrl_c_is_etx() {
         let mut enc = KeyEncoder::new().unwrap();
-        let wk = WinitKey { key: GHOSTTY_KEY_C, mods: GHOSTTY_MODS_CTRL, text: None, action: 1 };
+        let wk = WinitKey { key: GHOSTTY_KEY_C, mods: GHOSTTY_MODS_CTRL, text: None, action: GHOSTTY_KEY_ACTION_PRESS };
         assert_eq!(enc.encode(&wk).unwrap().as_deref(), Some(&[0x03u8][..]));
         enc.free();
     }
@@ -406,7 +406,7 @@ mod tests {
     #[cfg(windows)]
     fn encode_arrow_up_is_esc_a() {
         let mut enc = KeyEncoder::new().unwrap();
-        let wk = WinitKey { key: GHOSTTY_KEY_ARROW_UP, mods: 0, text: None, action: 1 };
+        let wk = WinitKey { key: GHOSTTY_KEY_ARROW_UP, mods: 0, text: None, action: GHOSTTY_KEY_ACTION_PRESS };
         assert_eq!(enc.encode(&wk).unwrap().as_deref(), Some(&b"\x1b[A"[..]));
         enc.free();
     }

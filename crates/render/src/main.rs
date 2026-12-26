@@ -18,10 +18,13 @@
 //!
 //! 同步策略（T9-e）：**逐键** `sync_from_terminal`（每次键一个廉价 FFI 调用）
 //! ——shell 中途改编码选项（DEC 1036 / modifyOtherKeys / Kitty 等）不过期。
+//! U9-3（fix-wave）例外：`RELEASE` 动作跳过 sync（编码为 0 字节，无产物可发）。
 //!
 //! 生命周期（Review Focus #4 / T9-f）：消费任务在 `PaneDestroyed` 置 `destroyed`
 //! AtomicBool；`window::run` 的 ~60fps tick 渲染最后一帧后退出事件循环——
 //! shell 退出时窗口诚实结束（退出码 0，同终端窗口随 shell 关闭）。
+//! **ConPTY caveat（U9-1）**：Windows 下该信号不随 shell 退出触发（session
+//! reader 永不见 EOF，见 window.rs 模块文档）——窗口随用户关闭而结束。
 //!
 //! clean() 决策（T9-k / T8-U8-3 carry）：渲染循环**不**调 `clean()`——
 //! `draw_frame` 每帧全量重绘（bg + 全部 cells + cursor），正确性不依赖 dirty
@@ -166,6 +169,10 @@ fn run() -> Result<(), RenderError> {
     // 可变借用，闭包不能捕获 `&surface`；句柄有效性由 surface 生存期保证
     // （越过 run 存活，T9-e 契约）。
     let terminal_handle = surface.terminal();
+    // unmapped 键日志节流（T9 U9-2，fix-wave）：记录上一次已记日志的键——
+    // 长按（repeat 洪水）不刷 stderr；每次 key-down 至 release 只记一次，
+    // 换键或同键 release 后重置。
+    let mut last_unmapped: Option<winit::keyboard::PhysicalKey> = None;
 
     // 每键流程（T9-d / brief step 5）：from_winit → sync → encode →
     // encoded_to_string → block_on(send_input)。所有失败 → 诚实 stderr，
@@ -173,10 +180,32 @@ fn run() -> Result<(), RenderError> {
     let mut on_key = |event: &winit::event::KeyEvent| {
         let Some(key) = input::from_winit(event, &kb_state.get()) else {
             // 映射不到的键（数字键盘/媒体键等，§12.5 演示键集）：诚实记录，
-            // 非静默回退。
-            eprintln!("render: unmapped key event ignored (first-increment demo keyset)");
+            // 非静默回退。节流（U9-2）：press 记一次（与上次已记键不同才
+            // 记）；repeat 不记；release 清记录（同键可再记）。
+            use winit::event::ElementState;
+            match event.state {
+                ElementState::Released => {
+                    if last_unmapped == Some(event.physical_key) {
+                        last_unmapped = None;
+                    }
+                }
+                ElementState::Pressed if event.repeat => {}
+                ElementState::Pressed => {
+                    if last_unmapped != Some(event.physical_key) {
+                        eprintln!(
+                            "render: unmapped key event ignored (first-increment demo keyset)"
+                        );
+                        last_unmapped = Some(event.physical_key);
+                    }
+                }
+            }
             return;
         };
+        // T9 U9-3（fix-wave）：RELEASE 事件编码为 0 字节（T6-b 实测）——
+        // 跳过逐键 sync + encode（行为等价，省一次 FFI 调用）。
+        if key.action == render::ffi::GHOSTTY_KEY_ACTION_RELEASE {
+            return;
+        }
         // 逐键同步（T9-e）：shell 中途改编码选项不过期。
         if let Err(e) = encoder.sync_from_terminal(terminal_handle) {
             eprintln!("render: key encoder sync failed: {e} (key not sent)");
