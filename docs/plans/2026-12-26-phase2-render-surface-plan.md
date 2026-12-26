@@ -44,6 +44,16 @@ render,streams}.rs` + `build.rs`。这些已 58/58 PASS（release 0.504ms/帧）
   （`ghostty_version()` == "1.1.0"，不符则诚实报错，不静默）。
 - **平台门**：Windows native（链接 + 运行）+ WSL/unix（**首增量仅编译**，FFI cfg-gate；
   见 T1 + Review Focus）。双平台 `cargo build`/`check` 绿。
+- **平台 cfg-gate 范围（首增量，load-bearing——unix 门依赖它）**：
+  - **跨平台编译**（无 extern 调用）：`ffi.rs` 的常量/类型/`result_name`（`extern "C"` 块
+    本身 `#[cfg(windows)]`）、`error.rs`、`snapshot.rs`、`render.rs`（GlyphCache/Framebuffer/
+    Renderer——纯 Rust + ab_glyph，只用 ffi 的跨平台类型/常量）、`font.rs`。
+  - **`#[cfg(windows)]`**（调用 extern FFI 或 winit）：`terminal.rs`、`extract.rs`、
+    `input.rs`、`app.rs`、`window.rs`、`main.rs`（bin）。
+  - unix 侧跨平台模块编译通过但**未被使用**（terminal 缺失）→ 加
+    `#![cfg_attr(not(windows), allow(dead_code))]` 于 lib.rs，避免 dead_code 警告刷屏。
+  - **诚实标注**：首增量 unix 门 = 上述跨平台模块**编译**（非链接/运行）；unix 链接 Linux
+    prebuilt + 运行属后续增量（设计 §12.3）。
 - **产品树纪律**：`crates/render` 新增是**唯一**产品改动 + root `Cargo.toml` members 加一行；
   **不改** session/context/protocol/tessd 源码（共存靠 dev-dep 测试，不入产品图）。
 - **Git 身份**：`ExitCode139 <zoraeve@gmail.com>`；实现者**不推送**（控制器核验后推）。
@@ -79,8 +89,8 @@ spec 暗示但无单一任务测试覆盖、最可能咬真实用户的 5 个失
 
 **Interfaces:**
 - Consumes: 官方 prebuilt `https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0-x86_64-windows-gnu.zip`，SHA256 `60682358c929102311e06f73581359bbf2f14deeb6aa146ceb56d013755a2d7c`（S1 README 钉扎）。
-- Produces: 可编译 + 链接 libghostty-vt 的 `render` crate；`render::ffi::ghostty_version()`
-  可供后续任务调用。
+- Produces: 可编译 + 链接 libghostty-vt 的 `render` crate（Windows 链接 DLL；unix 空 stub
+  编译）。`ffi::ghostty_version()` 等 FFI 绑定在 **T2** 交付（本任务只建脚手架 + 链接）。
 
 - [ ] **Step 1: 建 `crates/render/Cargo.toml`**（workspace member，继承 workspace.package）
 
