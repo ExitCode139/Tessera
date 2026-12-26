@@ -340,7 +340,7 @@ impl Renderer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::error::RenderError;
     use crate::ffi::{CURSOR_STYLE_BLOCK, GhosttyColorRgb};
@@ -349,10 +349,11 @@ mod tests {
 
     /// 触碰 `TESSERA_FONT` env 的测试串行化：cargo test 默认并行，env-变更
     /// 测试与所有 `load_system_font` 读者共用此锁，消除跨测试竞态
-    /// （brief 控制器 ambiguity resolution）。
-    static FONT_ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// （brief 控制器 ambiguity resolution）。`pub(crate)`：window.rs 的
+    /// headless 测试（T8）同样读 `load_system_font`，共用此锁串行化。
+    pub(crate) static FONT_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_font_env() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_font_env() -> std::sync::MutexGuard<'static, ()> {
         FONT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 

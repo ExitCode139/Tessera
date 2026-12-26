@@ -23,3 +23,5 @@ pub mod extract;
 pub mod input;
 #[cfg(windows)]
 pub mod terminal;
+#[cfg(windows)]
+pub mod window;
