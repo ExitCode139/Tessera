@@ -146,7 +146,11 @@ struct ExitSlot {
     /// wait() 返回后 bounded 轮询此标志（排序论证见模块 doc）。
     reader_done: AtomicBool,
     /// spawn 时克隆的 [`ChildKiller`]（windows：dup 进程句柄 +
-    /// TerminateProcess，真实 Err；unix：pid + SIGHUP/SIGKILL）。供 drop 在
+    /// TerminateProcess，真实 Err；unix：pid + **仅 SIGHUP**——克隆 killer
+    /// `ProcessSignaller` 只发 SIGHUP，SIGKILL 升级路径在
+    /// `std::process::Child::kill` 内部、此处不使用：trap/ignore SIGHUP 的
+    /// 进程可存活 kill-on-drop，彼时 waiter 阻塞 → drop 的 5s 有界等待 +
+    /// 诚实 eprintln 收敛，不 hang）。供 drop 在
     /// waiter 可能阻塞于 wait() 时独立 kill——portable-pty trait 文档：
     /// "send it signals independently from a thread that may be blocked in
     /// .wait"。仅 drop 触碰（child 归 waiter 独占）→ Mutex 纯为内部可变性
@@ -414,7 +418,9 @@ impl Drop for PtyBackend {
         //    独占收割）。Err = 异常 → 诚实 eprintln，不 panic 不吞
         //    （silent-exec=0）。destroyed 已置位 = 子进程已退出且 waiter 已
         //    收割/发布 → 跳过（unix 上对已收割 pid 再 kill 必 ESRCH，避免
-        //    假警报噪音）。kill 内部可能含 unix SIGHUP 宽限（≤250ms，有界）；
+        //    假警报噪音）。克隆 killer 的 kill 为单 syscall（windows
+        //    TerminateProcess / unix libc::kill 发 SIGHUP），**无**宽限循环
+        //    （≤250ms 宽限属 std::process::Child::kill 升级路径，此处不用）；
         //    killer 锁仅 drop 触碰，无争用。
         for slot in &exits {
             if slot.destroyed.load(Ordering::Acquire) {
